@@ -2756,6 +2756,9 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
         const auto& node = schema_->node(schema_id);
         switch (node.kind) {
         case CompiledSchema::NodeKind::Object:
+            // An open object has no fixed key. The first token can also include
+            // the quote, a newline, or the closing brace of an empty object.
+            if (node.allow_additional && node.properties.empty()) return false;
             return advance_forced_byte('{');
         case CompiledSchema::NodeKind::Array:
             return advance_forced_byte('[');

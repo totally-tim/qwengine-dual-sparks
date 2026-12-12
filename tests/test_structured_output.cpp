@@ -232,6 +232,8 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
     // 1. json_object
     {
         auto s = text::CompiledSchema::from_json_object();
+        text::StructuredOutputMatcher m(vocab, s, false);
+        require(m.compute_forced_tokens(7).empty(), "open object must allow multi-byte openers");
         require(accepts_json_text(vocab, s, R"({})", true, "s1_empty"), "s1 empty object");
         require(accepts_json_text(vocab, s, R"({"a":1,"b":[true,null,"hi"]})", true, "s1_nested"),
                 "s1 nested json_object");
