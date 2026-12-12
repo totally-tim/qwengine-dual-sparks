@@ -1459,6 +1459,23 @@ void launch_tp2_wait_stripe(cudaStream_t stream,
         handle, trailer_slot, seq_back_offset, stripe_bytes);
 }
 
+void launch_tp2_receive_mix(cudaStream_t stream, const DeviceCommHandle& handle,
+                            std::uint32_t slot, std::uint32_t byte_offset,
+                            const StripeWaitParams& wait) {
+    if (handle.world_size <= 1) return;
+    if (!is_valid_slot(slot) || (byte_offset | wait.stripe_bytes) % sizeof(std::uint64_t) != 0 ||
+        std::size_t(byte_offset) + wait.stripe_bytes > slot_capacity(slot)) {
+        throw std::invalid_argument("launch_tp2_receive_mix: invalid transfer range");
+    }
+    launch_tp2_wait_stripe(stream, handle, wait.trailer_slot, wait.seq_back_offset,
+                           wait.stripe_bytes);
+    const auto off   = byte_offset / sizeof(std::uint64_t);
+    const auto count = wait.stripe_bytes / sizeof(std::uint64_t);
+    const auto* rx   = handle.rx_buf_as<const std::uint64_t>(slot);
+    auto* tx         = handle.tx_buf_as<std::uint64_t>(slot);
+    tp2_copy_rx_u64_cv_kernel<<<bulk_grid_size(count), kBulkThreads, 0, stream>>>(rx + off, tx + off, count);
+}
+
 void launch_tp2_moe_combine_bf16_to_tx_stripe(cudaStream_t stream,
                                               const DeviceCommHandle& handle,
                                               std::uint32_t slot,

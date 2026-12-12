@@ -7,6 +7,8 @@
 // and continuous-batching multi-sequence decode/verify forward.
 // Every launch goes to the caller's stream; nothing allocates or synchronizes, so decode/verify
 // and batched decode/verify bodies are 100% CUDA-graph capturable.
+#include <span>
+
 #include "comm/rdma_transport.h"
 #include "kernels/common/spec_tree.h"
 #include "kernels/head/head.h"
@@ -179,8 +181,10 @@ public:
     void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
                bool capture_dflash = true, bool skip_attn_gr_norm = false,
                const GrWeights* next_attn_gr = nullptr, bool skip_attn_gr_read = false);
-    void all_layers(const StepIo& io, cudaStream_t s,
-                    const std::function<void(int32_t)>& after_layer = {});
+    // Last complete activation on this rank, for TP diagnostics. Cache-only chunks
+    // stop at the input of the last attention layer and may partition X by row.
+    std::span<const std::byte> all_layers(
+        const StepIo& io, cudaStream_t s, const std::function<void(int32_t)>& after_layer = {});
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
                      cudaStream_t s);
     void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
@@ -285,13 +289,15 @@ private:
     void join_aux(cudaStream_t s);
     bool can_pipe_tp2_ar_gr(int32_t T, Pass pass, std::uint32_t slot, const GrWeights* next_gr,
                             bool ablate) const;
+    bool partition_residuals(const StepIo& io, int32_t layer) const;
+    const __nv_bfloat16* mix_input(const StepIo& io, int32_t layer, bool mlp) const;
     void tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_t T, int32_t stripe_T,
                                 const GrWeights* next_gr, bool pipe_gr, bool ablate,
-                                cudaStream_t s);
+                                cudaStream_t s, bool partitioned);
     void tp2_prefill_attn_proj_and_ar(std::uint32_t slot, const __nv_bfloat16* act_in,
                                       const Fp8Weight& w_proj, float* target_X, int32_t T,
                                       Pass pass, const GrWeights* next_gr, bool ablate,
-                                      cudaStream_t s);
+                                      cudaStream_t s, bool partitioned = false);
 
     ForwardContext ctx_;
     cudaEvent_t bg_fork_  = nullptr;

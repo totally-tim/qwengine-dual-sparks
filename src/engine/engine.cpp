@@ -414,7 +414,7 @@ struct Tp2PrefillDigest {
     std::int32_t is_final       = 0;
     std::int32_t sampled_first  = 0;
     std::uint64_t h_vision      = 0;
-    std::uint64_t h_X           = 0;
+    std::uint64_t h_activation  = 0;
     std::uint64_t h_drafts      = 0;
 };
 
@@ -1337,7 +1337,7 @@ double Engine::Impl::execute_step_plan(
              !step_masks->prefill_masks[0].empty())
                 ? step_masks->prefill_masks[0].data()
                 : nullptr;
-        rt_->prefill_paged_chunk(
+        const auto activation = rt_->prefill_paged_chunk(
             pf.active_slot, pf.tokens, static_cast<std::int32_t>(pf.start_pos),
             pf.block_table_delta, hist, &batch_runner_->slot_history(pf.active_slot),
             pf.is_final_chunk, &sc, sc.seed, pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr,
@@ -1375,8 +1375,7 @@ double Engine::Impl::execute_step_plan(
             d.is_final      = pf.is_final_chunk ? 1 : 0;
             d.sampled_first = pf.is_final_chunk ? sampled_first : 0;
             d.h_vision      = dbg_h_vision;
-            d.h_X           = tp2_fnv1a64_dev(
-                rt_->ws().X, pf.tokens.size() * dims::kStreamHidden * sizeof(float), s);
+            d.h_activation  = tp2_fnv1a64_dev(activation.data(), activation.size_bytes(), s);
             const auto drafts = batch_runner_->peek_slot_drafts(pf.active_slot);
             d.h_drafts        = tp2_fnv1a64(drafts.data(), drafts.size() * sizeof(std::int32_t));
             comm::RdmaTransport* comm = rt_->comm();
@@ -1388,13 +1387,13 @@ double Engine::Impl::execute_step_plan(
                 if (r0.magic != kTp2PrefillMagic || r0.step_id != d.step_id) {
                     throw std::runtime_error("Engine: TP=2 prefill_chunk digest framing mismatch");
                 }
-                if (r0.h_vision != d.h_vision || r0.h_X != d.h_X ||
+                if (r0.h_vision != d.h_vision || r0.h_activation != d.h_activation ||
                     r0.sampled_first != d.sampled_first || r0.h_drafts != d.h_drafts) {
                     spdlog::error(
                         "[tp2-hash-MISMATCH] prefill_chunk step={} slot={} pos={} T={} final={} "
-                        "vis({:x}/{:x}) X({:x}/{:x}) first({}/{}) drafts({:x}/{:x})",
+                        "vis({:x}/{:x}) activation({:x}/{:x}) first({}/{}) drafts({:x}/{:x})",
                         d.step_id, d.slot, d.start_pos, d.T, d.is_final, r0.h_vision, d.h_vision,
-                        r0.h_X, d.h_X, r0.sampled_first, d.sampled_first, r0.h_drafts, d.h_drafts);
+                        r0.h_activation, d.h_activation, r0.sampled_first, d.sampled_first, r0.h_drafts, d.h_drafts);
                 }
             }
         }
@@ -1523,7 +1522,7 @@ double Engine::Impl::execute_step_plan(
             d.step_id  = plan.step_id;
             d.slot     = static_cast<std::int32_t>(plan.prefill_batch.size());
             d.T        = total_batch_tokens;
-            d.h_X      = tp2_fnv1a64_dev(
+            d.h_activation = tp2_fnv1a64_dev(
                 rt_->ws().X,
                 static_cast<std::size_t>(total_batch_tokens) * dims::kStreamHidden * sizeof(float),
                 s);
@@ -1544,11 +1543,11 @@ double Engine::Impl::execute_step_plan(
                 if (r0.magic != kTp2PrefillMagic || r0.step_id != d.step_id) {
                     throw std::runtime_error("Engine: TP=2 prefill_batch digest framing mismatch");
                 }
-                if (r0.h_X != d.h_X || r0.h_vision != d.h_vision || r0.h_drafts != d.h_drafts) {
+                if (r0.h_activation != d.h_activation || r0.h_vision != d.h_vision || r0.h_drafts != d.h_drafts) {
                     spdlog::error(
                         "[tp2-hash-MISMATCH] prefill_batch step={} n={} M={} "
-                        "X({:x}/{:x}) firsts({:x}/{:x}) drafts({:x}/{:x})",
-                        d.step_id, d.slot, d.T, r0.h_X, d.h_X, r0.h_vision, d.h_vision,
+                        "activation({:x}/{:x}) firsts({:x}/{:x}) drafts({:x}/{:x})",
+                        d.step_id, d.slot, d.T, r0.h_activation, d.h_activation, r0.h_vision, d.h_vision,
                         r0.h_drafts, d.h_drafts);
                 }
             }

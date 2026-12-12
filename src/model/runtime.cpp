@@ -652,18 +652,19 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
 }
 
-void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int32_t> tokens,
-                                       int32_t start_pos, std::span<const int32_t> block_table,
-                                       const io::NgramHistory& history,
-                                       io::NgramHistory* history_out, bool compute_last_logits,
-                                       const kernels::SamplingConfig* sample_cfg, uint64_t seed,
-                                       int32_t* first_token_out, const VisionChunkInput* vision,
-                                       bool cold_start,
-                                       const std::function<void(int32_t)>& on_first_token,
-                                       bool sync_after_dflash, int32_t block_table_offset,
-                                       bool async_overlap, const uint32_t* local_logit_mask,
-                                       const ResolvedLoopParameters* loop) {
-    if (tokens.empty()) return;
+std::span<const std::byte> ModelRuntime::prefill_paged_chunk(
+    int32_t active_slot, std::span<const int32_t> tokens,
+    int32_t start_pos, std::span<const int32_t> block_table,
+    const io::NgramHistory& history,
+    io::NgramHistory* history_out, bool compute_last_logits,
+    const kernels::SamplingConfig* sample_cfg, uint64_t seed,
+    int32_t* first_token_out, const VisionChunkInput* vision,
+    bool cold_start,
+    const std::function<void(int32_t)>& on_first_token,
+    bool sync_after_dflash, int32_t block_table_offset,
+    bool async_overlap, const uint32_t* local_logit_mask,
+    const ResolvedLoopParameters* loop) {
+    if (tokens.empty()) return {};
     const int32_t T = static_cast<int32_t>(tokens.size());
     if (T > options_.prefill_chunk) {
         throw std::invalid_argument("prefill_paged_chunk: chunk exceeds prefill_chunk");
@@ -796,7 +797,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
     }
 
     forward_->embed(io, stream_);
-    forward_->all_layers(io, stream_);
+    const auto activation = forward_->all_layers(io, stream_);
 
     if (compute_last_logits && first_token_out != nullptr) {
         const float* x_last = w.X + std::size_t(T - 1) * dims::kStreamHidden;
@@ -869,6 +870,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
             async_tail_pending_        = false;
         }
     }
+    return activation;
 }
 
 void ModelRuntime::prefill_packed_batch(

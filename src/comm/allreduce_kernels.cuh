@@ -131,6 +131,12 @@ void launch_tp2_wait_stripe(cudaStream_t stream,
                             std::uint32_t seq_back_offset,
                             std::uint32_t stripe_bytes);
 
+// After the peer has consumed our partials, replace their rows in TX
+// with its mixed activations. The matching notification also releases TX.
+void launch_tp2_receive_mix(cudaStream_t stream, const DeviceCommHandle& handle,
+                            std::uint32_t slot, std::uint32_t byte_offset,
+                            const StripeWaitParams& wait);
+
 // Fused TP=2 MoE prefill combine directly into `tx_buf(slot) + token_offset * 2048` (BF16):
 //   tx[t, d] = bf16(sum_{k=0..7} moe_wts[t, k] * float(moe_down[t, k, d]) + y_shared[t, d])
 // Enables producer-side 2-half MoE combine + RDMA overlap across prefill chunks.

@@ -213,17 +213,19 @@ public:
     // Advances device PLE history for `active_slot` and optionally writes `history_out`.
     // When `compute_last_logits && first_token_out`, runs final_mixer + lm_head (+ TP=2 Top-K
     // exchange) and samples the first generated token into `*first_token_out`.
-    void prefill_paged_chunk(int32_t active_slot, std::span<const int32_t> tokens,
-                             int32_t start_pos, std::span<const int32_t> block_table,
-                             const io::NgramHistory& history, io::NgramHistory* history_out,
-                             bool compute_last_logits, const kernels::SamplingConfig* sample_cfg,
-                             uint64_t seed, int32_t* first_token_out,
-                             const VisionChunkInput* vision = nullptr, bool cold_start = false,
-                             const std::function<void(int32_t)>& on_first_token = {},
-                             bool sync_after_dflash = true, int32_t block_table_offset = 0,
-                             bool async_overlap = false,
-                             const uint32_t* local_logit_mask = nullptr,
-                             const ResolvedLoopParameters* loop = nullptr);
+    // Returns a device view of the last shared activation until the next use of the workspace.
+    std::span<const std::byte> prefill_paged_chunk(
+        int32_t active_slot, std::span<const int32_t> tokens,
+        int32_t start_pos, std::span<const int32_t> block_table,
+        const io::NgramHistory& history, io::NgramHistory* history_out,
+        bool compute_last_logits, const kernels::SamplingConfig* sample_cfg,
+        uint64_t seed, int32_t* first_token_out,
+        const VisionChunkInput* vision = nullptr, bool cold_start = false,
+        const std::function<void(int32_t)>& on_first_token = {},
+        bool sync_after_dflash = true, int32_t block_table_offset = 0,
+        bool async_overlap = false,
+        const uint32_t* local_logit_mask = nullptr,
+        const ResolvedLoopParameters* loop = nullptr);
 
     // Wait for pinned staging slot `slot` (0 or 1) to finish H2D/PLE reads on GPU.
     void sync_stage_slot(int32_t slot);

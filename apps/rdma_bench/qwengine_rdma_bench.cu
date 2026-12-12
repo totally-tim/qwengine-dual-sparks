@@ -226,6 +226,47 @@ void verify_allreduce_size(RdmaTransport& transport,
     }
 }
 
+void verify_partitioned_mix(RdmaTransport& transport, cudaStream_t stream) {
+    constexpr std::uint32_t width = 256 * kHiddenDim * sizeof(__nv_bfloat16);
+    const auto h = transport.device_handle();
+    const auto rank = static_cast<std::uint32_t>(transport.rank());
+    // Simulate the two halves of a prefill collective. Preserve the peer's
+    // partials except for a stripe-specific marker written by their owner.
+    for (std::uint32_t n : {1u, 2u, 4u}) {
+        for (auto slot : {kSmallSlots, kSmallSlots + 1u}) {
+            const auto base = slot == kSmallSlots ? 96u : 112u;
+            const auto local = rank * n;
+            const auto peer = (1u - rank) * n;
+            auto* tx = h.tx_buf_as<std::uint8_t>(slot);
+            std::vector<std::uint8_t> got(2u * n * width);
+            const auto partial = [=](unsigned r) { return 64u + 2u * n + r; };
+            BENCH_CUDA_CHECK(cudaMemsetAsync(tx, partial(rank), got.size(), stream));
+            launch_tp2_signal_stripes_range(stream, h, slot, peer * width, n, width, width, base);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto at = (local + i) * width;
+                launch_tp2_receive_mix(stream, h, slot, at, {base + i, n - 1u, width});
+                BENCH_CUDA_CHECK(cudaMemsetAsync(tx + at, local + i + 1u, 64, stream));
+                launch_tp2_signal_stripes_range(stream, h, slot, at, 1, width, width, base + n + i);
+            }
+            for (std::uint32_t i = 0; i < n; ++i) {
+                launch_tp2_receive_mix(stream, h, slot, (peer + i) * width,
+                                       {base + n + i, n - 1u - i, width});
+            }
+            BENCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+            BENCH_CUDA_CHECK(cudaMemcpy(got.data(), tx, got.size(), cudaMemcpyDeviceToHost));
+            for (std::uint32_t i = 0; i < 2 * n; ++i) {
+                const auto start = got.begin() + i * width;
+                const auto value = partial(i < n ? 1u : 0u);
+                if (!std::all_of(start, start + 64, [=](auto b) { return b == i + 1u; }) ||
+                    !std::all_of(start + 64, start + width, [=](auto b) { return b == value; })) {
+                    throw std::runtime_error("partitioned mix mismatch at stripe " + std::to_string(i));
+                }
+            }
+            transport.barrier();
+        }
+    }
+}
+
 void verify_gr_write(RdmaTransport& transport, cudaStream_t stream) {
     constexpr int max_rows = 64;
     constexpr int streams  = 4;
@@ -558,6 +599,8 @@ int main(int argc, char** argv) {
             std::printf("[qwengine-rdma-bench] TopK exchange (T=16, K=32) verified bit-for-bit.\n");
         }
 
+        verify_partitioned_mix(transport, stream);
+        if (transport.rank() == 0) std::puts("[qwengine-rdma-bench] Partitioned mixes verified.");
         verify_gr_write(transport, stream);
         if (transport.rank() == 0) std::puts("[qwengine-rdma-bench] GR residual updates verified.");
 
