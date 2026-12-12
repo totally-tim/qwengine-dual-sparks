@@ -48,7 +48,6 @@ void require(bool cond, const std::string& msg) {
 }
 
 __nv_bfloat16 f2bf(float x) { return __float2bfloat16(x); }
-float bf2f(__nv_bfloat16 x) { return __bfloat162float(x); }
 
 // Builds a bushy 16-node tree that forces peak_checkpoints == 3 (complete binary tree of 15 nodes
 // plus one extra depth-4 child on node 7) so every SMEM checkpoint slot 0..2 is exercised.
@@ -569,17 +568,26 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
                                static_cast<int32_t*>(tsel_d.p),
                                static_cast<int32_t*>(tcnt_d.p), nullptr,
                                static_cast<const int32_t*>(bt_d.p));
-    k::qsa_attention_tree(kv, tree_scratch.kv[0], static_cast<const __nv_bfloat16*>(tq_d.p),
-                          static_cast<const __nv_bfloat16*>(tqkv_d.p),
-                          static_cast<const int32_t*>(tpos_d.p),
-                          static_cast<const k::SpecTreeDesc*>(tree_d.p),
-                          static_cast<const int32_t*>(tsel_d.p),
-                          static_cast<const int32_t*>(tcnt_d.p), kM, attn_ws_d.p,
-                          attn_ws_b, static_cast<__nv_bfloat16*>(tout_d.p), nullptr,
-                          static_cast<const int32_t*>(bt_d.p));
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    auto tout_h = d2h<__nv_bfloat16>(tout_d.p, std::size_t(kM) * kQHeads * kHeadDim);
+    const auto attend = [&](int32_t width) {
+        CUDA_CHECK(cudaMemset(tout_d.p, 0xff, std::size_t(kM) * kQHeads * kHeadDim * sizeof(__nv_bfloat16)));
+        k::qsa_attention_tree(kv, tree_scratch.kv[0], static_cast<const __nv_bfloat16*>(tq_d.p),
+                              static_cast<const __nv_bfloat16*>(tqkv_d.p),
+                              static_cast<const int32_t*>(tpos_d.p),
+                              static_cast<const k::SpecTreeDesc*>(tree_d.p),
+                              static_cast<const int32_t*>(tsel_d.p),
+                              static_cast<const int32_t*>(tcnt_d.p), width, attn_ws_d.p,
+                              attn_ws_b, static_cast<__nv_bfloat16*>(tout_d.p), nullptr,
+                              static_cast<const int32_t*>(bt_d.p));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        return d2h<__nv_bfloat16>(tout_d.p, std::size_t(width) * kQHeads * kHeadDim);
+    };
+    const auto tout_h = attend(kM);
+    for (int32_t width = 1; width < kM; ++width) {
+        // Parents always precede their children, so each prefix is a valid tree.
+        const auto prefix = attend(width);
+        require(std::memcmp(prefix.data(), tout_h.data(), prefix.size() * sizeof(__nv_bfloat16)) == 0,
+                label + ": attention changed with tree width " + std::to_string(width));
+    }
     auto tsel_h = d2h<int32_t>(tsel_d.p, std::size_t(kM) * 512);
     auto tcnt_h = d2h<int32_t>(tcnt_d.p, kM);
 
@@ -668,14 +676,10 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
                     label + ": indexer selected block mismatch at node " + std::to_string(u) +
                         " slot " + std::to_string(s));
         }
-        float max_diff = 0.0f;
-        for (int i = 0; i < kQHeads * kHeadDim; ++i) {
-            const float a = bf2f(tout_h[std::size_t(u) * kQHeads * kHeadDim + i]);
-            const float b = bf2f(pout1_h[std::size_t(len - 1) * kQHeads * kHeadDim + i]);
-            max_diff      = std::max(max_diff, std::abs(a - b));
-        }
-        require(max_diff <= 1e-2f, label + ": qsa_attention_tree diff=" + std::to_string(max_diff) +
-                                       " at node " + std::to_string(u));
+        constexpr int row = kQHeads * kHeadDim;
+        require(std::memcmp(tout_h.data() + u * row, pout1_h.data() + (len - 1) * row,
+                            row * sizeof(__nv_bfloat16)) == 0,
+                label + ": tree and path attention differ at node " + std::to_string(u));
 
         if (u == 15) {
             // Run 1 more token at p0 + 5 on top of reference committed state.
@@ -1298,6 +1302,7 @@ int main() {
     test_gdn_tree_gpu();
     test_underflowed_tail();
     test_qsa_tree_regime(k::QsaKvFormat::K8V8, 61, "K8V8_p0=61_page_cross");
+    test_qsa_tree_regime(k::QsaKvFormat::K8V8, 384, "K8V8_p0=384_split_boundary");
     test_qsa_tree_regime(k::QsaKvFormat::K8V8, 2046, "K8V8_p0=2046_dense_to_sparse");
     test_qsa_tree_regime(k::QsaKvFormat::K8V8, 2600, "K8V8_p0=2600_sparse");
     test_qsa_tree_regime(k::QsaKvFormat::BF16, 2046, "BF16_p0=2046_dense_to_sparse");

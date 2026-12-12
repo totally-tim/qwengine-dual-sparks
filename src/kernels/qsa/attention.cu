@@ -3216,10 +3216,12 @@ int32_t qsa_attention_splits(int32_t tokens, int32_t kv_heads) {
         throw std::invalid_argument("qsa_attention_splits: kv_heads must be 1 or 2");
     }
     if (tokens > kSplitTokenLimit) return 1;
+    // Keep TP=2 softmax reductions independent of the draft width. Changing the
+    // number of key chunks per CTA changes the rounding of the probability tiles.
+    if (kv_heads == 1) return kMaxSplits;
     // ~2 CTAs per SM across local KV heads: tokens * splits * kv_heads ~ 2 * sm_count (capped at 33).
-    const int32_t sms    = current_device_sm_count();
-    const int32_t target = (kv_heads == 1) ? (2 * sms) : sms;
-    const int32_t want   = (target + tokens - 1) / tokens;
+    const int32_t sms  = current_device_sm_count();
+    const int32_t want = (sms + tokens - 1) / tokens;
     return std::clamp(want, 1, kMaxSplits);
 }
 
