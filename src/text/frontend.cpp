@@ -251,8 +251,9 @@ public:
 
     std::vector<TokenId> encode(const RenderedChat& rendered, std::size_t max_tokens) const {
         BoundaryEncodedText encoded = tokenizer->encode_with_boundaries(
-            rendered.text, {}, EncodeOptions{.max_tokens = max_tokens}, rendered.literal_spans);
-        return std::vector<TokenId>(encoded.input_ids.begin(), encoded.input_ids.end());
+            rendered.text, {}, EncodeOptions{.max_tokens = max_tokens}, rendered.literal_spans,
+            rendered.layout.segment_starts);
+        return std::move(encoded.input_ids);
     }
 
     std::string tokenizer_json;
@@ -307,7 +308,7 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
 
     RenderedChat rendered      = impl_->render(input, control);
     const auto rendered_at     = Clock::now();
-    result.starts_in_reasoning = rendered.starts_in_reasoning;
+    result.starts_in_reasoning = rendered.layout.starts_in_reasoning;
     std::vector<TokenId> raw_ids =
         impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
     check_preparation_control(control, "tokenization");

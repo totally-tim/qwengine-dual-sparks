@@ -195,12 +195,11 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .checkpoint        = [&] { check_preparation_control(control, "chat template"); },
         .regions           = regions,
         .control_variables = control_variables};
-    auto output       = compiled_.render(context, execution);
-    const auto layout = inspect_prompt_layout(output);
+    auto output = compiled_.render(context, execution);
     RenderedChat result;
-    result.starts_in_reasoning = layout.starts_in_reasoning;
-    result.text                = std::move(output.text);
-    result.literal_spans       = std::move(output.literal_spans);
+    result.layout        = inspect_prompt_layout(output);
+    result.text          = std::move(output.text);
+    result.literal_spans = std::move(output.literal_spans);
     return result;
 }
 

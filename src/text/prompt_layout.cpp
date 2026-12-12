@@ -53,9 +53,14 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output) {
         const bool closed =
             close != std::string::npos && (next == std::string::npos || close < next);
         const auto content_end = closed ? close : next == std::string::npos ? source.size() : next;
-        auto end               = closed ? close + kEnd.size() : content_end;
-        if (closed && end < source.size() && source[end] == '\n') ++end;
-        result.messages.push_back({parsed, pos, header_end + 1, content_end, end, closed});
+        // The newline after the role belongs to the header. For tools the
+        // template supplies another newline before the closing marker.
+        const auto content_begin = header_end + 1;
+        if (content_begin < content_end) result.segment_starts.push_back(content_begin);
+        if (parsed == ChatRole::Tool && closed && content_end > content_begin + 1 &&
+            source[content_end - 1] == '\n' && template_bytes(output, content_end - 1, content_end)) {
+            result.segment_starts.push_back(content_end - 1);
+        }
         if (parsed == ChatRole::Assistant && !closed && next == std::string::npos) {
             // Only the final assistant prefix controls the initial output channel.
             const auto body = source.substr(header_end + 1, content_end - header_end - 1);

@@ -11,17 +11,9 @@
 
 namespace qwengine::text {
 
-struct MessageLayout {
-    ChatRole role             = ChatRole::User;
-    std::size_t begin         = 0;
-    std::size_t content_begin = 0;
-    std::size_t content_end   = 0;
-    std::size_t end           = 0;
-    bool closed               = false;
-};
-
 struct PromptLayout {
-    std::vector<MessageLayout> messages;
+    // The model encoder runs BPE independently on either side of these byte offsets.
+    std::vector<std::size_t> segment_starts;
     // The final open assistant prefix opened <think> (template bytes) without closing it.
     bool starts_in_reasoning = false;
 };

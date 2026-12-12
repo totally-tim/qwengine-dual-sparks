@@ -886,7 +886,14 @@ std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options)
 
 BoundaryEncodedText Tokenizer::encode_with_boundaries(
     std::string_view text, std::span<const std::size_t> byte_boundaries, EncodeOptions options,
-    std::span<const text::ByteSpan> literal_spans) const {
+    std::span<const text::ByteSpan> literal_spans,
+    std::span<const std::size_t> segment_starts) const {
+    std::size_t last = 0;
+    for (const auto offset : segment_starts) {
+        if (offset <= last || offset >= text.size())
+            throw std::invalid_argument("Tokenizer segment starts must be increasing interior offsets");
+        last = offset;
+    }
     std::size_t previous_end = 0;
     for (const auto span : literal_spans) {
         if (span.begin < previous_end || span.begin >= span.end || span.end > text.size())
@@ -927,21 +934,33 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
         return complete;
     };
 
-    if (!options.parse_added_tokens) {
-        (void)append_ordinary(0, text.size());
-        return encoded;
-    }
-
     std::size_t ordinary_begin = 0;
     std::size_t pos            = 0;
     while (pos < text.size()) {
+        const auto end = segment_starts.empty() ? text.size() : segment_starts.front();
+        if (pos == end) {
+            if (!append_ordinary(ordinary_begin, pos)) return encoded;
+            ordinary_begin = pos;
+            segment_starts = segment_starts.subspan(1);
+            continue;
+        }
+        if (!options.parse_added_tokens) {
+            pos = end;
+            continue;
+        }
+        while (!literal_spans.empty() && pos >= literal_spans.front().end)
+            literal_spans = literal_spans.subspan(1);
+        const auto limit = literal_spans.empty() ? end : std::min(end, literal_spans.front().begin);
+        if (pos >= limit) {
+            pos = std::min(end, literal_spans.front().end);
+            continue;
+        }
         const AddedToken* match_token = nullptr;
         const auto& candidates = added_token_candidates_[static_cast<unsigned char>(text[pos])];
         for (const std::size_t index : candidates) {
             const AddedToken& token = added_tokens_[index];
-            if (token.content.size() <= text.size() - pos &&
-                text.compare(pos, token.content.size(), token.content) == 0 &&
-                !text::overlaps(literal_spans, pos, pos + token.content.size())) {
+            if (token.content.size() <= limit - pos &&
+                text.compare(pos, token.content.size(), token.content) == 0) {
                 match_token = &token;
                 break;
             }

@@ -3,7 +3,7 @@
 // rewrite checkpoints, message boundaries or final-assistant continuation.
 #pragma once
 
-#include "text/jinja.h"
+#include "text/prompt_layout.h"
 
 #include <qwengine/types.h>
 
@@ -32,7 +32,7 @@ struct RenderedChat {
     std::string text;
     // User-supplied regions: never parsed as added/special tokens.
     std::vector<text::ByteSpan> literal_spans;
-    bool starts_in_reasoning = false;
+    PromptLayout layout;
 };
 
 // Throws RequestError(Cancelled|QueueTimeout) when the control has expired.
