@@ -1229,10 +1229,20 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
         }
     }
 
-    int32_t M_bucket = spec_tree_force_linear_
-                           ? std::clamp(k::kSpecTreeMaxDepth, spec_tree_min_m_, spec_tree_max_m_)
-                           : select_tree_bucket(tree, spec_tree_min_m_, spec_tree_max_m_,
-                                                spec_tree_lat_slope_, soft);
+    const bool priced = greedy && rt_.tp_size() == 2 && !spec_tree_force_linear_ &&
+                        slot_has_tree_[std::size_t(slot)] && tree.num_nodes <= 8 &&
+                        spec_tree_min_m_ == 3 && spec_tree_max_m_ == 8 &&
+                        spec_tree_lat_slope_ == 1.0f && spec_tree_greedy_temp_ == 0.75f &&
+                        spec_tree_pl_min_prob_ == 0.50f;
+    int32_t M_bucket;
+    if (priced) {
+        M_bucket = greedy_tree_budget(tree);
+    } else if (spec_tree_force_linear_) {
+        M_bucket = std::clamp(k::kSpecTreeMaxDepth, spec_tree_min_m_, spec_tree_max_m_);
+    } else {
+        M_bucket = select_tree_bucket(tree, spec_tree_min_m_, spec_tree_max_m_,
+                                      spec_tree_lat_slope_, soft);
+    }
     if (tree.num_nodes > M_bucket) {
         tree = k::spec_tree_truncate(tree, M_bucket);
     }
@@ -1254,9 +1264,9 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
             const int32_t graft_cap =
                 (pl_p >= 0.75f) ? std::min<int32_t>(spec_tree_max_m_, k::kSpecTreeMaxNodes)
                                 : std::min<int32_t>(8, spec_tree_max_m_);
-            // Evicting a sampled edge based on a later match would condition
-            // the proposal on its value. Graft only when all draws fit.
-            if (!soft || tree.num_nodes + e.lookup_count <= graft_cap) {
+            // Never evict sampled edges. For a priced greedy tree, a competing
+            // lookup can otherwise displace even a near-certain first draft.
+            if (!(soft || priced) || tree.num_nodes + e.lookup_count <= graft_cap) {
                 k::spec_tree_graft_lookup(tree, e.lookup_drafts, e.lookup_count, graft_cap);
             }
             if (tree.num_nodes > M_bucket) {

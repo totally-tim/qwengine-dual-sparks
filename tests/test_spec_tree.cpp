@@ -443,6 +443,43 @@ void test_ngram_tree_row_ids() {
     std::cout << "[PASS] test_ngram_tree_row_ids (500 trees x 16 nodes, 100% bit-exact)\n";
 }
 
+void test_greedy_tree_budget() {
+    auto chain = [](float q) {
+        k::SpecTreeDesc tree{};
+        tree.num_nodes = 8;
+        float reach = 1.0f;
+        for (int i = 1; i < tree.num_nodes; ++i) {
+            reach *= q;
+            tree.parent[i] = i - 1;
+            tree.children[i - 1][0] = i;
+            tree.num_children[i - 1] = 1;
+            tree.expected_gain[i] = tree.expected_gain[i - 1] + reach;
+        }
+        return model::greedy_tree_budget(tree);
+    };
+    require(chain(1.0f) == 8, "certain continuation should use all rows");
+    require(chain(0.75f) == 3, "uncertain continuation should stay short");
+    require(chain(0.9375f) == 7, "an expensive final row should be omitted");
+
+    // The third edge by itself is below cost. Keeping it unlocks a more
+    // valuable root sibling, so the complete prefix should win.
+    k::SpecTreeDesc tree{};
+    tree.num_nodes = 5;
+    tree.num_children[0] = 2;
+    tree.num_children[1] = tree.num_children[2] = 1;
+    tree.children[0][0] = 1;
+    tree.children[1][0] = 2;
+    tree.children[2][0] = 3;
+    tree.children[0][1] = 4;
+    tree.parent[2] = 1;
+    tree.parent[3] = 2;
+    tree.expected_gain[1] = 0.75f;
+    tree.expected_gain[2] = 1.275f;
+    tree.expected_gain[3] = 1.72125f;
+    tree.expected_gain[4] = 1.97125f;
+    require(model::greedy_tree_budget(tree) == 5, "valuable sibling was pruned");
+}
+
 void test_proposal_decisions() {
     // The second distribution can be concentrated or diffuse depending on the
     // first sample. Switching source on that basis distorts its distribution.
@@ -557,6 +594,7 @@ int main() {
     test_lossless_sampled_distribution();
     test_ngram_tree_row_ids();
     test_step_plan_lookup_roundtrip();
+    test_greedy_tree_budget();
     test_proposal_decisions();
     test_auto_dispatch_policy();
     std::cout << "ALL test_spec_tree CPU TESTS PASSED\n";

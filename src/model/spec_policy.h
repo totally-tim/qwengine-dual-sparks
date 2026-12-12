@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
@@ -17,6 +18,32 @@ inline bool full_lookup_chain(kernels::SpecTreeMode mode, int max_nodes,
                               bool confident, int count) noexcept {
     return mode == kernels::SpecTreeMode::Auto && max_nodes == kernels::kSpecTreeMaxDepth &&
            confident && count == kernels::kSpecTreeMaxDepth - 1;
+}
+
+// A further TP2 row costs about 0.9 ms at 200 tokens/s. Price it against
+// 0.18 accepted tokens. The top choice is overconfident when the draft has
+// a sizable residual tail. Its siblings already have small conditional mass.
+inline int greedy_tree_budget(const kernels::SpecTreeDesc& tree) noexcept {
+    float reach[kernels::kSpecTreeMaxNodes] = {1.0f};
+    float best = 0.0f;
+    float value = 0.0f;
+    int width = 3;
+    auto mass = [&](int j) {
+        return j == 0 ? 1.0f : tree.expected_gain[j] - tree.expected_gain[j - 1];
+    };
+    for (int i = 1; i < tree.num_nodes; ++i) {
+        const int p = tree.parent[i];
+        const float q = mass(p) > 0.0f ? std::clamp(mass(i) / mass(p), 0.0f, 1.0f) : 0.0f;
+        const float scale = tree.children[p][0] == i ? 1.0f - 0.667f * std::sqrt(1.0f - q) : 1.0f;
+        reach[i] = reach[p] * (q * scale);
+        if (i <= 2) continue;
+        value += reach[i] - 0.18f;
+        if (value > best) {
+            best = value;
+            width = i + 1;
+        }
+    }
+    return width;
 }
 
 // Each expected gain is published before its corresponding child is sampled.
