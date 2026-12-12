@@ -187,6 +187,8 @@ public:
         AnyOf,
     };
 
+    class NumberRange;
+
     struct Node {
         NodeKind kind = NodeKind::AnyJson;
 
@@ -210,7 +212,7 @@ public:
         // Integer / Number
         std::optional<std::int64_t> min_int;
         std::optional<std::int64_t> max_int;
-        bool disallow_negative = false;
+        std::shared_ptr<const NumberRange> number_range;
 
         // LiteralSet (sorted, deduplicated, non-empty)
         std::vector<std::string> literals;
@@ -363,18 +365,16 @@ public:
         std::uint8_t utf8_min         = 0x80;
         std::uint8_t utf8_max         = 0xBF;
         bool flag                     = false;  // RootDone: finished_prev_token; StringBody: is_object_key; ObjectKeyChoice: allow_additional
-        std::uint8_t num_len          = 0;
-        std::array<char, 24> num_buf{};
 
-        [[nodiscard]] bool operator==(const Frame& o) const noexcept;
+        [[nodiscard]] bool operator==(const Frame&) const noexcept = default;
     };
 
     struct Thread {
         std::vector<Frame> stack;
 
-        // Only one key can be open at a time. Keep its JSON spelling until
-        // close to compare escaped and long additional keys to declared names.
-        std::string additional_key;
+        // Only the top frame can have an unfinished key or number. Keep
+        // its original spelling when the schema needs to check the value.
+        std::string pending_text;
 
         [[nodiscard]] bool operator==(const Thread&) const noexcept = default;
     };

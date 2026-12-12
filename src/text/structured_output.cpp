@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -316,97 +317,52 @@ StrTokenAnalysis simulate_string_from(std::string_view bytes,
     return {StrTokenOutcome::StayNormal, cp};
 }
 
-bool number_dfa_can_consume(std::string_view bytes,
-                            StructuredOutputMatcher::Frame::NumState st) noexcept {
-    using NS = StructuredOutputMatcher::Frame::NumState;
-    auto accepting = [](NS s) noexcept {
-        return s == NS::Zero || s == NS::IntDigits || s == NS::FracDigits || s == NS::ExpDigits;
-    };
-    for (std::size_t i = 0; i < bytes.size(); ++i) {
-        const auto c = static_cast<unsigned char>(bytes[i]);
-        switch (st) {
-        case NS::Start:
-            if (c == '-') {
-                st = NS::AfterMinus;
-            } else if (c == '0') {
-                st = NS::Zero;
-            } else if (c >= '1' && c <= '9') {
-                st = NS::IntDigits;
-            } else {
-                return false;
-            }
-            break;
-        case NS::AfterMinus:
-            if (c == '0') {
-                st = NS::Zero;
-            } else if (c >= '1' && c <= '9') {
-                st = NS::IntDigits;
-            } else {
-                return false;
-            }
-            break;
-        case NS::Zero:
-            if (c == '.') {
-                st = NS::AfterDot;
-            } else if (c == 'e' || c == 'E') {
-                st = NS::AfterExp;
-            } else {
-                return is_json_post_value_byte(c);
-            }
-            break;
-        case NS::IntDigits:
-            if (is_digit(c)) {
-                // stay
-            } else if (c == '.') {
-                st = NS::AfterDot;
-            } else if (c == 'e' || c == 'E') {
-                st = NS::AfterExp;
-            } else {
-                return is_json_post_value_byte(c);
-            }
-            break;
-        case NS::AfterDot:
-            if (is_digit(c)) {
-                st = NS::FracDigits;
-            } else {
-                return false;
-            }
-            break;
-        case NS::FracDigits:
-            if (is_digit(c)) {
-                // stay
-            } else if (c == 'e' || c == 'E') {
-                st = NS::AfterExp;
-            } else {
-                return is_json_post_value_byte(c);
-            }
-            break;
-        case NS::AfterExp:
-            if (c == '+' || c == '-') {
-                st = NS::AfterExpSign;
-            } else if (is_digit(c)) {
-                st = NS::ExpDigits;
-            } else {
-                return false;
-            }
-            break;
-        case NS::AfterExpSign:
-            if (is_digit(c)) {
-                st = NS::ExpDigits;
-            } else {
-                return false;
-            }
-            break;
-        case NS::ExpDigits:
-            if (is_digit(c)) {
-                // stay
-            } else {
-                return is_json_post_value_byte(c);
-            }
-            break;
-        }
+using NumState = StructuredOutputMatcher::Frame::NumState;
+
+bool number_complete(NumState state) noexcept {
+    return state == NumState::Zero || state == NumState::IntDigits ||
+           state == NumState::FracDigits || state == NumState::ExpDigits;
+}
+
+std::optional<NumState> advance_number(NumState state, unsigned char c) noexcept {
+    switch (state) {
+    case NumState::Start:
+        if (c == '-') return NumState::AfterMinus;
+        [[fallthrough]];
+    case NumState::AfterMinus:
+        if (c == '0') return NumState::Zero;
+        if (is_digit(c)) return NumState::IntDigits;
+        break;
+    case NumState::IntDigits:
+        if (is_digit(c)) return NumState::IntDigits;
+        [[fallthrough]];
+    case NumState::Zero:
+        if (c == '.') return NumState::AfterDot;
+        if (c == 'e' || c == 'E') return NumState::AfterExp;
+        break;
+    case NumState::FracDigits:
+        if (c == 'e' || c == 'E') return NumState::AfterExp;
+        [[fallthrough]];
+    case NumState::AfterDot:
+        if (is_digit(c)) return NumState::FracDigits;
+        break;
+    case NumState::AfterExp:
+        if (c == '+' || c == '-') return NumState::AfterExpSign;
+        [[fallthrough]];
+    case NumState::AfterExpSign:
+    case NumState::ExpDigits:
+        if (is_digit(c)) return NumState::ExpDigits;
+        break;
     }
-    (void)accepting;
+    return std::nullopt;
+}
+
+bool number_dfa_can_consume(std::string_view bytes, NumState state) noexcept {
+    for (const unsigned char c : bytes) {
+        const auto next = advance_number(state, c);
+        if (!next) return number_complete(state) && is_json_post_value_byte(c);
+        state = *next;
+    }
     return true;
 }
 
@@ -546,6 +502,185 @@ std::int64_t integer_bound(const OrderedJson& v, const char* name, bool lower, b
     }
     return static_cast<std::int64_t>(std::clamp(bound, lo, hi));
 }
+
+} // namespace
+
+// Compare decimal spellings without rounding them to double. A nonzero
+// magnitude is a power of ten and a zero-padded sequence of significant digits.
+class CompiledSchema::NumberRange {
+    using Digits = std::array<std::uint8_t, kMaxIntDigits + kMaxFracDigits>;
+
+    struct Decimal {
+        Digits digits{};
+        int order = 0;
+        int sign = 1;
+        std::size_t used = 0;
+        std::string_view exponent;
+        int power = 0;
+        bool has_exponent = false;
+
+        // The number DFA has already validated the syntax, including partial prefixes.
+        explicit Decimal(std::string_view text) noexcept {
+            if (text.starts_with('-')) {
+                sign = -1;
+                text.remove_prefix(1);
+            }
+            const auto e = text.find_first_of("eE");
+            const auto mantissa = text.substr(0, e);
+            order = static_cast<int>(std::min(mantissa.size(), mantissa.find('.'))) - 1;
+            for (const char c : mantissa) {
+                if (c == '.') continue;
+                if (!used && c == '0') --order;
+                else digits[used++] = static_cast<std::uint8_t>(c - '0');
+            }
+            if (e == std::string_view::npos) return;
+            has_exponent = true;
+            exponent = text.substr(e + 1);
+            for (const char c : exponent) {
+                if (is_digit(c)) power = power * 10 + c - '0';
+            }
+            if (exponent.starts_with('-')) power = -power;
+        }
+    };
+
+    struct Bound {
+        Digits digits;
+        int order;
+        int sign;
+        bool exclusive;
+
+        Bound(const Decimal& d, bool strict)
+            : digits(d.digits), order(d.order + d.power), sign(d.used ? d.sign : 0), exclusive(strict) {}
+
+        static Bound parse(const OrderedJson& value, const char* name, bool exclusive) {
+            if (value.is_number_integer()) return Bound(Decimal(value.dump()), exclusive);
+            // The request parser stores fractional bounds as doubles. Use the
+            // shortest round-trip decimal, so e.g. 0.45751 stays 0.45751.
+            std::array<char, 32> spelling;
+            const auto [end, error] = std::to_chars(spelling.data(), spelling.data() + spelling.size(),
+                                                    parse_finite_number(value, name),
+                                                    std::chars_format::general);
+            if (error != std::errc{}) throw std::invalid_argument("invalid numeric bound");
+            return Bound(Decimal(std::string_view(spelling.data(), end - spelling.data())), exclusive);
+        }
+
+        int compare(const Bound& other) const noexcept {
+            if (sign != other.sign) return sign - other.sign;
+            if (order != other.order) return sign * (order - other.order);
+            if (digits == other.digits) return 0;
+            return digits < other.digits ? -sign : sign;
+        }
+    };
+
+    std::optional<Bound> lower_, upper_;
+    bool zero_allowed_ = true;
+
+    static bool exponent_possible(const Decimal& d, int lo, int hi, bool final) noexcept {
+        if (lo > hi) return false;
+        if (final) return lo <= d.power && d.power <= hi;
+        if (d.exponent.empty()) return true;
+        const bool neg = d.exponent.front() == '-';
+        const auto start = neg || d.exponent.front() == '+' ? 1u : 0u;
+        int first = std::abs(d.power);
+        int last = first;
+        for (auto size = d.exponent.size() - start; size <= kMaxExpDigits; ++size) {
+            if ((neg ? -last : first) <= hi && (neg ? -first : last) >= lo) return true;
+            first *= 10;
+            last = last * 10 + 9;
+        }
+        return false;
+    }
+
+    // At a fixed precision, a narrow open interval can lie strictly between
+    // adjacent representable values. Round its lower endpoint inward to check.
+    static bool fits_precision(const Bound& lo, const Bound& hi, std::size_t precision) noexcept {
+        auto first = lo.digits;
+        std::fill(first.begin() + precision, first.end(), 0);
+        if (first < lo.digits || lo.exclusive) {
+            while (precision && first[precision - 1] == 9) first[--precision] = 0;
+            if (!precision) return false;
+            ++first[precision - 1];
+        }
+        return first < hi.digits || (!hi.exclusive && first == hi.digits);
+    }
+
+public:
+    explicit NumberRange(const OrderedJson& schema) {
+        auto tighten = [&](const char* name, bool lower, bool exclusive) {
+            if (!schema.contains(name)) return;
+            const auto bound = Bound::parse(schema.at(name), name, exclusive);
+            auto& current = lower ? lower_ : upper_;
+            if (!current) {
+                current = bound;
+            } else {
+                const int cmp = bound.compare(*current);
+                if ((lower ? cmp > 0 : cmp < 0) || (cmp == 0 && exclusive)) current = bound;
+            }
+        };
+        tighten("minimum", true, false);
+        tighten("maximum", false, false);
+        tighten("exclusiveMinimum", true, true);
+        tighten("exclusiveMaximum", false, true);
+        if (lower_ && upper_) {
+            const int cmp = lower_->compare(*upper_);
+            if (cmp > 0 || (cmp == 0 && (lower_->exclusive || upper_->exclusive))) {
+                throw std::invalid_argument("JSON schema numeric bounds are unsatisfiable");
+            }
+        }
+        zero_allowed_ = (!lower_ || lower_->sign < 0 || (!lower_->sign && !lower_->exclusive)) &&
+                        (!upper_ || upper_->sign > 0 || (!upper_->sign && !upper_->exclusive));
+    }
+
+    bool allows(std::string_view text, bool final) const noexcept {
+        if (lower_ && lower_->sign >= 0) {
+            if (text.starts_with('-')) return false;
+            if (!lower_->sign && !lower_->exclusive && !upper_) return true;
+        }
+        const Decimal d(text);
+        if (!d.used && zero_allowed_) return true;
+        const auto& lo = d.sign > 0 ? lower_ : upper_;
+        const auto& hi = d.sign > 0 ? upper_ : lower_;
+        if (hi && hi->sign != d.sign) return false;
+
+        // Before the exponent, extend the significant prefix with zeros and
+        // nines. The three-digit exponent can reach any finite schema endpoint.
+        auto first = d.digits, last = first;
+        if (!final && !d.has_exponent) {
+            const auto dot = text.find('.');
+            std::size_t spare = kMaxFracDigits;
+            if (dot != std::string_view::npos) {
+                spare -= text.size() - dot - 1;
+            } else if (d.used || text == "-") {
+                spare += kMaxIntDigits - text.size();
+            }
+            if (!d.used) {
+                if (!spare) return false;
+                first[0] = 1;
+            }
+            std::fill(last.begin() + d.used, last.begin() + d.used + spare, 9);
+            if (lo && lo->sign == d.sign && hi && lo->order == hi->order &&
+                !fits_precision(*lo, *hi, d.used + spare)) return false;
+        } else if (!d.used) {
+            return false;
+        }
+
+        // If a mantissa misses an endpoint at the same order, shift it
+        // one decade toward the valid interval.
+        int min_power = -std::numeric_limits<int>::max();
+        int max_power = std::numeric_limits<int>::max();
+        if (lo && lo->sign == d.sign) {
+            min_power = lo->order - d.order;
+            if (last < lo->digits || (lo->exclusive && last == lo->digits)) ++min_power;
+        }
+        if (hi) {
+            max_power = hi->order - d.order;
+            if (first > hi->digits || (hi->exclusive && first == hi->digits)) --max_power;
+        }
+        return exponent_possible(d, min_power, max_power, final);
+    }
+};
+
+namespace {
 
 class SchemaCompiler {
 public:
@@ -902,32 +1037,11 @@ private:
             return id;
         }
 
-        std::optional<double> min_d, max_d;
-        bool excl_min = false, excl_max = false;
-        if (schema.contains("minimum")) min_d = parse_finite_number(schema.at("minimum"), "minimum");
-        if (schema.contains("maximum")) max_d = parse_finite_number(schema.at("maximum"), "maximum");
-        if (schema.contains("exclusiveMinimum")) {
-            const double em = parse_finite_number(schema.at("exclusiveMinimum"), "exclusiveMinimum");
-            if (!min_d || em >= *min_d) {
-                min_d    = em;
-                excl_min = true;
-            }
+        node.kind = CompiledSchema::NodeKind::Number;
+        if (schema.contains("minimum") || schema.contains("maximum") ||
+            schema.contains("exclusiveMinimum") || schema.contains("exclusiveMaximum")) {
+            node.number_range = std::make_shared<CompiledSchema::NumberRange>(schema);
         }
-        if (schema.contains("exclusiveMaximum")) {
-            const double ex = parse_finite_number(schema.at("exclusiveMaximum"), "exclusiveMaximum");
-            if (!max_d || ex <= *max_d) {
-                max_d    = ex;
-                excl_max = true;
-            }
-        }
-        if (min_d && max_d) {
-            if (*min_d > *max_d || ((excl_min || excl_max) && *min_d >= *max_d)) {
-                throw std::invalid_argument("JSON schema numeric bounds are unsatisfiable");
-            }
-        }
-
-        node.kind              = CompiledSchema::NodeKind::Number;
-        node.disallow_negative = min_d && (*min_d >= 0.0);
         return id;
     }
 
@@ -1111,19 +1225,14 @@ private:
 using Frame = StructuredOutputMatcher::Frame;
 using Thread = StructuredOutputMatcher::Thread;
 
-bool frame_can_accept_eos(const Frame& f, const CompiledSchema& schema) noexcept {
+bool frame_can_accept_eos(const Thread& th, const CompiledSchema& schema) noexcept {
+    const auto& f = th.stack.back();
     if (f.kind == Frame::Kind::RootDone) return true;
     if (f.kind == Frame::Kind::NumberBody) {
-        const auto ns = static_cast<Frame::NumState>(f.sub_state);
-        const bool acc = (ns == Frame::NumState::Zero || ns == Frame::NumState::IntDigits ||
-                          ns == Frame::NumState::FracDigits || ns == Frame::NumState::ExpDigits);
-        if (!acc) return false;
+        if (!number_complete(static_cast<NumState>(f.sub_state))) return false;
         const auto& node = schema.node(f.schema_id);
-        if (node.kind == CompiledSchema::NodeKind::Integer && (node.min_int || node.max_int)) {
-            return int_value_in_range(std::string_view(f.num_buf.data(), f.num_len), node.min_int,
-                                      node.max_int);
-        }
-        return true;
+        if (node.number_range) return node.number_range->allows(th.pending_text, true);
+        return int_value_in_range(th.pending_text, node.min_int, node.max_int);
     }
     if (f.kind == Frame::Kind::LiteralBody && !f.flag) {
         const auto& lits = schema.node(f.schema_id).literals;
@@ -1136,7 +1245,7 @@ bool thread_can_accept_eos(const Thread& th, const CompiledSchema& schema) noexc
     if (th.stack.empty()) return false;
     if (th.stack.size() == 1) return th.stack[0].kind == Frame::Kind::RootDone;
     if (th.stack.size() == 2 && th.stack[0].kind == Frame::Kind::RootDone) {
-        return frame_can_accept_eos(th.stack[1], schema);
+        return frame_can_accept_eos(th, schema);
     }
     return false;
 }
@@ -1208,143 +1317,41 @@ void step_byte_thread(const Thread& th, unsigned char b, const CompiledSchema& s
 
 void step_number_byte(const Thread& th, unsigned char b, const CompiledSchema& schema,
                       std::vector<Thread>& out, int depth) {
-    const Frame& f        = th.stack.back();
-    const auto& node      = schema.node(f.schema_id);
-    const bool is_integer = (node.kind == CompiledSchema::NodeKind::Integer);
-    const auto ns         = static_cast<Frame::NumState>(f.sub_state);
-
-    auto emit_num = [&](Frame::NumState next_ns, bool append_buf) {
-        Thread nt  = th;
-        Frame& nf  = nt.stack.back();
-        nf.sub_state = static_cast<std::uint8_t>(next_ns);
-        if (append_buf) {
-            if (nf.num_len >= nf.num_buf.size()) return;
-            nf.num_buf[nf.num_len++] = static_cast<char>(b);
-            if (is_integer && (node.min_int || node.max_int)) {
-                if (!int_prefix_can_reach(std::string_view(nf.num_buf.data(), nf.num_len),
-                                          node.min_int, node.max_int)) {
-                    return;
-                }
-            }
-        }
-        push_unique_thread(out, std::move(nt));
-    };
-
-    auto try_terminate = [&] {
-        if (!frame_can_accept_eos(f, schema)) return;
+    const Frame& f = th.stack.back();
+    const auto& node = schema.node(f.schema_id);
+    const auto next = advance_number(static_cast<NumState>(f.sub_state), b);
+    if (!next) {
+        if (!is_json_post_value_byte(b) || !frame_can_accept_eos(th, schema)) return;
         Thread nt = th;
+        nt.pending_text.clear();
         nt.stack.pop_back();
-        if (!nt.stack.empty()) {
-            step_byte_thread(nt, b, schema, out, depth + 1);
-        }
-    };
-
-    switch (ns) {
-    case Frame::NumState::Start:
-        if (b == '-') {
-            if (!is_integer && node.disallow_negative) return;
-            emit_num(Frame::NumState::AfterMinus, true);
-        } else if (b == '0') {
-            emit_num(Frame::NumState::Zero, true);
-        } else if (b >= '1' && b <= '9') {
-            emit_num(Frame::NumState::IntDigits, true);
-        }
-        return;
-    case Frame::NumState::AfterMinus:
-        if (b == '0') {
-            emit_num(Frame::NumState::Zero, true);
-        } else if (b >= '1' && b <= '9') {
-            emit_num(Frame::NumState::IntDigits, true);
-        }
-        return;
-    case Frame::NumState::Zero:
-        if (!is_integer && b == '.') {
-            Thread nt        = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::AfterDot);
-            nt.stack.back().count     = 0;
-            push_unique_thread(out, std::move(nt));
-        } else if (!is_integer && (b == 'e' || b == 'E')) {
-            Thread nt        = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::AfterExp);
-            nt.stack.back().count     = 0;
-            push_unique_thread(out, std::move(nt));
-        } else {
-            try_terminate();
-        }
-        return;
-    case Frame::NumState::IntDigits:
-        if (is_digit(b)) {
-            if (f.num_len < kMaxIntDigits) emit_num(Frame::NumState::IntDigits, true);
-        } else if (!is_integer && b == '.') {
-            Thread nt        = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::AfterDot);
-            nt.stack.back().count     = 0;
-            push_unique_thread(out, std::move(nt));
-        } else if (!is_integer && (b == 'e' || b == 'E')) {
-            Thread nt        = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::AfterExp);
-            nt.stack.back().count     = 0;
-            push_unique_thread(out, std::move(nt));
-        } else {
-            try_terminate();
-        }
-        return;
-    case Frame::NumState::AfterDot:
-        if (is_digit(b)) {
-            Thread nt                 = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::FracDigits);
-            nt.stack.back().count     = 1;
-            push_unique_thread(out, std::move(nt));
-        }
-        return;
-    case Frame::NumState::FracDigits:
-        if (is_digit(b)) {
-            if (f.count < kMaxFracDigits) {
-                Thread nt = th;
-                ++nt.stack.back().count;
-                push_unique_thread(out, std::move(nt));
-            }
-        } else if (b == 'e' || b == 'E') {
-            Thread nt                 = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::AfterExp);
-            nt.stack.back().count     = 0;
-            push_unique_thread(out, std::move(nt));
-        } else {
-            try_terminate();
-        }
-        return;
-    case Frame::NumState::AfterExp:
-        if (b == '+' || b == '-') {
-            Thread nt                 = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::AfterExpSign);
-            push_unique_thread(out, std::move(nt));
-        } else if (is_digit(b)) {
-            Thread nt                 = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::ExpDigits);
-            nt.stack.back().count     = 1;
-            push_unique_thread(out, std::move(nt));
-        }
-        return;
-    case Frame::NumState::AfterExpSign:
-        if (is_digit(b)) {
-            Thread nt                 = th;
-            nt.stack.back().sub_state = static_cast<std::uint8_t>(Frame::NumState::ExpDigits);
-            nt.stack.back().count     = 1;
-            push_unique_thread(out, std::move(nt));
-        }
-        return;
-    case Frame::NumState::ExpDigits:
-        if (is_digit(b)) {
-            if (f.count < kMaxExpDigits) {
-                Thread nt = th;
-                ++nt.stack.back().count;
-                push_unique_thread(out, std::move(nt));
-            }
-        } else {
-            try_terminate();
-        }
+        if (!nt.stack.empty()) step_byte_thread(nt, b, schema, out, depth + 1);
         return;
     }
+    if (node.kind == CompiledSchema::NodeKind::Integer &&
+        (*next == NumState::AfterDot || *next == NumState::AfterExp)) return;
+
+    std::uint32_t count = f.count + 1;
+    if (*next == NumState::AfterDot || *next == NumState::AfterExp || *next == NumState::AfterExpSign) {
+        count = 0;
+    } else {
+        const auto limit = *next == NumState::FracDigits ? kMaxFracDigits :
+                           *next == NumState::ExpDigits ? kMaxExpDigits : kMaxIntDigits;
+        if (count > limit) return;
+    }
+
+    Thread nt = th;
+    if (node.number_range || node.min_int || node.max_int) {
+        nt.pending_text.push_back(static_cast<char>(b));
+        if (node.number_range) {
+            if (!node.number_range->allows(nt.pending_text, false)) return;
+        } else if (!int_prefix_can_reach(nt.pending_text, node.min_int, node.max_int)) {
+            return;
+        }
+    }
+    nt.stack.back().sub_state = static_cast<std::uint8_t>(*next);
+    nt.stack.back().count = count;
+    push_unique_thread(out, std::move(nt));
 }
 
 void step_literal_byte(const Thread& th, unsigned char b, const CompiledSchema& schema,
@@ -1411,7 +1418,7 @@ void step_string_byte(const Thread& th, unsigned char b, const CompiledSchema& s
     const std::optional<std::uint32_t> max_len = is_obj_key ? std::optional<std::uint32_t>(512u) : node.max_length;
 
     auto track_key = [&](Thread& nt) {
-        if (!nt.additional_key.empty()) nt.additional_key.push_back(static_cast<char>(b));
+        if (!nt.pending_text.empty()) nt.pending_text.push_back(static_cast<char>(b));
     };
 
     if (f.utf8_rem > 0) {
@@ -1443,15 +1450,15 @@ void step_string_byte(const Thread& th, unsigned char b, const CompiledSchema& s
     if (b == '"') {
         if (f.count < min_len) return;
         Thread nt = th;
-        if (!nt.additional_key.empty()) {
-            nt.additional_key.push_back('"');
-            const auto key = OrderedJson::parse(nt.additional_key, nullptr, false);
+        if (!nt.pending_text.empty()) {
+            nt.pending_text.push_back('"');
+            const auto key = OrderedJson::parse(nt.pending_text, nullptr, false);
             if (!key.is_string()) return;
             const auto& name = key.get_ref<const std::string&>();
             for (const auto& property : node.properties) {
                 if (name == property.name) return;
             }
-            nt.additional_key.clear();
+            nt.pending_text.clear();
         }
         nt.stack.pop_back();
         push_unique_thread(out, std::move(nt));
@@ -1623,7 +1630,7 @@ void step_object_key_open(const Thread& th, const CompiledSchema& schema, std::v
         key_f.kind      = Frame::Kind::StringBody;
         key_f.schema_id = f.schema_id;
         key_f.flag      = true;  // is_object_key
-        if (!obj.properties.empty()) nt.additional_key.push_back('"');
+        if (!obj.properties.empty()) nt.pending_text.push_back('"');
         nt.stack.push_back(key_f);
         push_unique_thread(out, std::move(nt));
     }
@@ -2141,20 +2148,6 @@ void CompiledSchema::validate_response_format(const ResponseFormat& format) {
 // -----------------------------------------------------------------------------------------------
 // StructuredOutputMatcher
 
-bool StructuredOutputMatcher::Frame::operator==(const Frame& o) const noexcept {
-    if (kind != o.kind || schema_id != o.schema_id || aux_schema_id != o.aux_schema_id ||
-        count != o.count || prop_idx != o.prop_idx || hi_idx != o.hi_idx ||
-        ws_count != o.ws_count || sub_state != o.sub_state || hex_rem != o.hex_rem ||
-        utf8_rem != o.utf8_rem || utf8_min != o.utf8_min || utf8_max != o.utf8_max ||
-        flag != o.flag || num_len != o.num_len) {
-        return false;
-    }
-    if (kind == Kind::NumberBody && num_len > 0) {
-        return std::memcmp(num_buf.data(), o.num_buf.data(), num_len) == 0;
-    }
-    return true;
-}
-
 StructuredOutputMatcher::StructuredOutputMatcher(std::shared_ptr<const VocabIndex> vocab,
                                                  std::shared_ptr<const CompiledSchema> schema,
                                                  bool starts_in_reasoning)
@@ -2534,7 +2527,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
             const std::uint32_t min_len = is_obj_key ? 0u : node.min_length;
             const std::optional<std::uint32_t> max_len =
                 is_obj_key ? std::optional<std::uint32_t>(512u) : node.max_length;
-            const bool has_key_collision_guard = !th.additional_key.empty();
+            const bool has_key_collision_guard = !th.pending_text.empty();
 
             if (f.utf8_rem > 0) {
                 need_str_utf8_cont = true;
@@ -2652,7 +2645,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
                 need_num_start = true;
             } else {
                 need_num_cont = true;
-                if (frame_can_accept_eos(f, *schema_) && th.stack.size() >= 2) {
+                if (frame_can_accept_eos(th, *schema_) && th.stack.size() >= 2) {
                     add_structural_for_frame(th.stack[th.stack.size() - 2]);
                 }
             }

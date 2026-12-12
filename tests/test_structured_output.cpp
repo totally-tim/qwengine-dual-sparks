@@ -483,6 +483,59 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
                 "s11 rejects negative prob");
     }
 
+    {
+        const auto prob = text::CompiledSchema::from_json_schema(R"({
+            "type":"number", "minimum":0, "maximum":1
+        })");
+        require(!accepts_json_text(vocab, prob, "5"), "number above maximum");
+        require(!accepts_json_text(vocab, prob, "1.000000000000000000000001"),
+                "do not round a decimal down onto its maximum");
+        require(accepts_json_text(vocab, prob, "5e-1", true, "prob_exp"),
+                "a valid exponent can bring a prefix back into range");
+        require(accepts_json_text(vocab, prob, "1.0E+00"), "inclusive upper bound");
+        require(accepts_json_text(vocab, prob, "0.0"), "inclusive lower bound");
+        require(!accepts_json_text(vocab, prob, "5e-0"), "negative zero exponent still means zero");
+
+        const auto narrow = text::CompiledSchema::from_json_schema(R"({
+            "type":"number", "exclusiveMinimum":0.1234, "exclusiveMaximum":0.1235
+        })");
+        require(accepts_json_text(vocab, narrow, "1.2345e-1", true, "narrow_exp"),
+                "value strictly between fractional bounds");
+        require(!accepts_json_text(vocab, narrow, "0.1234"), "exclusive lower bound");
+        require(!accepts_json_text(vocab, narrow, "1235E-4"), "exclusive upper bound");
+        text::StructuredOutputMatcher m(vocab, narrow, false);
+        auto allows = [&](std::string_view digit) {
+            return m.is_token_allowed(vocab->tokenizer().encode(digit).at(0));
+        };
+        require(!allows("9") && allows("1") && allows("0"), "exclude prefixes no exponent can fix");
+        for (auto id : vocab->tokenizer().encode("12345e")) {
+            require(m.advance_token(id), "valid mantissa and exponent marker");
+        }
+        require(!allows("+") && !allows("1") && allows("-"), "negative exponent required");
+        assert_mask_matches_bruteforce(m, *vocab, "negative_exponent");
+
+        const auto boundary = text::CompiledSchema::from_json_schema(R"({
+            "type":"number", "exclusiveMaximum":0.45751
+        })");
+        require(accepts_json_text(vocab, boundary, "0.457509999999999999999999"),
+                "retain the decimal side of a rounded endpoint");
+        require(!accepts_json_text(vocab, boundary, "0.45751"), "reject the endpoint itself");
+
+        const auto neg = text::CompiledSchema::from_json_schema(R"({
+            "type":"array", "items":{"type":"number","minimum":-12.5,"exclusiveMaximum":-9}
+        })");
+        require(accepts_json_text(vocab, neg, "[-12.5,-1e1,-91e-1]", true, "negative_array"),
+                "negative bounds apply inside arrays");
+        require(!accepts_json_text(vocab, neg, "[-12.51]"), "negative minimum");
+        require(!accepts_json_text(vocab, neg, "[-9, -10]"), "delimiter after excluded negative endpoint");
+
+        const auto exact = text::CompiledSchema::from_json_schema(R"({
+            "type":"number","minimum":9007199254740993,"maximum":9007199254740993
+        })");
+        require(accepts_json_text(vocab, exact, "9.007199254740993e15"), "exact power-of-ten rescaling");
+        require(!accepts_json_text(vocab, exact, "9007199254740992"), "retain exact integer endpoint");
+    }
+
     // 12. Boolean & Null
     {
         auto s = text::CompiledSchema::from_json_schema(R"({
