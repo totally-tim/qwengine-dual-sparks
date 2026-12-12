@@ -105,6 +105,11 @@ target_link_libraries(test_qsa_prefill PRIVATE
   CUDA::cudart)
 add_test(NAME qsa_prefill COMMAND test_qsa_prefill)
 
+add_executable(test_vision_sideband test_vision_sideband.cpp)
+qwengine_internal_includes(test_vision_sideband)
+target_link_libraries(test_vision_sideband PRIVATE qwengine_text)
+add_test(NAME vision_sideband COMMAND test_vision_sideband)
+
 add_executable(test_vision_determinism test_vision_determinism.cu)
 qwengine_internal_includes(test_vision_determinism)
 target_link_libraries(test_vision_determinism PRIVATE

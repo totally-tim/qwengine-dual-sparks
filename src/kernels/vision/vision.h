@@ -50,10 +50,12 @@ void vision_qkv_rope_split(const __nv_bfloat16* qkv, const __nv_bfloat16* qkv_bi
                            int32_t grid_h, int32_t grid_w, cudaStream_t stream);
 
 // Bidirectional tiled BF16 FlashAttention (m16n8k16 MMA, FP32 online softmax, O(N) memory).
-// Q, K, V: [16, N, 72] BF16 -> out: [N, 1152] BF16 (token-major).
+// All K and V rows remain visible. Only queries [first, first+rows) are
+// evaluated and stored at the same offsets in the token-major output.
+// Q, K, V: [16, N, 72] BF16 -> out: [N, 1152] BF16.
 void vision_flash_attention_bf16(const __nv_bfloat16* q, const __nv_bfloat16* k,
                                  const __nv_bfloat16* v, __nv_bfloat16* out, int32_t n_patches,
-                                 cudaStream_t stream);
+                                 int32_t first, int32_t rows, cudaStream_t stream);
 
 // residual[i] = bf16(float(residual[i]) + float(x[i]) + float(bias[i % cols])).
 void vision_bias_residual_add(__nv_bfloat16* residual, const __nv_bfloat16* x,

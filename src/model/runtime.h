@@ -19,6 +19,7 @@
 #include "model/loop_weights.h"
 #include "model/state.h"
 #include "model/vision_encoder.h"
+#include "model/vision_input.h"
 #include "model/weights.h"
 #include "model/workspace.h"
 #include "qwengine/types.h"
@@ -71,14 +72,6 @@ struct RuntimeOptions {
 
     // Multimodal Qwen4-VL ViT vision encoder.
     bool enable_vision               = true;
-};
-
-struct VisionImageInput {
-    int32_t grid_h          = 0;
-    int32_t grid_w          = 0;
-    const uint16_t* patches = nullptr;  // host BF16 [grid_h * grid_w * 1536]
-    int32_t token_offset    = 0;        // prompt token offset of first <|image_pad|>
-    int32_t token_count     = 0;        // (grid_h / 2) * (grid_w / 2)
 };
 
 struct VisionPrefillInput {
@@ -196,9 +189,9 @@ public:
     void set_rope_delta(int32_t delta) noexcept { rope_delta_ = delta; }
     [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
 
-    // Encodes all images whose token spans intersect [min_token_pos, inf) into a reusable GPU buffer.
-    EncodedVisionBatch encode_vision(std::span<const VisionImageInput> images,
-                                     int32_t min_token_pos = 0);
+    // Appends images from this chunk to a retained batch, or starts one with an empty batch.
+    void encode_vision(std::span<const VisionImageInput> images, int32_t min_token_pos,
+                       EncodedVisionBatch& batch);
 
     // Eager single-sequence prefill of `tokens` at the current position (chunks of prefill_chunk).
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,

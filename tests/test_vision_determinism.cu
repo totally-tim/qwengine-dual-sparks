@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -36,6 +37,74 @@ void require(bool cond, const char* msg) {
         std::fprintf(stderr, "FAIL: %s\n", msg);
         std::exit(1);
     }
+}
+
+void test_vision_attention_rows() {
+    using namespace vision_dims;
+    using B = __nv_bfloat16;
+    constexpr int width = kVisionHidden;
+    for (int n : {4, 68, 324, 784, 1024, 1764}) {
+        const auto count = std::size_t(n) * width;
+        const auto bytes = count * sizeof(B);
+        DeviceBuffer q(bytes), k(bytes), v(bytes), y(bytes);
+        std::vector<B> input(count), full(count), half(count);
+        auto run = [&](int first, int rows) {
+            vision_flash_attention_bf16(static_cast<B*>(q.p), static_cast<B*>(k.p),
+                                        static_cast<B*>(v.p), static_cast<B*>(y.p), n,
+                                        first, rows, nullptr);
+        };
+        // At zero logits every output must average both halves of V, including a partial tile.
+        CUDA_CHECK(cudaMemset(q.p, 0, bytes));
+        CUDA_CHECK(cudaMemset(k.p, 0, bytes));
+        for (int h = 0; h < kVisionHeads; ++h) {
+            for (int i = 0; i < n; ++i) {
+                for (int d = 0; d < kVisionHeadDim; ++d) {
+                    const int col = h * kVisionHeadDim + d;
+                    const float value = 2 + col % 23 + (i < n / 2 ? -1 : 1);
+                    input[(h * n + i) * kVisionHeadDim + d] = __float2bfloat16_rn(value);
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpy(v.p, input.data(), bytes, cudaMemcpyHostToDevice));
+        run(0, n);
+        CUDA_CHECK(cudaMemcpy(full.data(), y.p, bytes, cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < count; ++i) {
+            require(__bfloat162float(full[i]) == 2 + (i % width) % 23, "incorrect vision V mean");
+        }
+
+        for (auto* buf : {&q, &k, &v}) {
+            unsigned seed = buf == &q ? 17 : buf == &k ? 23 : 41;
+            for (auto& x : input) {
+                seed = 1664525u * seed + 1013904223u;
+                x = __float2bfloat16_rn(static_cast<int>(seed >> 24) / 64.f - 2.f);
+            }
+            CUDA_CHECK(cudaMemcpy(buf->p, input.data(), bytes, cudaMemcpyHostToDevice));
+        }
+        run(0, n);
+        CUDA_CHECK(cudaMemcpy(full.data(), y.p, bytes, cudaMemcpyDeviceToHost));
+        for (int first : {0, n / 2}) {
+            CUDA_CHECK(cudaMemset(y.p, 0xff, bytes));
+            run(first, n / 2);
+            CUDA_CHECK(cudaMemcpy(half.data(), y.p, bytes, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < n; ++i) {
+                const bool local = i >= first && i < first + n / 2;
+                for (int d = 0; d < width; ++d) {
+                    const int p = i * width + d;
+                    const auto bits = local ? __bfloat16_as_ushort(full[p]) : 0xffffu;
+                    require(__bfloat16_as_ushort(half[p]) == bits, "incorrect or out-of-range attention write");
+                }
+            }
+        }
+        run(n, 0);
+        for (int first : {-1, n / 2 + 1}) {
+            try {
+                run(first, n / 2);
+                require(false, "accepted invalid vision row range");
+            } catch (const std::invalid_argument&) {
+            }
+        }
+    }
+    std::puts("  Vision attention: all keys, exact split queries and untouched peer rows");
 }
 
 void test_vision_layernorm_determinism_and_accuracy() {
@@ -169,6 +238,7 @@ int main() {
     std::printf("[test_vision_determinism]\n");
     test_vision_layernorm_determinism_and_accuracy();
     test_vision_cublas_determinism();
+    test_vision_attention_rows();
     std::printf("PASS\n");
     return 0;
 }

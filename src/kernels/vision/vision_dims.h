@@ -34,5 +34,6 @@ inline constexpr float kVisionLayerNormEps  = 1e-6f;
 inline constexpr float kVisionRopeTheta     = 10000.0f;
 inline constexpr int32_t kVisionMinPixels   = 65536;     // preprocessor_config shortest_edge
 inline constexpr int32_t kVisionMaxPixels   = 16777216;  // preprocessor_config longest_edge
+inline constexpr int32_t kVisionMaxPatches = kVisionMaxPixels / (kVisionPatchSize * kVisionPatchSize);
 
 }  // namespace qwengine::vision_dims

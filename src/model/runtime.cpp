@@ -377,40 +377,46 @@ void ModelRuntime::reset_sequence() {
     reset_dflash_supplement();
 }
 
-EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput> images,
-                                               int32_t min_token_pos) {
-    EncodedVisionBatch batch;
-    if (images.empty()) return batch;
+void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32_t min_token_pos,
+                                 EncodedVisionBatch& batch) {
+    if (images.empty()) return;
     if (!vision_encoder_) {
         throw std::runtime_error("encode_vision: vision encoder is not loaded");
     }
-    int64_t total_tokens = 0;
+    const auto retained = batch.token_positions.size();
+    std::size_t total = retained;
     for (const auto& img : images) {
         if (img.token_offset + img.token_count <= min_token_pos) continue;
-        total_tokens += img.token_count;
+        total += img.token_count;
     }
-    if (total_tokens <= 0) return batch;
+    if (total == retained) return;
 
-    const std::size_t need_bytes =
-        static_cast<std::size_t>(total_tokens) * dims::kHidden * sizeof(__nv_bfloat16);
+    constexpr std::size_t row_bytes = dims::kHidden * sizeof(__nv_bfloat16);
+    const auto need_bytes = total * row_bytes;
+    // Keep the source alive until the stream has copied the retained embeddings.
+    DeviceBuffer previous;
     if (vision_embed_buf_.bytes < need_bytes) {
+        previous = std::move(vision_embed_buf_);
         vision_embed_buf_ = DeviceBuffer(need_bytes);
+        if (retained) {
+            CUDA_CHECK(cudaMemcpyAsync(vision_embed_buf_.p, previous.p, retained * row_bytes,
+                                       cudaMemcpyDeviceToDevice, stream_));
+        }
     }
     auto* dst = static_cast<__nv_bfloat16*>(vision_embed_buf_.p);
-    batch.token_positions.reserve(static_cast<std::size_t>(total_tokens));
-    int64_t cursor = 0;
+    batch.token_positions.reserve(total);
+    const auto handle = comm_ ? comm_->device_handle() : comm::DeviceCommHandle{};
     for (const auto& img : images) {
         if (img.token_offset + img.token_count <= min_token_pos) continue;
         vision_encoder_->encode_image(img.patches, img.grid_h, img.grid_w,
-                                      dst + cursor * dims::kHidden, stream_);
+                                      dst + batch.token_positions.size() * dims::kHidden,
+                                      stream_, handle);
         for (int32_t i = 0; i < img.token_count; ++i) {
             batch.token_positions.push_back(img.token_offset + i);
         }
-        cursor += img.token_count;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     batch.embeds = dst;
-    return batch;
 }
 
 void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {

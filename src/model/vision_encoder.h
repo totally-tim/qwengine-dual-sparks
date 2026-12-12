@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <memory>
 
+namespace qwengine::comm { struct DeviceCommHandle; }
+
 namespace qwengine::model {
 
 struct VisionBlockWeights {
@@ -44,17 +46,17 @@ public:
     VisionEncoder(const VisionEncoder&)            = delete;
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
-    // Encodes one image's host BF16 patches [grid_h * grid_w, 1536] into device BF16
+    // Encodes rank 0's host BF16 patches [grid_h * grid_w, 1536] into device BF16
     // embeddings [(grid_h/2) * (grid_w/2), 2048] at `out_dev`.
     void encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,
-                      __nv_bfloat16* out_dev, cudaStream_t stream);
+                      __nv_bfloat16* out_dev, cudaStream_t stream,
+                      const comm::DeviceCommHandle& handle);
 
     [[nodiscard]] std::size_t vram_bytes() const noexcept { return weights_buf_.bytes; }
     [[nodiscard]] std::size_t scratch_bytes() const noexcept { return scratch_buf_.bytes; }
 
 private:
     VisionEncoder() = default;
-    void ensure_scratch(int32_t max_patches);
 
     DeviceBuffer weights_buf_;
     const __nv_bfloat16* patch_proj_w_  = nullptr;  // [1152, 1536]
@@ -71,17 +73,6 @@ private:
     kernels::VisionCublas cublas_;
     DeviceBuffer cublas_ws_;
     DeviceBuffer scratch_buf_;
-    int32_t scratch_cap_patches_ = 0;
-
-    // Slice pointers inside scratch_buf_.
-    __nv_bfloat16* ws_patches_ = nullptr;  // [N, 1536]
-    __nv_bfloat16* ws_x_       = nullptr;  // [N, 1152]
-    __nv_bfloat16* ws_norm_    = nullptr;  // [N, 1152]
-    __nv_bfloat16* ws_qkv_     = nullptr;  // [N, 3456] (also aliases ws_mlp_ [N, 4304])
-    __nv_bfloat16* ws_q_       = nullptr;  // [16, N, 72]
-    __nv_bfloat16* ws_k_       = nullptr;  // [16, N, 72]
-    __nv_bfloat16* ws_v_       = nullptr;  // [16, N, 72]
-    __nv_bfloat16* ws_tmp_     = nullptr;  // [N, 1152]
 };
 
 }  // namespace qwengine::model

@@ -18,7 +18,7 @@
 #include "core/model_dims.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
-#include "kernels/vision/vision_dims.h"
+#include "engine/vision_sideband.h"
 #include "model/batch_step_runner.h"
 #include "model/loop_weights.h"
 #include "model/runtime.h"
@@ -209,164 +209,10 @@ std::vector<std::uint64_t> compute_page_vision_hashes(const text::PreparedText& 
     return hashes;
 }
 
-// Chunk-scoped multimodal vision sideband broadcast from Rank 0 -> Rank 1 on PrefillChunk.
-struct VisionSidebandImage {
-    std::int32_t grid_h       = 0;
-    std::int32_t grid_w       = 0;
-    std::int32_t token_offset = 0;
-    std::int32_t token_count  = 0;
-    std::vector<std::uint16_t> patches;
-};
-
-struct VisionChunkSideband {
-    std::int32_t rope_delta = 0;
-    std::vector<std::int32_t> mrope_t;  // len = T + 1 (last element = block_start)
-    std::vector<std::int32_t> mrope_h;  // len = T + 1
-    std::vector<std::int32_t> mrope_w;  // len = T + 1
-    std::vector<VisionSidebandImage> images;
-};
-
-VisionChunkSideband build_vision_chunk_sideband(const text::PreparedText& prompt,
-                                                std::uint32_t start_pos, std::uint32_t T) {
-    VisionChunkSideband sb;
-    sb.rope_delta = prompt.mrope_delta;
-    const std::size_t ld = static_cast<std::size_t>(T) + 1u;
-    sb.mrope_t.resize(ld);
-    sb.mrope_h.resize(ld);
-    sb.mrope_w.resize(ld);
-
-    auto mrope_at = [&](const std::vector<std::int32_t>& arr, std::uint32_t pos) -> std::int32_t {
-        if (pos < arr.size()) return arr[pos];
-        return static_cast<std::int32_t>(pos) + prompt.mrope_delta;
-    };
-    for (std::uint32_t i = 0; i < T; ++i) {
-        sb.mrope_t[i] = mrope_at(prompt.mrope_t, start_pos + i);
-        sb.mrope_h[i] = mrope_at(prompt.mrope_h, start_pos + i);
-        sb.mrope_w[i] = mrope_at(prompt.mrope_w, start_pos + i);
-    }
-    const std::uint32_t blk_start = (start_pos / 4u) * 4u;
-    sb.mrope_t[T]                 = mrope_at(prompt.mrope_t, blk_start);
-    sb.mrope_h[T]                 = mrope_at(prompt.mrope_h, blk_start);
-    sb.mrope_w[T]                 = mrope_at(prompt.mrope_w, blk_start);
-
-    const std::int32_t chunk_lo = static_cast<std::int32_t>(start_pos);
-    const std::int32_t chunk_hi = static_cast<std::int32_t>(start_pos + T);
-    for (const auto& pi : prompt.images) {
-        if (pi.token_offset + pi.token_count > chunk_lo && pi.token_offset < chunk_hi) {
-            VisionSidebandImage img;
-            img.grid_h       = pi.image.grid_h;
-            img.grid_w       = pi.image.grid_w;
-            img.token_offset = pi.token_offset;
-            img.token_count  = pi.token_count;
-            img.patches      = pi.image.patches_bf16;
-            sb.images.push_back(std::move(img));
-        }
-    }
-    return sb;
-}
-
-std::vector<std::uint8_t> serialize_vision_sideband(const VisionChunkSideband& sb) {
-    std::vector<std::uint8_t> buf;
-    auto append_raw = [&](const void* src, std::size_t n) {
-        const auto* p = static_cast<const std::uint8_t*>(src);
-        buf.insert(buf.end(), p, p + n);
-    };
-    auto append_u32 = [&](std::uint32_t v) { append_raw(&v, sizeof(v)); };
-    auto append_i32 = [&](std::int32_t v) { append_raw(&v, sizeof(v)); };
-
-    const std::uint32_t mlen = static_cast<std::uint32_t>(sb.mrope_t.size());
-    append_i32(sb.rope_delta);
-    append_u32(mlen);
-    if (mlen > 0) {
-        append_raw(sb.mrope_t.data(), sizeof(std::int32_t) * mlen);
-        append_raw(sb.mrope_h.data(), sizeof(std::int32_t) * mlen);
-        append_raw(sb.mrope_w.data(), sizeof(std::int32_t) * mlen);
-    }
-    const std::uint32_t nimg = static_cast<std::uint32_t>(sb.images.size());
-    append_u32(nimg);
-    for (const auto& img : sb.images) {
-        append_i32(img.grid_h);
-        append_i32(img.grid_w);
-        append_i32(img.token_offset);
-        append_i32(img.token_count);
-        const std::uint32_t plen = static_cast<std::uint32_t>(img.patches.size());
-        append_u32(plen);
-        if (plen > 0) {
-            append_raw(img.patches.data(), sizeof(std::uint16_t) * plen);
-        }
-    }
-    return buf;
-}
-
-VisionChunkSideband deserialize_vision_sideband(std::span<const std::uint8_t> bytes,
-                                                std::size_t chunk_tokens) {
-    std::size_t off = 0;
-    auto read_raw   = [&](void* dst, std::size_t n) {
-        if (n > bytes.size() - off) {
-            throw std::runtime_error("deserialize_vision_sideband: truncated buffer");
-        }
-        if (n > 0) std::memcpy(dst, bytes.data() + off, n);
-        off += n;
-    };
-    auto read_u32 = [&] {
-        std::uint32_t v = 0;
-        read_raw(&v, sizeof(v));
-        return v;
-    };
-    auto read_i32 = [&] {
-        std::int32_t v = 0;
-        read_raw(&v, sizeof(v));
-        return v;
-    };
-
-    VisionChunkSideband sb;
-    sb.rope_delta            = read_i32();
-    const std::uint32_t mlen = read_u32();
-    if (mlen != chunk_tokens + 1 || mlen > (bytes.size() - off) / (3 * sizeof(std::int32_t))) {
-        throw std::runtime_error("invalid vision position count");
-    }
-    sb.mrope_t.resize(mlen);
-    sb.mrope_h.resize(mlen);
-    sb.mrope_w.resize(mlen);
-    if (mlen > 0) {
-        read_raw(sb.mrope_t.data(), sizeof(std::int32_t) * mlen);
-        read_raw(sb.mrope_h.data(), sizeof(std::int32_t) * mlen);
-        read_raw(sb.mrope_w.data(), sizeof(std::int32_t) * mlen);
-    }
-    const std::uint32_t nimg = read_u32();
-    if (nimg > chunk_tokens || nimg > (bytes.size() - off) / (5 * sizeof(std::uint32_t))) {
-        throw std::runtime_error("invalid vision image count");
-    }
-    sb.images.reserve(nimg);
-    for (std::uint32_t i = 0; i < nimg; ++i) {
-        VisionSidebandImage img;
-        img.grid_h               = read_i32();
-        img.grid_w               = read_i32();
-        img.token_offset         = read_i32();
-        img.token_count          = read_i32();
-        const std::uint32_t plen = read_u32();
-        const std::int64_t patches = std::int64_t(img.grid_h) * img.grid_w;
-        if (img.grid_h <= 0 || img.grid_w <= 0 || img.grid_h % 2 || img.grid_w % 2 ||
-            img.token_offset < 0 || img.token_count <= 0 ||
-            patches != std::int64_t(img.token_count) * vision_dims::kVisionMergeUnit ||
-            patches != plen / vision_dims::kVisionPatchDim || plen % vision_dims::kVisionPatchDim ||
-            plen > (bytes.size() - off) / sizeof(std::uint16_t)) {
-            throw std::runtime_error("invalid vision patch dimensions");
-        }
-        img.patches.resize(plen);
-        if (plen > 0) {
-            read_raw(img.patches.data(), sizeof(std::uint16_t) * plen);
-        }
-        sb.images.push_back(std::move(img));
-    }
-    if (off != bytes.size()) {
-        throw std::runtime_error("deserialize_vision_sideband: trailing bytes");
-    }
-    return sb;
-}
+using engine::VisionChunkSideband;
 
 constexpr std::size_t kMaxControlFrameBytes = 256ULL << 20;
-constexpr std::uint32_t kTp2HelloMagic      = 0x54503248u;  // "TP2H"
+constexpr std::uint32_t kTp2HelloMagic      = 0x54503256u;  // "TP2V": vision patches use the GPU link
 constexpr std::uint32_t kTp2PrefillMagic    = 0x54503250u;  // "TP2P"
 
 struct Tp2SessionHello {
@@ -713,6 +559,8 @@ private:
     // Engine-thread state.
     std::int32_t eos_token_ = dims::kEosToken;
     std::unique_ptr<model::ModelRuntime> rt_;
+    engine::VisionTail vision_tail_;
+    model::EncodedVisionBatch vision_batch_;
     std::unique_ptr<model::StepRunner> runner_;
     std::unique_ptr<model::BatchStepRunner> batch_runner_;
     std::unique_ptr<engine::SpeculationController> controller_;
@@ -1261,7 +1109,6 @@ double Engine::Impl::execute_step_plan(
             reset_slot_lookup(pf.active_slot);
         }
 
-        model::EncodedVisionBatch encoded_vision;
         std::vector<std::int32_t> vision_chunk_pos;
         model::VisionChunkInput vci{};
         const model::VisionChunkInput* vci_ptr = nullptr;
@@ -1279,18 +1126,11 @@ double Engine::Impl::execute_step_plan(
             vci.rope_delta        = vision_sb->rope_delta;
 
             if (!vision_sb->images.empty()) {
-                std::vector<model::VisionImageInput> imgs;
-                imgs.reserve(vision_sb->images.size());
-                for (const auto& img : vision_sb->images) {
-                    model::VisionImageInput vii;
-                    vii.grid_h       = img.grid_h;
-                    vii.grid_w       = img.grid_w;
-                    vii.patches      = img.patches.data();
-                    vii.token_offset = img.token_offset;
-                    vii.token_count  = img.token_count;
-                    imgs.push_back(vii);
-                }
-                encoded_vision = rt_->encode_vision(imgs, p0);
+                if (!vision_sb->reuse_first) vision_batch_ = {};
+                const auto images = std::span(vision_sb->images).subspan(vision_sb->reuse_first ? 1 : 0);
+                rt_->encode_vision(images, p0, vision_batch_);
+                vision_tail_ = vision_sb->tail(pf);
+                const auto& encoded_vision = vision_batch_;
                 if (debug_hash && encoded_vision.embeds != nullptr &&
                     !encoded_vision.token_positions.empty()) {
                     dbg_h_vision = tp2_fnv1a64_dev(
@@ -2481,15 +2321,13 @@ void Engine::Impl::run_batched_rank0() {
 
                 std::optional<VisionChunkSideband> vision_sb;
                 if (ctx.rq->prompt.has_vision()) {
-                    vision_sb = build_vision_chunk_sideband(
-                        ctx.rq->prompt, plan.prefill.start_pos,
-                        static_cast<std::uint32_t>(plan.prefill.tokens.size()));
+                    vision_sb = VisionChunkSideband::build(ctx.rq->prompt, plan.prefill, vision_tail_);
                 }
                 if (comm != nullptr) {
                     const std::uint8_t has_vis = vision_sb.has_value() ? 1u : 0u;
                     comm->send_control(&has_vis, sizeof(has_vis));
                     if (vision_sb.has_value()) {
-                        send_control_frame(comm, serialize_vision_sideband(*vision_sb));
+                        send_control_frame(comm, vision_sb->serialize());
                     }
                 }
 
@@ -2837,7 +2675,7 @@ void Engine::Impl::run_batched_rank1() {
                 std::optional<VisionChunkSideband> vision_sb;
                 if (has_vis != 0u) {
                     const auto sb_bytes = recv_control_frame(comm);
-                    vision_sb           = deserialize_vision_sideband(sb_bytes, plan.prefill.tokens.size());
+                    vision_sb           = VisionChunkSideband::read(sb_bytes, plan.prefill, vision_tail_);
                 }
                 (void)execute_step_plan(plan, vision_sb ? &(*vision_sb) : nullptr, step_masks_ptr,
                                         nullptr, nullptr);
@@ -3113,7 +2951,7 @@ void Engine::Impl::process(RequestState& rq) {
                     vii.token_count  = pi.token_count;
                     imgs.push_back(vii);
                 }
-                encoded_vision          = rt_->encode_vision(imgs, reused);
+                rt_->encode_vision(imgs, reused, encoded_vision);
                 vpi.mrope_t             = rq.prompt.mrope_t.data();
                 vpi.mrope_h             = rq.prompt.mrope_h.data();
                 vpi.mrope_w             = rq.prompt.mrope_w.data();

@@ -1,5 +1,6 @@
 #include "model/vision_encoder.h"
 
+#include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "core/host_memory.h"
 
@@ -112,107 +113,114 @@ std::unique_ptr<VisionEncoder> VisionEncoder::try_load(const SafetensorsModel& s
     return enc;
 }
 
-void VisionEncoder::ensure_scratch(int32_t max_patches) {
-    if (max_patches <= scratch_cap_patches_) return;
-    // Grow cleanly (minimum 4096 patches to avoid repeated reallocs on small images).
-    const int32_t cap = std::max<int32_t>(max_patches, 4096);
-    const auto bytes_bf16 = [](int64_t elems) -> std::size_t {
-        return align_up(static_cast<std::size_t>(elems) * sizeof(__nv_bfloat16));
-    };
-
-    const std::size_t sz_patches = bytes_bf16(int64_t(cap) * vision_dims::kVisionPatchDim);  // 1536
-    const std::size_t sz_x       = bytes_bf16(int64_t(cap) * vision_dims::kVisionHidden);    // 1152
-    const std::size_t sz_norm    = bytes_bf16(int64_t(cap) * vision_dims::kVisionHidden);    // 1152
-    // Shared between qkv [N, 3456], mlp_fc1 [N, 4304], and merger_fc1 [N/4, 4608] (N * 1152).
-    const std::size_t sz_wide    = bytes_bf16(int64_t(cap) * vision_dims::kVisionInter);     // 4304
-    const std::size_t sz_qkv_one = bytes_bf16(int64_t(cap) * vision_dims::kVisionHidden);    // 1152
-    const std::size_t sz_tmp     = bytes_bf16(int64_t(cap) * vision_dims::kVisionHidden);    // 1152
-
-    std::size_t off = 0;
-    const std::size_t off_patches = off; off += sz_patches;
-    const std::size_t off_x       = off; off += sz_x;
-    const std::size_t off_norm    = off; off += sz_norm;
-    const std::size_t off_wide    = off; off += sz_wide;
-    const std::size_t off_q       = off; off += sz_qkv_one;
-    const std::size_t off_k       = off; off += sz_qkv_one;
-    const std::size_t off_v       = off; off += sz_qkv_one;
-    const std::size_t off_tmp     = off; off += sz_tmp;
-
-    scratch_buf_         = DeviceBuffer(off);
-    scratch_cap_patches_ = cap;
-    auto* base           = static_cast<unsigned char*>(scratch_buf_.p);
-    ws_patches_          = reinterpret_cast<__nv_bfloat16*>(base + off_patches);
-    ws_x_                = reinterpret_cast<__nv_bfloat16*>(base + off_x);
-    ws_norm_             = reinterpret_cast<__nv_bfloat16*>(base + off_norm);
-    ws_qkv_              = reinterpret_cast<__nv_bfloat16*>(base + off_wide);
-    ws_q_                = reinterpret_cast<__nv_bfloat16*>(base + off_q);
-    ws_k_                = reinterpret_cast<__nv_bfloat16*>(base + off_k);
-    ws_v_                = reinterpret_cast<__nv_bfloat16*>(base + off_v);
-    ws_tmp_              = reinterpret_cast<__nv_bfloat16*>(base + off_tmp);
-}
-
 void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,
-                                 __nv_bfloat16* out_dev, cudaStream_t stream) {
-    if (grid_h <= 0 || grid_w <= 0 || (grid_h % vision_dims::kVisionSpatialMerge) != 0 ||
-        (grid_w % vision_dims::kVisionSpatialMerge) != 0) {
-        throw std::invalid_argument("vision: grid_h and grid_w must be positive multiples of 2");
+                                 __nv_bfloat16* out_dev, cudaStream_t stream,
+                                 const comm::DeviceCommHandle& handle) {
+    using namespace vision_dims;
+    if (grid_h <= 0 || grid_w <= 0 || grid_h % kVisionSpatialMerge || grid_w % kVisionSpatialMerge ||
+        int64_t(grid_h) * grid_w > kVisionMaxPatches) {
+        throw std::invalid_argument("vision: invalid patch grid");
     }
     const int32_t n = grid_h * grid_w;
-    ensure_scratch(n);
+    // Q, K and V are live together only inside attention. Outside it, reuse Q for
+    // normalized inputs and K for projection results. The wider slice holds patches,
+    // packed QKV, attention output, or MLP intermediates in stream order.
+    static_assert(kVisionInter >= std::max({kVisionPatchDim, kVisionQkvRows,
+                                            kVisionMergerDim / kVisionMergeUnit}));
+    const auto cap = static_cast<std::size_t>(std::max(n, 4096));
+    const auto size = cap * (4 * kVisionHidden + kVisionInter) * sizeof(__nv_bfloat16);
+    if (size > scratch_buf_.bytes) scratch_buf_ = DeviceBuffer(size);
+    auto* residual = static_cast<__nv_bfloat16*>(scratch_buf_.p);
+    auto* q = residual + cap * kVisionHidden;
+    auto* k = q + cap * kVisionHidden;
+    auto* v = k + cap * kVisionHidden;
+    auto* wide = v + cap * kVisionHidden;
+    auto* norm = q;
+    auto* projected = k;
 
-    // 1. Upload BF16 patches [N, 1536] and run patch_embed + pos_embed.
-    const std::size_t patch_bytes =
-        static_cast<std::size_t>(n) * vision_dims::kVisionPatchDim * sizeof(__nv_bfloat16);
-    CUDA_CHECK(cudaMemcpyAsync(ws_patches_, patches_bf16_host, patch_bytes, cudaMemcpyHostToDevice,
-                               stream));
-    cublas_.gemm_bf16(ws_patches_, patch_proj_w_, ws_x_, n, vision_dims::kVisionHidden,
-                      vision_dims::kVisionPatchDim, cublas_ws_.p, cublas_ws_.bytes, stream);
-    kernels::vision_pos_embed_add(ws_x_, patch_proj_b_, pos_embed_w_, grid_h, grid_w, stream);
+    // Every exchange uses an even number of slots, ending on 129 just like text prefill.
+    // The full grid and each half consist of whole, aligned hidden rows.
+    const auto exchange = [&](const __nv_bfloat16* local, __nv_bfloat16* peer, int count) {
+        constexpr auto cap = comm::kLargeSlotBytes / sizeof(*local);
+        const auto half = std::size_t(count) * kVisionHidden / 2;
+        for (std::size_t offset = 0; offset < half; offset += cap) {
+            const auto part = std::min(cap, half - offset);
+            for (std::uint32_t lane = 0; lane < 2; ++lane) {
+                const auto slot = comm::kSmallSlots + lane;
+                const auto start = offset + lane * half;
+                auto* dst = peer ? peer + start : handle.rx_buf_as<__nv_bfloat16>(slot);
+                comm::launch_tp2_exchange_bytes(stream, handle, slot, local + start, dst,
+                                                part * sizeof(*local));
+            }
+        }
+    };
 
-    // 2. 27 ViT transformer blocks.
-    for (int32_t l = 0; l < vision_dims::kVisionDepth; ++l) {
+    // Project on the producer. This reduces the first transfer from 1536 to 1152 BF16s per patch.
+    if (handle.rank == 0) {
+        if (!patches_bf16_host) throw std::invalid_argument("vision: missing image patches");
+        const auto bytes = std::size_t(n) * kVisionPatchDim * sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemcpyAsync(wide, patches_bf16_host, bytes, cudaMemcpyHostToDevice, stream));
+        cublas_.gemm_bf16(wide, patch_proj_w_, residual, n, kVisionHidden, kVisionPatchDim,
+                          cublas_ws_.p, cublas_ws_.bytes, stream);
+        kernels::vision_pos_embed_add(residual, patch_proj_b_, pos_embed_w_, grid_h, grid_w, stream);
+    } else {
+        CUDA_CHECK(cudaMemsetAsync(wide, 0, std::size_t(n) * kVisionHidden * sizeof(*wide), stream));
+    }
+    if (handle.world_size == 2) {
+        if (handle.rank == 0) exchange(residual, nullptr, n);
+        else exchange(wide, residual, n);
+    }
+
+    // Small images take less time to replicate than to synchronize at every layer.
+    const bool split = handle.world_size == 2 && n >= 768;
+    const int rows = split ? n / 2 : n;
+    const int first = split ? rows * handle.rank : 0;
+    auto* x = residual + first * kVisionHidden;
+    auto* attention = wide + first * kVisionHidden;
+
+    for (int32_t l = 0; l < kVisionDepth; ++l) {
         const auto& b = blocks_[static_cast<std::size_t>(l)];
 
         // Self-attention branch: x += proj(flash_attn(rope(qkv(norm1(x)))))
-        kernels::vision_layernorm(ws_x_, b.norm1_w, b.norm1_b, ws_norm_, n, stream);
-        cublas_.gemm_bf16(ws_norm_, b.qkv_w, ws_qkv_, n, vision_dims::kVisionQkvRows, vision_dims::kVisionHidden,
+        kernels::vision_layernorm(residual, b.norm1_w, b.norm1_b, norm, n, stream);
+        cublas_.gemm_bf16(norm, b.qkv_w, wide, n, kVisionQkvRows, kVisionHidden,
                           cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_qkv_rope_split(ws_qkv_, b.qkv_b, ws_q_, ws_k_, ws_v_, grid_h, grid_w,
+        kernels::vision_qkv_rope_split(wide, b.qkv_b, q, k, v, grid_h, grid_w,
                                        stream);
-        kernels::vision_flash_attention_bf16(ws_q_, ws_k_, ws_v_, ws_norm_, n, stream);
-        cublas_.gemm_bf16(ws_norm_, b.proj_w, ws_tmp_, n, vision_dims::kVisionHidden, vision_dims::kVisionHidden,
+        kernels::vision_flash_attention_bf16(q, k, v, wide, n, first, rows, stream);
+        cublas_.gemm_bf16(attention, b.proj_w, projected, rows, kVisionHidden, kVisionHidden,
                           cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_bias_residual_add(ws_x_, ws_tmp_, b.proj_b, n, vision_dims::kVisionHidden, stream);
+        kernels::vision_bias_residual_add(x, projected, b.proj_b, rows, kVisionHidden, stream);
 
-        // MLP branch: x += fc2(gelu_tanh(fc1(norm2(x))))
-        kernels::vision_layernorm(ws_x_, b.norm2_w, b.norm2_b, ws_norm_, n, stream);
-        cublas_.gemm_bf16(ws_norm_, b.fc1_w, ws_qkv_, n, vision_dims::kVisionInter, vision_dims::kVisionHidden,
+        // These operations are independent per query. Exchange the residual once, just before
+        // the next layer (or merger) needs the entire image.
+        kernels::vision_layernorm(x, b.norm2_w, b.norm2_b, norm, rows, stream);
+        cublas_.gemm_bf16(norm, b.fc1_w, wide, rows, kVisionInter, kVisionHidden,
                           cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_bias_gelu(ws_qkv_, b.fc1_b, ws_qkv_, n, vision_dims::kVisionInter,
+        kernels::vision_bias_gelu(wide, b.fc1_b, wide, rows, kVisionInter,
                                   /*tanh_approx=*/true, stream);
-        cublas_.gemm_bf16(ws_qkv_, b.fc2_w, ws_tmp_, n, vision_dims::kVisionHidden, vision_dims::kVisionInter,
+        cublas_.gemm_bf16(wide, b.fc2_w, projected, rows, kVisionHidden, kVisionInter,
                           cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_bias_residual_add(ws_x_, ws_tmp_, b.fc2_b, n, vision_dims::kVisionHidden, stream);
+        kernels::vision_bias_residual_add(x, projected, b.fc2_b, rows, kVisionHidden, stream);
+        if (split) exchange(x, residual + (rows - first) * kVisionHidden, rows);
     }
 
-    // 3. Patch merger: norm(x [N, 1152]) -> reshape [N/4, 4608] -> fc1 -> exact GELU -> fc2 -> [N/4, 2048].
-    const int32_t n_tokens = n / vision_dims::kVisionMergeUnit;
-    kernels::vision_layernorm(ws_x_, merger_norm_w_, merger_norm_b_, ws_norm_, n, stream);
-    cublas_.gemm_bf16(ws_norm_, merger_fc1_w_, ws_qkv_, n_tokens, vision_dims::kVisionMergerDim,
-                      vision_dims::kVisionMergerDim, cublas_ws_.p, cublas_ws_.bytes, stream);
-    kernels::vision_bias_gelu(ws_qkv_, merger_fc1_b_, ws_qkv_, n_tokens, vision_dims::kVisionMergerDim,
+    // Patch merger: norm(x [N, 1152]) -> reshape [N/4, 4608] -> fc1 -> exact GELU -> fc2 -> [N/4, 2048].
+    const int32_t n_tokens = n / kVisionMergeUnit;
+    kernels::vision_layernorm(residual, merger_norm_w_, merger_norm_b_, norm, n, stream);
+    cublas_.gemm_bf16(norm, merger_fc1_w_, wide, n_tokens, kVisionMergerDim,
+                      kVisionMergerDim, cublas_ws_.p, cublas_ws_.bytes, stream);
+    kernels::vision_bias_gelu(wide, merger_fc1_b_, wide, n_tokens, kVisionMergerDim,
                               /*tanh_approx=*/false, stream);
-    cublas_.gemm_bf16(ws_qkv_, merger_fc2_w_, out_dev, n_tokens, vision_dims::kVisionOutHidden,
-                      vision_dims::kVisionMergerDim, cublas_ws_.p, cublas_ws_.bytes, stream);
-    kernels::vision_bias_add(out_dev, merger_fc2_b_, out_dev, n_tokens, vision_dims::kVisionOutHidden,
+    cublas_.gemm_bf16(wide, merger_fc2_w_, out_dev, n_tokens, kVisionOutHidden,
+                      kVisionMergerDim, cublas_ws_.p, cublas_ws_.bytes, stream);
+    kernels::vision_bias_add(out_dev, merger_fc2_b_, out_dev, n_tokens, kVisionOutHidden,
                              stream);
 
-    // Avoid retaining large (> ~180 MiB) scratch allocations after 4K+ images on 32 GB GPUs.
-    if (scratch_cap_patches_ > 8192) {
+    // Keep a small reusable workspace. Release large-image scratch after its last read.
+    if (n > 8192) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        scratch_buf_         = DeviceBuffer{};
-        scratch_cap_patches_ = 0;
-        ws_patches_ = ws_x_ = ws_norm_ = ws_qkv_ = ws_q_ = ws_k_ = ws_v_ = ws_tmp_ = nullptr;
+        scratch_buf_ = DeviceBuffer{};
     }
 }
 

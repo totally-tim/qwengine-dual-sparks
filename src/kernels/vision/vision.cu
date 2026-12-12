@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/common/math.h"
+#include "kernels/common/memory.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/vision/vision_dims.h"
@@ -240,10 +241,8 @@ __global__ __launch_bounds__(256) void vision_qkv_rope_split_kernel(
 constexpr int kFaWarps   = 4;
 constexpr int kFaBr      = 64;   // 4 warps x 16 queries
 constexpr int kFaBc      = 64;   // 64 keys/values per KV tile
-constexpr int kFaDPad    = 80;   // 5 x 16 for m16n8k16 K-tiles (dims 72..79 zero-padded)
 constexpr int kFaDBlocks = 9;    // 72 / 8 N-tiles for O output
 constexpr int kFaKt      = 5;    // 80 / 16 K-tiles for Q*K^T
-constexpr int kFaVtStride = 72;  // 64 + 8 padding to avoid SMEM bank conflicts
 
 __device__ __forceinline__ unsigned pack_bf162_u32(float a, float b) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
@@ -254,9 +253,12 @@ __device__ __forceinline__ unsigned pack_bf162_u32(float a, float b) {
 
 __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_kernel(
     const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K,
-    const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ O, int32_t N) {
-    __shared__ alignas(16) __nv_bfloat16 sK[kFaBc][kFaDPad];      // 64 x 80 x 2B = 10,240 B
-    __shared__ alignas(16) __nv_bfloat16 sVt[kVisHeadDim][kFaVtStride];  // 72 x 72 x 2B = 10,368 B
+    const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ O, int32_t N,
+    int32_t first, int32_t last) {
+    // A row is nine 16-byte segments. Keeping K and V in this layout lets the copy
+    // and matrix-load instructions share a tile without a separate transpose.
+    __shared__ alignas(16) __nv_bfloat16 sK[kFaBc][kVisHeadDim];
+    __shared__ alignas(16) __nv_bfloat16 sV[kFaBc][kVisHeadDim];
 
     const int tid      = static_cast<int>(threadIdx.x);
     const int warp     = tid >> 5;
@@ -264,7 +266,7 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
     const int g        = lane >> 2;  // 0..7
     const int c        = lane & 3;   // 0..3
     const int head     = static_cast<int>(blockIdx.y);
-    const int q_block  = static_cast<int>(blockIdx.x) * kFaBr;
+    const int q_block  = first + static_cast<int>(blockIdx.x) * kFaBr;
     const int q_base   = q_block + warp * 16;
 
     const __nv_bfloat16* Q_h = Q + static_cast<int64_t>(head) * N * kVisHeadDim;
@@ -275,8 +277,8 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
     unsigned q_frag[kFaKt][4];
     const int q_row0  = q_base + g;
     const int q_row1  = q_base + g + 8;
-    const bool q_ok0  = q_row0 < N;
-    const bool q_ok1  = q_row1 < N;
+    const bool q_ok0  = q_row0 < last;
+    const bool q_ok1  = q_row1 < last;
 #pragma unroll
     for (int kt = 0; kt < kFaKt; ++kt) {
         const int col0 = kt * 16 + 2 * c;
@@ -309,33 +311,21 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
     const float scale = rsqrtf(static_cast<float>(kVisHeadDim));  // 1 / sqrt(72)
 
     for (int j = 0; j < N; j += kFaBc) {
-        // Cooperatively load K[j..j+63, 0..71] -> sK[64][80] and V[j..j+63, 0..71] -> sVt[72][72].
-        // 64 * 80 / 2 = 2560 bf162 pairs -> 128 threads x 20 iterations.
-        for (int idx = tid; idx < kFaBc * (kFaDPad / 2); idx += kFaWarps * 32) {
-            const int r   = idx / (kFaDPad / 2);
-            const int col = (idx % (kFaDPad / 2)) * 2;
-            const int kv  = j + r;
-            __nv_bfloat162 val = __floats2bfloat162_rn(0.0f, 0.0f);
-            if (kv < N && col < kVisHeadDim) {
-                memcpy(&val, K_h + static_cast<int64_t>(kv) * kVisHeadDim + col, sizeof(val));
-            }
-            memcpy(&sK[r][col], &val, sizeof(val));
+        constexpr int segments = kVisHeadDim / 8;
+#pragma unroll
+        for (int i = tid; i < kFaBc * segments; i += kFaWarps * 32) {
+            const int row = i / segments;
+            const int col = i % segments * 8;
+            const bool valid = j + row < N;
+            const int src = valid ? (j + row) * kVisHeadDim + col : 0;
+            cp_async_zfill<16, Cache::cg>(&sK[row][col], K_h + src, valid ? 16 : 0);
+            cp_async_zfill<16, Cache::cg>(&sV[row][col], V_h + src, valid ? 16 : 0);
         }
-        // Load V transposed into sVt[d][r]: 64 * 36 bf162 pairs = 2304 pairs -> 128 threads x 18 iters.
-        for (int idx = tid; idx < kFaBc * (kVisHeadDim / 2); idx += kFaWarps * 32) {
-            const int r   = idx / (kVisHeadDim / 2);
-            const int col = (idx % (kVisHeadDim / 2)) * 2;
-            const int kv  = j + r;
-            __nv_bfloat162 val = __floats2bfloat162_rn(0.0f, 0.0f);
-            if (kv < N) {
-                memcpy(&val, V_h + static_cast<int64_t>(kv) * kVisHeadDim + col, sizeof(val));
-            }
-            sVt[col][r]     = val.x;
-            sVt[col + 1][r] = val.y;
-        }
+        cp_commit();
+        cp_wait<0>();
         __syncthreads();
 
-        // 1. Compute S[16, 64] = Q_warp[16, 80] * sK[64, 80]^T.
+        // 1. Compute all 64 scores for each of the warp's 16 queries.
         float S[8][4];
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -346,16 +336,21 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
         }
 #pragma unroll
         for (int kt = 0; kt < kFaKt; ++kt) {
-            const int col0 = kt * 16 + 2 * c;
-            const int col1 = col0 + 8;
+            // The final K slice has eight real columns. Point both load groups at
+            // those columns and zero the extra MMA operand, without reading past a row.
+            const bool tail = kt == kFaKt - 1;
+            const int col = kt * 16 + (tail ? 0 : (lane & 8));
 #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                const int k_row = nt * 8 + g;
-                unsigned b0, b1;
-                memcpy(&b0, &sK[k_row][col0], sizeof(b0));
-                memcpy(&b1, &sK[k_row][col1], sizeof(b1));
+            for (int nt = 0; nt < 8; nt += 2) {
+                const int row = nt * 8 + (lane & 7) + (lane >> 4) * 8;
+                unsigned b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3, smem_addr(&sK[row][col]));
                 mma_bf16(S[nt][0], S[nt][1], S[nt][2], S[nt][3],
-                         q_frag[kt][0], q_frag[kt][1], q_frag[kt][2], q_frag[kt][3], b0, b1);
+                         q_frag[kt][0], q_frag[kt][1], q_frag[kt][2], q_frag[kt][3],
+                         b0, tail ? 0u : b1);
+                mma_bf16(S[nt + 1][0], S[nt + 1][1], S[nt + 1][2], S[nt + 1][3],
+                         q_frag[kt][0], q_frag[kt][1], q_frag[kt][2], q_frag[kt][3],
+                         b2, tail ? 0u : b3);
             }
         }
 
@@ -430,16 +425,23 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
         // 3. O_acc[16, 72] += P[16, 64] * V[64, 72].
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            const int k0 = ks * 16 + 2 * c;
-            const int k1 = k0 + 8;
+            const int row = ks * 16 + (lane & 15);
 #pragma unroll
-            for (int db = 0; db < kFaDBlocks; ++db) {
-                const int d_row = db * 8 + g;
-                unsigned b0, b1;
-                memcpy(&b0, &sVt[d_row][k0], sizeof(b0));
-                memcpy(&b1, &sVt[d_row][k1], sizeof(b1));
+            for (int db = 0; db < kFaDBlocks; db += 2) {
+                unsigned b0, b1, b2, b3;
+                const bool pair = db + 1 < kFaDBlocks;
+                if (pair) {
+                    const int col = db * 8 + (lane >> 4) * 8;
+                    ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(&sV[row][col]));
+                } else {
+                    ldmatrix_x2_t(b0, b1, smem_addr(&sV[row][db * 8]));
+                }
                 mma_bf16(o_acc[db][0], o_acc[db][1], o_acc[db][2], o_acc[db][3],
                          p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], b0, b1);
+                if (pair) {
+                    mma_bf16(o_acc[db + 1][0], o_acc[db + 1][1], o_acc[db + 1][2], o_acc[db + 1][3],
+                             p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], b2, b3);
+                }
             }
         }
         __syncthreads();
@@ -673,12 +675,15 @@ void vision_qkv_rope_split(const __nv_bfloat16* qkv, const __nv_bfloat16* qkv_bi
 
 void vision_flash_attention_bf16(const __nv_bfloat16* q, const __nv_bfloat16* k,
                                  const __nv_bfloat16* v, __nv_bfloat16* out, int32_t n_patches,
-                                 cudaStream_t stream) {
-    if (n_patches <= 0) return;
-    const dim3 grid(static_cast<unsigned>(div_up(n_patches, kFaBr)),
+                                 int32_t first, int32_t rows, cudaStream_t stream) {
+    if (first < 0 || first > n_patches || rows < 0 || rows > n_patches - first) {
+        throw std::invalid_argument("vision: invalid query range");
+    }
+    if (rows == 0) return;
+    const dim3 grid(static_cast<unsigned>(div_up(rows, kFaBr)),
                     static_cast<unsigned>(kVisHeads));
     vision_flash_attention_bf16_kernel<<<grid, dim3(kFaWarps * 32), 0, stream>>>(
-        q, k, v, out, n_patches);
+        q, k, v, out, n_patches, first, first + rows);
     CUDA_CHECK(cudaGetLastError());
 }
 
