@@ -1,4 +1,4 @@
-// GPU correctness & microbenchmark suite for QSA indexer_score_topk, qsa_attention (K8V8),
+// GPU correctness & microbenchmark suite for QSA indexer_score_topk, qsa_attention (K8V4/K8V8),
 // and GDN/PLE checkpoint save kernels across 32K -> 988K contexts.
 #include "core/arena.h"
 #include "core/device.h"
@@ -416,6 +416,75 @@ void test_indexer_case(const char* name, int32_t tokens, int32_t pos0, int32_t n
               << ", bt=" << use_bt << ", mismatches=" << mismatches << ")\n";
 }
 
+void test_sparse_pair_cursor(int kv_heads) {
+    using BF = __nv_bfloat16;
+    constexpr int pages = 64, capacity = pages * 64;
+    constexpr int tokens = 19, start = 3101, blocks = 37;
+    const int out_ld = 2048 * kv_heads;
+    const int kv_ld  = 256 * kv_heads;
+    std::mt19937 rng(1701 + kv_heads);
+    std::uniform_real_distribution<float> sample(-0.5f, 0.5f);
+    auto random_device = [&](int count) {
+        std::vector<BF> host(count);
+        for (auto& x : host) x = __float2bfloat16(sample(rng));
+        return to_device(host);
+    };
+    auto data = [](const DeviceBuffer& buffer) { return static_cast<const BF*>(buffer.p); };
+    auto integers = [](const DeviceBuffer& buffer) { return static_cast<const int32_t*>(buffer.p); };
+
+    auto table = to_device(make_permuted_block_table(pages, rng()));
+    std::vector<int32_t> indices(capacity);
+    std::iota(indices.begin(), indices.end(), 0);
+    auto positions = to_device(indices);
+    const auto* bt = integers(table);
+    const auto* pos = integers(positions) + start;
+    auto k = random_device(capacity * kv_ld);
+    auto v = random_device(capacity * kv_ld);
+    constexpr auto format = QsaKvFormat::K8V4;
+    DeviceBuffer payload(qsa_kv_layer_bytes(format, capacity, kv_heads));
+    const auto cache = qsa_kv_cache_view(format, payload.p, capacity, kv_heads);
+    qsa_kv_append(cache, data(k), data(v), kv_ld, integers(positions), capacity, nullptr, bt);
+
+    // Alternating disjoint lists keep both cursors live across multiple
+    // chunks, including iterations with and without a 32-block refill.
+    auto q = random_device(tokens * out_ld);
+    auto qkv = random_device(tokens * kv_heads * 4608);
+    std::vector<int32_t> lists(tokens * 512);
+    for (int t = 0; t < tokens; ++t) {
+        for (int i = 0; i < blocks; ++i) lists[t * 512 + i] = 2 * i + (t & 1);
+    }
+    auto selected = to_device(lists);
+    auto counts = to_device(std::vector<int32_t>(tokens, blocks));
+    const auto* sel = integers(selected);
+    const auto* cnt = integers(counts);
+    std::vector<BF> expected(tokens * out_ld), got(expected.size());
+    DeviceBuffer result(got.size() * sizeof(BF));
+    auto* out = static_cast<BF*>(result.p);
+    result.fill(0xff);
+    qsa_attention(cache, data(q), data(qkv), pos, sel, cnt, tokens, nullptr, 0, out, nullptr, bt);
+    result.copy_to_host(expected.data(), result.bytes);
+    bool nonzero = false;
+    for (BF x : expected) {
+        const float y = __bfloat162float(x);
+        require(std::isfinite(y), "K8V4 attention produced non-finite values");
+        nonzero |= y != 0.0f;
+    }
+    require(nonzero, "K8V4 sparse fixture returned only zeroes");
+
+    QsaPackedSeqTable packed{};
+    packed.num_seqs = 1;
+    packed.seqs[0] = {0, tokens, start, 0, bt};
+    result.fill(0xff);
+    qsa_attention_packed(cache, data(q), data(qkv), pos, sel, cnt, packed, nullptr, 0, out, nullptr);
+    result.copy_to_host(got.data(), result.bytes);
+    require(std::memcmp(expected.data(), got.data(), result.bytes) == 0, "K8V4 packed cursor mismatch");
+    result.fill(0xff);
+    qsa_attention_batched(cache, data(q), data(qkv), pos, sel, cnt, bt, pages, 1, tokens, nullptr, 0,
+                          out, nullptr);
+    result.copy_to_host(got.data(), result.bytes);
+    require(std::memcmp(expected.data(), got.data(), result.bytes) == 0, "K8V4 batched cursor mismatch");
+    std::cout << "  [PASS] K8V4 sparse pair cursor (kvh=" << kv_heads << ")\n";
+}
 // Reference QSA K8V8 attention on CPU for a single (token, kv_head).
 void cpu_qsa_k8v8_reference(const std::vector<__nv_bfloat16>& h_q,
                             const std::vector<__nv_bfloat16>& h_qkv,
@@ -905,6 +974,8 @@ int main(int argc, char** argv) {
     test_attention_case("quad_sparse_kvh1_ov0", 1, 197, 8192, 160, true, 0.0f, 16);
     test_attention_case("quad_sparse_kvh1_ov50", 1, 199, 32768, 544, true, 0.50f, 17);
     test_attention_case("quad_sparse_kvh2_ov80", 2, 195, 8192, 160, true, 0.80f, 18);
+    test_sparse_pair_cursor(1);
+    test_sparse_pair_cursor(2);
     std::cout << "PASS\n";
 
     if (bench) {
