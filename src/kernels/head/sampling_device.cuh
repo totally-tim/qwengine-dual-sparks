@@ -111,6 +111,27 @@ __host__ __device__ __forceinline__ float sampling_uniform(unsigned long long se
     return static_cast<float>(bits) * (1.0f / 16777216.0f);
 }
 
+// Prefill, including packed rows, can end at a preempted decode position.
+// Seeded replay must then use the same RNG purpose and FP32 CDF as plain_target_draw.
+__device__ __forceinline__ int sampling_pick_row(const SamplingConfig& cfg, unsigned long long seed,
+                                                  int position, int purpose, unsigned int sub,
+                                                  const float* prob, int n) {
+    const bool replay = purpose == kSamplePurposePrefill && cfg.replay_seed && cfg.resumes_decode;
+    float goal = sampling_uniform(seed, position, replay ? kSamplePurposeDecode : purpose, sub);
+    if (replay) {
+        float mass = 0.0f;
+        for (int j = 0; j < n; ++j) mass += prob[j];
+        if (mass <= 0.0f) return 0;
+        goal *= mass;
+    }
+    float acc = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        acc += prob[j];
+        if (goal < acc) return j;
+    }
+    return n - 1;
+}
+
 // qwengine-fast: drafter proposal for one slot over N candidate scores (single thread).
 // probs = softmax(scores / (temperature * scale)), then (cut < 1) only the shortest
 // highest-probability set reaching `cut` mass is kept (ties: lower index) and renormalised; the

@@ -338,16 +338,8 @@ __global__ __launch_bounds__(32) void head_sample_from_merged_topk_kernel(
         row_step = step_counters != nullptr ? *step_counters : 0ull;
     }
 
-    const float u = sampling_uniform(row_seed, static_cast<int>(row_step), kSamplePurposePrefill, 0u);
-    float acc     = 0.0f;
-    int picked_j  = support - 1;
-    for (int j = 0; j < support; ++j) {
-        acc += prob[j];
-        if (u < acc) {
-            picked_j = j;
-            break;
-        }
-    }
+    const int picked_j = sampling_pick_row(cfg, row_seed, static_cast<int>(row_step),
+                                           kSamplePurposePrefill, 0u, prob, support);
     sampled_tokens[t] = cand_idx[picked_j];
     if (sampled_probs != nullptr) sampled_probs[t] = prob[picked_j];
 }

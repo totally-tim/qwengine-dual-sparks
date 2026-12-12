@@ -1127,6 +1127,42 @@ void test_masked_residual() {
     }
 }
 
+void test_resumed_replay() {
+    // At this position the initial and resumed streams choose opposite equal-logit tokens.
+    constexpr int K = 20, rows = 3, pos = 388;
+    std::vector<k::LocalTopKEntry> a(rows * K, {-100.0f, -1}), b = a;
+    std::vector<k::SamplingConfig> cfg(rows);
+    for (int i = 0; i < rows; ++i) {
+        a[i * K] = {2.0f, 10};
+        b[i * K] = {2.0f, 11};
+        cfg[i].temperature = 1.0f;
+        cfg[i].top_k = 2;
+        cfg[i].replay_seed = i != 2;
+        cfg[i].resumes_decode = i != 0;
+    }
+    const int initial = 10 + (k::sampling_uniform(0, pos, k::kSamplePurposePrefill, 0) >= 0.5f);
+    const int resumed = 10 + (k::sampling_uniform(0, pos, k::kSamplePurposeDecode, 0) >= 0.5f);
+    require(initial != resumed, "fixture must distinguish the two streams");
+    DeviceBuffer da(a.size() * sizeof(a[0])), db(da.bytes), dc(rows * sizeof(cfg[0]));
+    DeviceBuffer dp(rows * sizeof(std::uint64_t)), out(rows * sizeof(std::int32_t));
+    h2d(da.p, a);
+    h2d(db.p, b);
+    h2d(dc.p, cfg);
+    h2d(dp.p, std::vector<std::uint64_t>(rows, pos));
+    const auto* local = static_cast<const k::LocalTopKEntry*>(da.p);
+    const auto* peer = static_cast<const k::LocalTopKEntry*>(db.p);
+    const auto* configs = static_cast<const k::SamplingConfig*>(dc.p);
+    const auto* positions = static_cast<const std::uint64_t*>(dp.p);
+    auto* ids = static_cast<std::int32_t*>(out.p);
+    k::head_sample_from_merged_topk_batched(local, peer, rows, K, configs, nullptr, positions,
+                                            ids, nullptr, nullptr);
+    require(d2h<int>(out.p, rows) == std::vector<int>{initial, resumed, initial},
+            "mixed packed prefill changed a seeded or unseeded draw");
+    k::head_sample_from_merged_topk(local, peer, 1, K, configs + 1, 0, positions, ids,
+                                    nullptr, nullptr);
+    require(d2h<int>(out.p, 1)[0] == resumed, "resumed single prefill changed a seeded draw");
+}
+
 void test_tree_replay() {
     // Both ranks contribute one equally likely candidate at every position.
     // The target draw must select the same token even if it is absent from
@@ -1180,6 +1216,7 @@ void test_tree_replay() {
 int main() {
     test_masked_residual();
     test_tree_repetition_history();
+    test_resumed_replay();
     test_tree_replay();
     test_ple_tree_gpu();
     test_gdn_tree_gpu();

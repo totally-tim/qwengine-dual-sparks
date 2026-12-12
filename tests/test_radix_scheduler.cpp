@@ -907,7 +907,7 @@ void test_6_cancellation_and_preemption_leak_check() {
     }
 
     // Part B: Forced tiny-KV-pool preemption.
-    {
+    for (bool penalties : {true, false}) {
         // Only 20 KV pages total (1,280 tokens). Submit 3 requests, each 256-tok prompt (4 pages)
         // + 320 generated tokens (5 pages) = 9 pages each (27 pages total > 20 capacity).
         // All 3 can start (12 pages), then decode growth must trigger preemption.
@@ -928,7 +928,9 @@ void test_6_cancellation_and_preemption_leak_check() {
         for (int i = 0; i < 3; ++i) {
             RequestSpec r;
             r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(700 + i), 256);
-            r.sampling.presence_penalty = 1.5F;
+            r.sampling.presence_penalty = penalties ? 1.5F : 0.0F;
+            r.sampling.replay_seed = true;
+            r.sampling.temperature = 1.0F;
             r.page_vision_hashes.assign(4, i + 1);
             r.max_new_tokens = 320;
             sched.submit_request(std::move(r));
@@ -936,6 +938,7 @@ void test_6_cancellation_and_preemption_leak_check() {
 
         std::uint32_t tok_gen = 1;
         bool saw_penalty_history = false;
+        bool saw_resume = false;
         int guard = 0;
         while (!sched.empty()) {
             require(++guard < 5000, "preemption loop must terminate cleanly");
@@ -944,6 +947,15 @@ void test_6_cancellation_and_preemption_leak_check() {
                 break;
             }
             if (plan.kind == StepPlan::Kind::PrefillChunk) {
+                const auto& pf = plan.prefill;
+                const bool resume = pf.is_final_chunk && pf.start_pos + pf.tokens.size() > 256;
+                require(pf.resumes_decode == resume, "distinguish initial and resumed prefill");
+                if (resume) {
+                    const auto peer = StepPlan::deserialize(plan.serialize());
+                    require(peer.prefill.resumes_decode && peer.prefill.sampling.replay_seed,
+                            "both ranks must resume the decode RNG stream");
+                    saw_resume = true;
+                }
                 if (!plan.prefill.penalty_history.empty()) {
                     require(plan.prefill.is_final_chunk, "penalty counts restored at final prefill");
                     require(plan.prefill.penalty_history.size() == plan.prefill.start_pos +
@@ -970,7 +982,8 @@ void test_6_cancellation_and_preemption_leak_check() {
         }
 
         const SchedulerMetrics sm = sched.metrics();
-        require(saw_penalty_history, "preemption must exercise penalty restoration");
+        require(saw_resume, "preemption must exercise resumed generation");
+        require(saw_penalty_history == penalties, "only active penalties need generated history");
         require(sm.preemptions_total >= 1,
                 "tiny KV pool must trigger >= 1 preemption, got " +
                     std::to_string(sm.preemptions_total));
@@ -1184,6 +1197,7 @@ void test_7_step_plan_serialization_round_trip() {
                                                         0xDEADBEEFCAFEBABEULL};
         p.prefill.sampling.repetition_penalty = 1.2F;
         p.prefill.sampling.replay_seed = true;
+        p.prefill.resumes_decode = true;
         verify_round_trip(p, "PrefillChunk");
     }
 
@@ -2427,8 +2441,8 @@ void test_10_anti_thrash_churn_and_tinylfu() {
               << ", stale demotion ok, 0 leaks\n";
 }
 
-// ---- Test 11: Per-request loop RadixTree isolation, PrefillBatch separation & StepPlan v3 ----
-void test_9_loop_isolation_and_v3_serialization() {
+// ---- Test 11: Per-request loop RadixTree isolation, PrefillBatch separation & StepPlan ----
+void test_9_loop_isolation_and_serialization() {
     // 1. PageKey & ResolvedLoopParameters cache_key invariants.
     const ResolvedLoopParameters lp1{1, 0.0F, true};
     const ResolvedLoopParameters lp1_noise{1, 0.35F, false};
@@ -2491,7 +2505,7 @@ void test_9_loop_isolation_and_v3_serialization() {
     tree.validate_invariants();
 
     // 3. Scheduler: mixed-depth short prefills never pack together, same-depth pack together,
-    //    and CheckpointOp::loop_passes & StepPlan v3 serialize/deserialize preserve all fields.
+    //    and CheckpointOp::loop_passes & StepPlan serialize/deserialize preserve all fields.
     SchedulerConfig cfg;
     cfg.max_running = 8;
     cfg.prefill_chunk_size = 512;
@@ -2531,7 +2545,7 @@ void test_9_loop_isolation_and_v3_serialization() {
                 "T=1 restore op must request loop_passes=1");
     }
     const StepPlan pb1_rt = StepPlan::deserialize(pb1.serialize());
-    require(pb1_rt == pb1, "StepPlan v3 PrefillBatch T=1 round-trip exact");
+    require(pb1_rt == pb1, "StepPlan PrefillBatch T=1 round-trip exact");
     const std::vector<PrefillChunkResult> pcr1{
         PrefillChunkResult{pb1.prefill_batch[0].request_id, 100},
         PrefillChunkResult{pb1.prefill_batch[1].request_id, 101},
@@ -2550,7 +2564,7 @@ void test_9_loop_isolation_and_v3_serialization() {
                 "T=3 restore op must request loop_passes=3");
     }
     const StepPlan pb2_rt = StepPlan::deserialize(pb2.serialize());
-    require(pb2_rt == pb2, "StepPlan v3 PrefillBatch T=3+CD round-trip exact");
+    require(pb2_rt == pb2, "StepPlan PrefillBatch T=3+CD round-trip exact");
     const std::vector<PrefillChunkResult> pcr2{
         PrefillChunkResult{pb2.prefill_batch[0].request_id, 200},
         PrefillChunkResult{pb2.prefill_batch[1].request_id, 201},
@@ -2568,7 +2582,7 @@ void test_9_loop_isolation_and_v3_serialization() {
     }
     require(cnt_t1 == 2 && cnt_cd == 2, "DecodeBatch preserved per-request loop configs");
     const StepPlan dec_rt = StepPlan::deserialize(dec.serialize());
-    require(dec_rt == dec, "StepPlan v3 DecodeBatch mixed-loop round-trip exact");
+    require(dec_rt == dec, "StepPlan DecodeBatch mixed-loop round-trip exact");
 
     std::vector<DecodeStepResult> dr;
     for (const auto& e : dec.decode_entries) {
@@ -2580,7 +2594,7 @@ void test_9_loop_isolation_and_v3_serialization() {
     require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
             "zero leaks after loop isolation test");
     std::cout << "  [PASS] Test 11: Loop RadixTree isolation, mixed-depth PrefillBatch separation, "
-                 "CheckpointOp::loop_passes & StepPlan v3 round-trip\n";
+                 "CheckpointOp::loop_passes & StepPlan round-trip\n";
 }
 
 }  // namespace
@@ -2607,7 +2621,7 @@ int main() {
     test_admission_without_reclaimable_pages();
     test_9_adaptive_mixed_chunking_and_warm_batch();
     test_10_anti_thrash_churn_and_tinylfu();
-    test_9_loop_isolation_and_v3_serialization();
+    test_9_loop_isolation_and_serialization();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }

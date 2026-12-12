@@ -13,7 +13,7 @@ namespace qwengine::cache {
 namespace {
 
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
-constexpr std::uint32_t kStepPlanVersion = 3u;
+constexpr std::uint32_t kStepPlanVersion = 4u;
 constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
 constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
 
@@ -210,6 +210,7 @@ public:
         write_u32(pf.block_table_offset);
         write_i32_vec(pf.block_table_delta);
         write_bool(pf.is_final_chunk);
+        write_bool(pf.resumes_decode);
         write_bool(pf.reset_active_slot);
         write_i32(pf.history_prev1);
         write_i32(pf.history_prev2);
@@ -337,6 +338,7 @@ public:
         pf.block_table_offset = read_u32();
         pf.block_table_delta = read_i32_vec();
         pf.is_final_chunk = read_bool();
+        pf.resumes_decode = read_bool();
         pf.reset_active_slot = read_bool();
         pf.history_prev1 = read_i32();
         pf.history_prev2 = read_i32();
@@ -379,7 +381,7 @@ bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const
            kv_pages_for_chunk == other.kv_pages_for_chunk &&
            block_table_offset == other.block_table_offset &&
            block_table_delta == other.block_table_delta &&
-           is_final_chunk == other.is_final_chunk &&
+           is_final_chunk == other.is_final_chunk && resumes_decode == other.resumes_decode &&
            reset_active_slot == other.reset_active_slot &&
            history_prev1 == other.history_prev1 && history_prev2 == other.history_prev2 &&
            rope_delta == other.rope_delta && enable_dflash == other.enable_dflash &&
@@ -1235,6 +1237,7 @@ StepPlan Scheduler::build_prefill_step() {
         }
 
         cp.is_final_chunk = b.is_final;
+        cp.resumes_decode = b.is_final && !req.generated_tokens.empty();
         if (b.is_final && req.sampling.repetition_penalty != 1.0F) {
             cp.repetition_prompt.assign(req.prompt_tokens.begin(),
                                         req.prompt_tokens.begin() + req.original_prompt_tokens);

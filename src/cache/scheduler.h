@@ -83,6 +83,8 @@ struct StepPlan {
         std::uint32_t block_table_offset = 0;
         std::vector<std::int32_t> block_table_delta;
         bool is_final_chunk = false;
+        // This final chunk ends in a generated token, even when penalty_history is empty.
+        bool resumes_decode = false;
         // True on cold start (start_pos == 0 with no Restore op) to zero active GDN/PLE state.
         bool reset_active_slot = false;
         // Exact PLE n-gram history immediately preceding `start_pos` for bit-identical TP=2.

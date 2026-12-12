@@ -180,17 +180,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_finalize_sample_k
     sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, valid_cap);
     if (tid == 0) {
         const int support = n_support;
-        const float u     = sampling_uniform(cfg.seed, logical_positions[col] + draft.position_offset,
-                                             purpose, draft.draw != nullptr ? *draft.draw : 0u);
-        float acc         = 0.0f;
-        int row           = cand_idx[support - 1];
-        for (int j = 0; j < support; ++j) {
-            acc += prob[j];
-            if (u < acc) {
-                row = cand_idx[j];
-                break;
-            }
-        }
+        const int row = cand_idx[sampling_pick_row(
+            cfg, cfg.seed, logical_positions[col] + draft.position_offset, purpose,
+            draft.draw != nullptr ? *draft.draw : 0u, prob, support)];
         const int picked = draft.id_map ? draft.id_map[row] : row;
         out[col]         = picked;
         if (draft.count_tokens && cfg.token_counts != nullptr) {

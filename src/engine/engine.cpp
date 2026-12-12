@@ -159,7 +159,8 @@ kernels::SamplingTokenFilter upload_token_filter(const TokenFilter& filter, Devi
     return f;
 }
 
-kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& sp) {
+kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& sp,
+                                           bool resumes_decode = false) {
     kernels::SamplingConfig sampling;
     sampling.temperature       = sp.temperature;
     sampling.top_k             = sp.top_k;
@@ -169,6 +170,7 @@ kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& sp)
     sampling.frequency_penalty = sp.frequency_penalty;
     sampling.repetition_penalty = sp.repetition_penalty;
     sampling.replay_seed = sp.replay_seed;
+    sampling.resumes_decode = resumes_decode;
     sampling.seed              = sp.seed;
     apply_draft_shape(sampling);
     return sampling;
@@ -212,7 +214,7 @@ std::vector<std::uint64_t> compute_page_vision_hashes(const text::PreparedText& 
 using engine::VisionChunkSideband;
 
 constexpr std::size_t kMaxControlFrameBytes = 256ULL << 20;
-constexpr std::uint32_t kTp2HelloMagic      = 0x54503256u;  // "TP2V": vision patches use the GPU link
+constexpr std::uint32_t kTp2HelloMagic      = 0x5450325au;  // "TP2Z": resume the decode RNG stream after preemption
 constexpr std::uint32_t kTp2PrefillMagic    = 0x54503250u;  // "TP2P"
 
 struct Tp2SessionHello {
@@ -1160,7 +1162,7 @@ double Engine::Impl::execute_step_plan(
             vci_ptr = &vci;
         }
 
-        kernels::SamplingConfig sc = to_sampling_config(pf.sampling);
+        kernels::SamplingConfig sc = to_sampling_config(pf.sampling, pf.resumes_decode);
         sc.target_filter = upload_token_filter(pf.token_filter, token_filter_storage_.at(pf.active_slot));
         sc.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.repetition_prompt, pf.penalty_history, s);
         std::int32_t sampled_first       = 0;
@@ -1283,7 +1285,7 @@ double Engine::Impl::execute_step_plan(
             pr.start_pos     = static_cast<std::int32_t>(pf.start_pos);
             pr.history       = io::NgramHistory{pf.history_prev1, pf.history_prev2};
             pr.history_out   = &batch_runner_->slot_history(pf.active_slot);
-            pr.sampling      = to_sampling_config(pf.sampling);
+            pr.sampling      = to_sampling_config(pf.sampling, pf.resumes_decode);
             pr.sampling.target_filter = upload_token_filter(pf.token_filter, token_filter_storage_.at(pf.active_slot));
             pr.sampling.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.repetition_prompt, pf.penalty_history, s);
             pr.seed          = pr.sampling.seed;

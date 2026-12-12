@@ -73,6 +73,7 @@ struct SamplingConfig {
     std::int32_t* token_counts = nullptr;
     float repetition_penalty = 1.0f;
     bool replay_seed = false;
+    bool resumes_decode = false;
     SamplingTokenFilter target_filter{};
     // drafter proposal shaping per draft slot (0 = first draft). The block drafters
     // sample slot j from softmax(score / (temperature * draft_temp_scale[j])) cut to the shortest
@@ -259,7 +260,8 @@ void head_local_topk_tree(const float* logits, std::int32_t M, std::int32_t V_lo
 // Merges `local_topk[t]` (K) + `peer_topk[t]` (K) into a bit-identical globally sorted Top-K
 // (ties broken deterministically by lower token_id, independent of rank ordering), then applies
 // temperature / top_k / min_p / top_p / greedy argmax with counter-based SplitMix64 RNG keyed by
-// (seed, logical position, Prefill). Writes `sampled_tokens[t]` and optionally `sampled_probs[t]`.
+// (seed, logical position, Prefill), or Decode when resuming seeded generation.
+// Writes `sampled_tokens[t]` and optionally `sampled_probs[t]`.
 // Pure (does not mutate token_counts); CUDA-graph capturable.
 void head_sample_from_merged_topk(const LocalTopKEntry* local_topk,
                                   const LocalTopKEntry* peer_topk, std::int32_t T,
