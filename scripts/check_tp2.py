@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from bench_tp2 import require, server_info
+from bench_tp2 import check_usage, require, server_info
 
 
 def parse_object(raw):
@@ -47,17 +47,11 @@ def chat(args, prompt, effort="off", limit=1024, **options):
     elapsed = time.perf_counter() - start
     require(res["model"] == args.model and len(res["choices"]) == 1, "wrong model or choice count")
     choice = res["choices"][0]
-    usage = res["usage"]
-    require(usage["prompt_tokens"] > 0 and usage["completion_tokens"] > 0, "missing usage")
-    require(usage["completion_tokens"] == res["timings"]["predicted_n"], "inconsistent token count")
-    require(0 <= usage["prompt_tokens_details"]["cached_tokens"] < usage["prompt_tokens"],
-            "invalid cached token count")
-    thinking = usage["completion_tokens_details"]["reasoning_tokens"]
-    require(0 <= thinking <= usage["completion_tokens"], "invalid reasoning token count")
+    require(choice["index"] == 0, "unexpected choice index")
+    size, cached, generated, thinking = check_usage(res["usage"], res["timings"])
     return choice["message"], dict(model=args.model, elapsed=elapsed,
                                   finish=choice["finish_reason"], effort=effort,
-                                  prompt=usage["prompt_tokens"], tokens=usage["completion_tokens"],
-                                  cached=usage["prompt_tokens_details"]["cached_tokens"],
+                                  prompt=size, tokens=generated, cached=cached,
                                   thinking=thinking,
                                   timings=res["timings"])
 

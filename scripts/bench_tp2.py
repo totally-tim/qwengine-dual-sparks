@@ -47,6 +47,23 @@ def server_info(url, model):
     return info
 
 
+def check_usage(usage, timings):
+    prompt = usage["prompt_tokens"]
+    cached = usage["prompt_tokens_details"]["cached_tokens"]
+    generated = usage["completion_tokens"]
+    thinking = usage["completion_tokens_details"]["reasoning_tokens"]
+    counts = (prompt, cached, generated, thinking, usage["total_tokens"],
+              timings["cache_n"], timings["prompt_n"], timings["predicted_n"])
+    require(all(type(x) is int for x in counts), "expected integer token counts")
+    require(0 <= cached < prompt and generated > 0 and 0 <= thinking <= generated,
+            "invalid token counts")
+    require(prompt + generated == usage["total_tokens"] and generated == timings["predicted_n"],
+            "inconsistent token totals")
+    require(cached == timings["cache_n"] and prompt - cached == timings["prompt_n"],
+            "inconsistent prefill work")
+    return prompt, cached, generated, thinking
+
+
 def stream(response, model, start, limit, needle=None, first_text=None):
     usage = finish = timings = None
     first_answer = None
@@ -67,6 +84,7 @@ def stream(response, model, start, limit, needle=None, first_text=None):
             continue
         require(finish is None and len(event["choices"]) == 1, "unexpected stream choice")
         choice = event["choices"][0]
+        require(choice["index"] == 0, "unexpected choice index")
         delta = choice["delta"]
         text = delta.get("content") or delta.get("reasoning_content")
         if text:
@@ -82,21 +100,16 @@ def stream(response, model, start, limit, needle=None, first_text=None):
         raise ValueError("stream ended before [DONE]")
     end = time.perf_counter()
     require(usage and timings and len(stamps) > 1, "missing usage, timings or text")
-    n = usage["completion_tokens"]
-    require(timings["predicted_n"] == n, "inconsistent token count")
-    thinking = usage["completion_tokens_details"]["reasoning_tokens"]
-    require(0 <= thinking <= n, "invalid reasoning token count")
-    cached = usage["prompt_tokens_details"]["cached_tokens"]
-    require(0 <= cached < usage["prompt_tokens"], "invalid usage")
+    prompt, cached, n, thinking = check_usage(usage, timings)
     output = "".join(chunks)
     require(output.strip() and "\x00" not in output, "empty or corrupt output")
     if needle:
         require(finish == "stop" and not thinking and output.strip() == needle and 0 < n <= limit,
                 "failed retrieval")
-        require(not cached and usage["prompt_tokens"] >= 128000, "expected cold 128K prefill")
+        require(not cached and prompt >= 128000, "expected cold 128K prefill")
     else:
         require(finish == "length" and n == limit, f"expected {limit} tokens, got {n} ({finish})")
-    return dict(tokens=n, prompt=usage["prompt_tokens"], cached=cached, thinking=thinking,
+    return dict(tokens=n, prompt=prompt, cached=cached, thinking=thinking,
                 first_answer=first_answer,
                 sha256=hashlib.sha256(output.encode()).hexdigest(),
                 ttft=stamps[0] - start, elapsed=end - start,
@@ -173,14 +186,11 @@ def one_digit(req, model, expected, start):
     with urllib.request.urlopen(req, timeout=200) as response:
         res = json.load(response)
     elapsed = time.perf_counter() - start
-    usage = res["usage"]
+    prompt, cached, n, thinking = check_usage(res["usage"], res["timings"])
     require(res["model"] == model and len(res["choices"]) == 1 and
-            usage["completion_tokens"] == res["timings"]["predicted_n"] == 1, "wrong short completion")
+            res["choices"][0]["index"] == 0 and n == 1 and not thinking, "wrong short completion")
     answer = res["choices"][0]["message"]["content"].strip()
     require(answer == str(expected), f"wanted digit {expected}, got {answer!r}")
-    cached = usage["prompt_tokens_details"]["cached_tokens"]
-    prompt = usage["prompt_tokens"]
-    require(0 <= cached < prompt, "invalid prefix length")
     return dict(prompt=prompt, cached=cached, uncached=prompt - cached, actual=answer, elapsed=elapsed)
 
 
