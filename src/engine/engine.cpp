@@ -2101,7 +2101,7 @@ void Engine::Impl::run_batched_rank0() {
                 constrain(plan.prefill);
                 if (plan.prefill.forced_token < 0) {
                     const auto& ctx = active_requests.at(plan.prefill.request_id);
-                    if (ctx.matcher.valid() && ctx.matcher.is_active()) {
+                    if (ctx.matcher.valid() && ctx.matcher.needs_token_mask()) {
                         const auto forced = plan.prefill.token_filter.ids.empty()
                                                 ? ctx.matcher.compute_forced_tokens(1)
                                                 : std::vector<TokenId>{};
@@ -2123,7 +2123,7 @@ void Engine::Impl::run_batched_rank0() {
                 constrain(pf);
                 if (pf.forced_token >= 0) continue;
                 const auto& ctx = active_requests.at(pf.request_id);
-                if (!ctx.matcher.valid() || !ctx.matcher.is_active()) continue;
+                if (!ctx.matcher.valid() || !ctx.matcher.needs_token_mask()) continue;
                 const auto forced = pf.token_filter.ids.empty()
                                         ? ctx.matcher.compute_forced_tokens(1)
                                         : std::vector<TokenId>{};

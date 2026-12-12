@@ -44,6 +44,10 @@ public:
         return eos_token_ids_;
     }
     [[nodiscard]] TokenId think_close_token_id() const noexcept { return think_close_token_id_; }
+    [[nodiscard]] std::span<const TokenId> think_crossings(std::size_t prefix) const noexcept {
+        return think_crossings_[prefix];
+    }
+    [[nodiscard]] std::span<const std::uint32_t> mask_valid() const noexcept { return mask_valid_; }
     [[nodiscard]] const Tokenizer& tokenizer() const noexcept { return *tokenizer_; }
     [[nodiscard]] std::shared_ptr<const Tokenizer> shared_tokenizer() const noexcept {
         return tokenizer_;
@@ -158,6 +162,8 @@ private:
     std::vector<TokenId> number_cont_tokens_;
 
     std::vector<SortedToken> sorted_tokens_;
+    std::vector<std::vector<TokenId>> think_crossings_;
+    std::vector<std::uint32_t> mask_valid_;
 };
 
 // Compiled JSON Schema / JSON Object intermediate representation. Immutable and shareable.
@@ -253,11 +259,14 @@ public:
     [[nodiscard]] bool is_waiting_for_think_close() const noexcept {
         return phase_ == Phase::WaitingForThinkClose;
     }
+    [[nodiscard]] bool needs_token_mask() const noexcept {
+        return !is_waiting_for_think_close() ||
+               !vocab_->think_crossings(think_close_pending_.size()).empty();
+    }
     [[nodiscard]] bool is_accepting() const noexcept;
     [[nodiscard]] bool is_root_done() const noexcept;
 
-    // Advances matcher state by one committed token ID. Returns false only if the token was
-    // illegal in Active mode (in which case state is left unchanged).
+    // Advance one committed token. An illegal answer or answer suffix leaves state unchanged.
     bool advance_token(TokenId token_id);
 
     // Non-mutating check: returns true iff `token_id` is allowed in the current state.
@@ -265,7 +274,7 @@ public:
 
     // Fast indexed bitmask generation (<50 us for 248K vocab). Writes `mask_out[0..mask_words)`
     // where bit (id & 31) of mask_out[id >> 5] is 1 iff `id` is allowed. Returns count of
-    // allowed tokens. Only valid when `is_active()`.
+    // allowed tokens. Also handles a token spanning the end of reasoning and the answer.
     std::size_t fill_token_mask(std::uint32_t* mask_out, std::size_t mask_words) const;
 
     // Reference brute-force bitmask across all vocab tokens (used for differential verification
@@ -288,7 +297,7 @@ public:
                                                    Emit emit) const {
         StructuredOutputMatcher scratch = *this;
         for (std::size_t col = 0;; ++col) {
-            if (col >= forced && !scratch.is_waiting_for_think_close()) {
+            if (col >= forced && scratch.needs_token_mask()) {
                 emit(col, scratch);
                 if (scratch.is_root_done() || scratch.phase() == Phase::Finished) return col;
             }
@@ -372,6 +381,7 @@ public:
 
 private:
     void init_active();
+    [[nodiscard]] bool advance_answer(std::string_view bytes);
     [[nodiscard]] bool step_bytes(std::vector<Thread>& threads, std::string_view bytes) const;
     [[nodiscard]] bool test_token_on_threads(TokenId id, std::string_view bytes, bool is_eos) const;
     std::string_view add_literal_candidates(std::string_view remaining,

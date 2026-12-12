@@ -1928,6 +1928,8 @@ VocabIndex::build(std::shared_ptr<const Tokenizer> tokenizer,
     for (auto& m : idx->mask_hex_stay_) m.assign(idx->mask_words_, 0u);
 
     idx->sorted_tokens_.reserve(idx->vocab_size_);
+    idx->mask_valid_.assign(idx->mask_words_, 0u);
+    idx->think_crossings_.resize(kThinkClose.size());
 
     using Mode = StructuredOutputMatcher::Frame::StringMode;
     using NS   = StructuredOutputMatcher::Frame::NumState;
@@ -1936,15 +1938,26 @@ VocabIndex::build(std::shared_ptr<const Tokenizer> tokenizer,
         const auto id = static_cast<TokenId>(raw_id);
         if (!idx->tokenizer_->is_valid_token(id)) continue;
         const DecodedTokenView tok = idx->tokenizer_->decoded_token(id);
+        set_bit(idx->mask_valid_.data(), raw_id);
         if (tok.bytes == kThinkClose) {
             if (idx->think_close_token_id_ < 0 || tok.special) {
                 idx->think_close_token_id_ = id;
             }
         }
-        if (tok.special || tok.bytes.empty()) continue;
-
         const std::string_view b = tok.bytes;
-        idx->sorted_tokens_.push_back(SortedToken{b, id});
+        if (b.empty()) continue;
+
+        // Only tokens with at least one byte after </think> can introduce an
+        // invalid answer prefix through a normally unmasked reasoning step.
+        const auto head = b.substr(0, b.size() - 1);
+        if (head.find(kThinkClose) != std::string_view::npos) {
+            for (auto& ids : idx->think_crossings_) ids.push_back(id);
+        } else {
+            for (std::size_t n = 1; n < kThinkClose.size(); ++n) {
+                if (head.starts_with(kThinkClose.substr(n))) idx->think_crossings_[n].push_back(id);
+            }
+        }
+        if (!tok.special) idx->sorted_tokens_.push_back(SortedToken{b, id});
     }
     std::sort(idx->sorted_tokens_.begin(), idx->sorted_tokens_.end(),
               [](const SortedToken& a, const SortedToken& b) {
@@ -2217,24 +2230,19 @@ bool StructuredOutputMatcher::advance_token(TokenId token_id) {
             init_active();
             return true;
         }
+        const auto before = think_close_pending_.size();
         think_close_pending_.append(tok.bytes);
         const std::size_t pos = think_close_pending_.find(kThinkClose);
         if (pos != std::string::npos) {
-            const std::string trailing = think_close_pending_.substr(pos + kThinkClose.size());
+            const auto trailing = std::string_view(think_close_pending_).substr(pos + kThinkClose.size());
+            init_active();
+            if (!trailing.empty() && !advance_answer(trailing)) {
+                threads_.clear();
+                think_close_pending_.resize(before);
+                return false;
+            }
             think_close_pending_.clear();
             phase_ = Phase::Active;
-            init_active();
-            if (!trailing.empty()) {
-                std::vector<Thread> cand = threads_;
-                if (step_bytes(cand, trailing)) {
-                    threads_ = std::move(cand);
-                    for (auto& th : threads_) {
-                        if (th.stack.size() == 1 && th.stack[0].kind == Frame::Kind::RootDone) {
-                            th.stack[0].flag = true;
-                        }
-                    }
-                }
-            }
             return true;
         }
         // Keep only longest proper suffix of think_close_pending_ that is a prefix of "</think>".
@@ -2260,8 +2268,12 @@ bool StructuredOutputMatcher::advance_token(TokenId token_id) {
     }
     if (tok.special || tok.bytes.empty()) return false;
 
+    return advance_answer(tok.bytes);
+}
+
+bool StructuredOutputMatcher::advance_answer(std::string_view bytes) {
     std::vector<Thread> next_threads = threads_;
-    if (!step_bytes(next_threads, tok.bytes)) return false;
+    if (!step_bytes(next_threads, bytes)) return false;
 
     // Mark any thread now at [RootDone] as finished_prev_token so next step forces EOS.
     for (auto& th : next_threads) {
@@ -2283,7 +2295,10 @@ bool StructuredOutputMatcher::test_token_on_threads(TokenId /*id*/, std::string_
 
 bool StructuredOutputMatcher::is_token_allowed(TokenId token_id) const {
     if (!valid()) return true;
-    if (phase_ == Phase::WaitingForThinkClose) return true;
+    if (phase_ == Phase::WaitingForThinkClose) {
+        auto scratch = *this;
+        return scratch.advance_token(token_id);
+    }
     if (phase_ == Phase::Finished) return false;
     if (!vocab_->tokenizer().is_valid_token(token_id)) return false;
 
@@ -2336,6 +2351,14 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
         throw std::invalid_argument("fill_token_mask: invalid vocab or output buffer size");
     }
     std::memset(mask_out, 0, mask_words * sizeof(std::uint32_t));
+    if (is_waiting_for_think_close()) {
+        const auto valid = vocab_->mask_valid();
+        std::copy(valid.begin(), valid.end(), mask_out);
+        for (TokenId id : vocab_->think_crossings(think_close_pending_.size())) {
+            if (!is_token_allowed(id)) mask_out[id >> 5] &= ~(1u << (id & 31));
+        }
+        return count_mask_bits(mask_out, mask_words);
+    }
     if (phase_ != Phase::Active || threads_.empty()) {
         for (TokenId eos : vocab_->eos_token_ids()) {
             if (eos >= 0 && static_cast<std::size_t>(eos) < vocab_->vocab_size()) {
@@ -2737,6 +2760,12 @@ std::size_t StructuredOutputMatcher::fill_token_mask_bruteforce(std::uint32_t* m
         throw std::invalid_argument("fill_token_mask_bruteforce: invalid buffer");
     }
     std::memset(mask_out, 0, mask_words * sizeof(std::uint32_t));
+    if (is_waiting_for_think_close()) {
+        for (std::size_t id = 0; id < vocab_->vocab_size(); ++id) {
+            if (is_token_allowed(static_cast<TokenId>(id))) set_bit(mask_out, id);
+        }
+        return count_mask_bits(mask_out, mask_words);
+    }
     if (phase_ != Phase::Active || threads_.empty()) return 0;
 
     const auto& tok = vocab_->tokenizer();

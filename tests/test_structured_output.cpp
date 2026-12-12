@@ -57,7 +57,7 @@ std::string utf8_from_cp(std::uint32_t cp) {
 
 // Builds a self-contained GPT-2 byte-level Tokenizer with all 256 raw byte tokens, common JSON
 // merged BPE tokens, and Qwen4 special tokens (<|im_end|>, <|endoftext|>, <think>, </think>).
-std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer() {
+std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(bool merge_close = false) {
     std::array<std::string, 256> b2u;
     std::uint32_t next_cp = 256;
     for (std::uint32_t b = 0; b < 256; ++b) {
@@ -94,6 +94,10 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer() {
     add_merge("\",", "\"");
     add_merge("\"", "}");
     add_merge("\"", "]");
+    if (merge_close) {
+        add_merge(">", "/");
+        add_merge(">", "{");
+    }
     add_merge("}", ",");
     add_merge("]", "}");
     add_merge("}", "}");
@@ -170,6 +174,10 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer() {
          }},
     };
     Json gen_cfg = {{"eos_token_id", Json::array({eos_im_end, eos_eot})}};
+    if (merge_close) {
+        tok_json["added_tokens"].push_back(make_added(next_id, ">!"));
+        tok_cfg["added_tokens_decoder"][std::to_string(next_id)] = make_decoder_entry(">!");
+    }
 
     const std::string s_tok = tok_json.dump();
     const std::string s_cfg = tok_cfg.dump();
@@ -183,7 +191,7 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer() {
 
 void assert_mask_matches_bruteforce(const text::StructuredOutputMatcher& matcher,
                                     const text::VocabIndex& vocab, const std::string& label) {
-    if (!matcher.is_active()) return;
+    if (!matcher.is_active() && !matcher.is_waiting_for_think_close()) return;
     const std::size_t mw = vocab.mask_words();
     std::vector<std::uint32_t> fast(mw, 0u);
     std::vector<std::uint32_t> ref(mw, 0u);
@@ -759,6 +767,47 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
         "required": ["name", "age", "tag"],
         "additionalProperties": false
     })");
+
+    {
+        const auto tokens = make_synthetic_tokenizer(/*merge_close=*/true);
+        const auto merged = text::VocabIndex::build(tokens, tokens->default_stop_token_ids());
+        text::StructuredOutputMatcher m(merged, schema, true);
+        const auto encode = [&](std::string_view piece) {
+            return merged->tokenizer().encode(piece, text::EncodeOptions{.parse_added_tokens = false});
+        };
+        for (auto id : encode("</think")) require(m.advance_token(id), "split closing tag");
+        const auto good = encode(">{");
+        const auto bad  = encode(">/");
+        require(good.size() == 1 && bad.size() == 1, "synthetic boundary tokens");
+        require(m.is_token_allowed(good[0]) && !m.is_token_allowed(bad[0]),
+                "only a valid answer prefix can share the token closing reasoning");
+        const auto special = merged->tokenizer().encode(">!", text::EncodeOptions{.parse_added_tokens = true});
+        require(special.size() == 1 && merged->tokenizer().decoded_token(special[0]).special &&
+                    !m.is_token_allowed(special[0]), "invalid answer suffix in a special token");
+        assert_mask_matches_bruteforce(m, *merged, "split closing tag");
+        ResolvedSamplingParameters sampling;
+        sampling.temperature = 1;
+        std::vector<std::size_t> columns;
+        const auto count = m.prepare_verification(bad, 0, sampling, [&](std::size_t col, const auto& state) {
+            columns.push_back(col);
+            require(!state.is_token_allowed(bad[0]), "invalid crossing has zero target mass");
+        });
+        require(columns == std::vector<std::size_t>{0} && count == 1,
+                "sampled invalid crossing must reach residual correction");
+        columns.clear();
+        const auto end = encode(">");
+        const auto accepted = m.prepare_verification(end, 0, {}, [&](std::size_t col, const auto& state) {
+            columns.push_back(col);
+            require(state.is_waiting_for_think_close() == (col == 0), "crossing before answer");
+        });
+        require(accepted == 1 && columns == std::vector<std::size_t>{0, 1},
+                "mask crossing and answer when the vocabulary can span both");
+        require(!m.advance_token(bad[0]) && m.is_waiting_for_think_close(),
+                "invalid answer suffix leaves split tag pending");
+        require(m.advance_token(good[0]) && m.is_active(), "valid answer suffix opens object");
+        require(merged->tokenizer().decode(m.compute_forced_tokens(7)) == "\"name\":\"",
+                "consume the opening brace in the shared token exactly once");
+    }
 
     // 1. Thinking-safe: WaitingForThinkClose accepts arbitrary thinking text, transitions on </think>.
     {
