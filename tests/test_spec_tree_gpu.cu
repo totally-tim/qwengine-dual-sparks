@@ -16,6 +16,7 @@
 #include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "kernels/head/sampling_device.cuh"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
 #include "model/step_kernels.h"
@@ -1019,9 +1020,58 @@ void test_dflash_select_and_verify_gpu() {
     std::cout << "[PASS] test_dflash_select_and_verify_gpu (greedy + sampled + runner-up verify + tap gather)\n";
 }
 
+void test_tree_replay() {
+    // Both ranks contribute one equally likely candidate at every position.
+    // The target draw must select the same token even if it is absent from
+    // the tree, present as a sibling, or sampled at a leaf.
+    model::TreeStepInDev in{};
+    in.forced_token     = -1;
+    in.cfg.temperature  = 0.3f;
+    in.cfg.top_k        = 2;
+    in.cfg.replay_seed  = true;
+    in.tree             = k::spec_tree_truncate(make_bushy_16_tree(0, 57), 3);
+    constexpr int K     = 20;
+    std::vector<k::LocalTopKEntry> a(3 * K, {-100.0f, -1}), b = a;
+    for (int i = 0; i < 3; ++i) {
+        a[i * K] = {2.0f, 10 + 2 * i};
+        b[i * K] = {2.0f, 11 + 2 * i};
+    }
+    DeviceBuffer da(a.size() * sizeof(a[0])), db(da.bytes);
+    DeviceBuffer input(sizeof(in)), result(sizeof(model::TreeStepOutDev));
+    h2d(da.p, a);
+    h2d(db.p, b);
+    for (int seed = 0; seed < 32; ++seed) {
+        in.cfg.seed = seed;
+        auto draw = [&](int depth) {
+            return k::sampling_uniform(seed, in.tree.pos0 + depth, k::kSamplePurposeDecode, 0) >= 0.5f;
+        };
+        const int expected = 10 + draw(0);
+        const int child = 1 + draw(0);
+        for (bool hit : {false, true}) {
+            in.tree.tokens[1] = hit ? 10 : 20;
+            in.tree.tokens[2] = hit ? 11 : 21;
+            input.copy_from_host(&in, sizeof(in));
+            model::step_tree_verify_accept(static_cast<const k::LocalTopKEntry*>(da.p),
+                                           static_cast<const k::LocalTopKEntry*>(db.p), K,
+                                           static_cast<const model::TreeStepInDev*>(input.p),
+                                           nullptr, static_cast<model::TreeStepOutDev*>(result.p),
+                                           nullptr, nullptr, 248046, nullptr);
+            const auto out = d2h<model::TreeStepOutDev>(result.p, 1)[0];
+            require(out.licensed[0] == expected && out.accepted == int(hit) &&
+                        out.licensed_count == 1 + int(hit) && out.commit.count == out.licensed_count,
+                    "seeded tree verification changed the target draw");
+            if (hit) {
+                require(out.commit.path[1] == child && out.licensed[1] == 10 + 2 * child + draw(1),
+                        "seeded tree verification changed the next position or leaf draw");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_tree_replay();
     test_ple_tree_gpu();
     test_gdn_tree_gpu();
     test_qsa_tree_regime(k::QsaKvFormat::K8V8, 61, "K8V8_p0=61_page_cross");

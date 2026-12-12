@@ -1405,10 +1405,30 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
       const int n   = warp_merge_topk_row(local_topk, peer_topk, cur, K, cfg, lane, cand_val,
                                           cand_idx);
       if (lane == 0) {
-        const int r = in->tree.num_children[cur];
-        if (r <= 0 || depth == kernels::kSpecTreeMaxDepth - 1) {
-          // Leaf node: emit bonus/decode token.
-          if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
+        const int r = depth + 1 < kernels::kSpecTreeMaxDepth ? in->tree.num_children[cur] : 0;
+        if (greedy || cfg.replay_seed) {
+          // A replay follows the plain decode draw at this position through
+          // whichever child matches, including a non-spine sibling.
+          const int target = plain_target_draw(cfg, p0 + depth, cand_val, cand_idx, n, p_cur);
+          int hit_ch = -1;
+          for (int m = 0; m < r; ++m) {
+            const int ch = in->tree.children[cur][m];
+            if (in->tree.tokens[ch] == target) {
+              hit_ch = ch;
+              break;
+            }
+          }
+          if (hit_ch >= 0) {
+            out->licensed[depth]        = target;
+            ++accepted;
+            out->commit.path[depth + 1] = hit_ch;
+            s_cur                       = hit_ch;
+          } else {
+            terminal = target;
+            s_stop   = 1;
+          }
+        } else if (r <= 0) {
+          if (n <= 1 || !::isfinite(cand_val[0])) {
             terminal = cand_idx[0];
           } else {
             const int S = kernels::sampling_support(cfg, cand_val, n, p_cur);
@@ -1417,25 +1437,6 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
             terminal = kernels::sampling_pick_from_support(cand_idx, p_cur, S, -1, u_bonus);
           }
           s_stop = 1;
-        } else if (greedy) {
-          const int32_t arg = cand_idx[0];
-          int hit_ch        = -1;
-          for (int m = 0; m < r; ++m) {
-            const int ch = in->tree.children[cur][m];
-            if (in->tree.tokens[ch] == arg) {
-              hit_ch = ch;
-              break;
-            }
-          }
-          if (hit_ch >= 0) {
-            out->licensed[depth]      = arg;
-            ++accepted;
-            out->commit.path[depth + 1] = hit_ch;
-            s_cur                     = hit_ch;
-          } else {
-            terminal = arg;
-            s_stop   = 1;
-          }
         } else {
           // 100% lossless exact without-replacement SpecInfer / Sequoia verification.
           const int S = (n > 1 && ::isfinite(cand_val[0]))
