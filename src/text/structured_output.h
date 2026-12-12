@@ -313,6 +313,12 @@ public:
             Normal,
             Escape,
             UnicodeHex,
+            UnicodeD,
+            HighSurrogate,
+            LowSurrogateBackslash,
+            LowSurrogateU,
+            LowSurrogateD,
+            LowSurrogateRange,
         };
 
         enum class NumState : std::uint8_t {
@@ -349,7 +355,11 @@ public:
     struct Thread {
         std::vector<Frame> stack;
 
-        [[nodiscard]] bool operator==(const Thread& o) const noexcept { return stack == o.stack; }
+        // Only one key can be open at a time. Keep its JSON spelling until
+        // close to compare escaped and long additional keys to declared names.
+        std::string additional_key;
+
+        [[nodiscard]] bool operator==(const Thread&) const noexcept = default;
     };
 
 private:

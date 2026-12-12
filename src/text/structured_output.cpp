@@ -211,6 +211,60 @@ struct StrTokenAnalysis {
     std::uint16_t cp_len    = 0;
 };
 
+// Count an escape when its first backslash is consumed. In particular a pair
+// of UTF-16 surrogate escapes is one scalar, just like the same UTF-8 bytes.
+using StringMode = StructuredOutputMatcher::Frame::StringMode;
+
+bool advance_escape(StringMode& mode, std::uint8_t& rem, unsigned char b) noexcept {
+    using M = StringMode;
+    const auto lower = b | 0x20;
+    switch (mode) {
+    case M::Escape:
+        if (is_simple_escape(b)) {
+            mode = M::Normal;
+            return true;
+        }
+        if (b != 'u') return false;
+        mode = M::UnicodeHex;
+        rem = 4;
+        return true;
+    case M::UnicodeHex:
+        if (!is_hex(b)) return false;
+        if (rem == 4 && lower == 'd') mode = M::UnicodeD;
+        if (--rem == 0) mode = M::Normal;
+        return true;
+    case M::UnicodeD:
+        if (!is_hex(b) || lower >= 'c') return false;  // DC00–DFFF without a high surrogate
+        mode = (b == '8' || b == '9' || lower == 'a' || lower == 'b')
+                   ? M::HighSurrogate : M::UnicodeHex;
+        rem = 2;
+        return true;
+    case M::HighSurrogate:
+        if (!is_hex(b)) return false;
+        if (--rem == 0) mode = M::LowSurrogateBackslash;
+        return true;
+    case M::LowSurrogateBackslash:
+        if (b != '\\') return false;
+        mode = M::LowSurrogateU;
+        return true;
+    case M::LowSurrogateU:
+        if (b != 'u') return false;
+        mode = M::LowSurrogateD;
+        return true;
+    case M::LowSurrogateD:
+        if (lower != 'd') return false;
+        mode = M::LowSurrogateRange;
+        return true;
+    case M::LowSurrogateRange:
+        if (lower < 'c' || lower > 'f') return false;
+        mode = M::UnicodeHex;
+        rem = 2;
+        return true;
+    case M::Normal: return false;
+    }
+    return false;
+}
+
 StrTokenAnalysis simulate_string_from(std::string_view bytes,
                                       StructuredOutputMatcher::Frame::StringMode mode,
                                       std::uint8_t hex_rem) noexcept {
@@ -232,21 +286,8 @@ StrTokenAnalysis simulate_string_from(std::string_view bytes,
             continue;
         }
 
-        if (mode == Mode::Escape) {
-            if (is_simple_escape(b)) {
-                mode = Mode::Normal;
-            } else if (b == 'u') {
-                mode    = Mode::UnicodeHex;
-                hex_rem = 4;
-            } else {
-                return {};
-            }
-            continue;
-        }
-
-        if (mode == Mode::UnicodeHex) {
-            if (!is_hex(b)) return {};
-            if (--hex_rem == 0) mode = Mode::Normal;
+        if (mode != Mode::Normal) {
+            if (!advance_escape(mode, hex_rem, b)) return {};
             continue;
         }
 
@@ -1352,17 +1393,8 @@ void step_string_byte(const Thread& th, unsigned char b, const CompiledSchema& s
     const std::uint32_t min_len = is_obj_key ? 0u : node.min_length;
     const std::optional<std::uint32_t> max_len = is_obj_key ? std::optional<std::uint32_t>(512u) : node.max_length;
 
-    // Track whether this additionalProperties key still matches any declared property in `node`.
-    auto update_forbidden_key_match = [&](Frame& nf, unsigned char ch) -> bool {
-        if (!is_obj_key || node.kind != CompiledSchema::NodeKind::Object || node.properties.empty()) {
-            return true;
-        }
-        const std::size_t key_pos = nf.hi_idx;  // raw byte index inside json_key (starts at 1 after '"')
-        if (nf.num_len > 0 && key_pos < nf.num_buf.size()) {
-            nf.num_buf[key_pos] = static_cast<char>(ch);
-        }
-        nf.hi_idx = static_cast<std::uint32_t>(key_pos + 1);
-        return true;
+    auto track_key = [&](Thread& nt) {
+        if (!nt.additional_key.empty()) nt.additional_key.push_back(static_cast<char>(b));
     };
 
     if (f.utf8_rem > 0) {
@@ -1372,38 +1404,20 @@ void step_string_byte(const Thread& th, unsigned char b, const CompiledSchema& s
         --nf.utf8_rem;
         nf.utf8_min = 0x80;
         nf.utf8_max = 0xBF;
-        update_forbidden_key_match(nf, b);
+        track_key(nt);
         push_unique_thread(out, std::move(nt));
         return;
     }
 
-    const auto mode = static_cast<Frame::StringMode>(f.sub_state);
-    if (mode == Frame::StringMode::Escape) {
-        if (is_simple_escape(b)) {
-            Thread nt    = th;
-            Frame& nf    = nt.stack.back();
-            nf.sub_state = static_cast<std::uint8_t>(Frame::StringMode::Normal);
-            update_forbidden_key_match(nf, b);
-            push_unique_thread(out, std::move(nt));
-        } else if (b == 'u') {
-            Thread nt    = th;
-            Frame& nf    = nt.stack.back();
-            nf.sub_state = static_cast<std::uint8_t>(Frame::StringMode::UnicodeHex);
-            nf.hex_rem   = 4;
-            update_forbidden_key_match(nf, b);
-            push_unique_thread(out, std::move(nt));
-        }
-        return;
-    }
-
-    if (mode == Frame::StringMode::UnicodeHex) {
-        if (!is_hex(b)) return;
+    auto mode = static_cast<StringMode>(f.sub_state);
+    if (mode != StringMode::Normal) {
+        auto rem = f.hex_rem;
+        if (!advance_escape(mode, rem, b)) return;
         Thread nt = th;
-        Frame& nf = nt.stack.back();
-        if (--nf.hex_rem == 0) {
-            nf.sub_state = static_cast<std::uint8_t>(Frame::StringMode::Normal);
-        }
-        update_forbidden_key_match(nf, b);
+        auto& next = nt.stack.back();
+        next.sub_state = static_cast<std::uint8_t>(mode);
+        next.hex_rem = rem;
+        track_key(nt);
         push_unique_thread(out, std::move(nt));
         return;
     }
@@ -1411,20 +1425,17 @@ void step_string_byte(const Thread& th, unsigned char b, const CompiledSchema& s
     // StringMode::Normal, utf8_rem == 0
     if (b == '"') {
         if (f.count < min_len) return;
-        // If this is an additionalProperties key on an Object that also has declared properties,
-        // disallow exact collision with any declared property key (those use the typed property thread).
-        if (is_obj_key && node.kind == CompiledSchema::NodeKind::Object && !node.properties.empty() &&
-            f.num_len > 0 && f.hi_idx < f.num_buf.size()) {
-            std::string full_key;
-            full_key.reserve(f.hi_idx + 1);
-            full_key.push_back('"');
-            full_key.append(f.num_buf.data() + 1, f.hi_idx - 1);
-            full_key.push_back('"');
-            for (const auto& p : node.properties) {
-                if (p.json_key == full_key) return;
-            }
-        }
         Thread nt = th;
+        if (!nt.additional_key.empty()) {
+            nt.additional_key.push_back('"');
+            const auto key = OrderedJson::parse(nt.additional_key, nullptr, false);
+            if (!key.is_string()) return;
+            const auto& name = key.get_ref<const std::string&>();
+            for (const auto& property : node.properties) {
+                if (name == property.name) return;
+            }
+            nt.additional_key.clear();
+        }
         nt.stack.pop_back();
         push_unique_thread(out, std::move(nt));
         return;
@@ -1437,7 +1448,7 @@ void step_string_byte(const Thread& th, unsigned char b, const CompiledSchema& s
         Frame& nf    = nt.stack.back();
         nf.sub_state = static_cast<std::uint8_t>(Frame::StringMode::Escape);
         ++nf.count;
-        update_forbidden_key_match(nf, b);
+        track_key(nt);
         push_unique_thread(out, std::move(nt));
         return;
     }
@@ -1446,7 +1457,7 @@ void step_string_byte(const Thread& th, unsigned char b, const CompiledSchema& s
         Thread nt = th;
         Frame& nf = nt.stack.back();
         ++nf.count;
-        update_forbidden_key_match(nf, b);
+        track_key(nt);
         push_unique_thread(out, std::move(nt));
         return;
     }
@@ -1459,7 +1470,7 @@ void step_string_byte(const Thread& th, unsigned char b, const CompiledSchema& s
     nf.utf8_min = min1;
     nf.utf8_max = max1;
     ++nf.count;
-    update_forbidden_key_match(nf, b);
+    track_key(nt);
     push_unique_thread(out, std::move(nt));
 }
 
@@ -1596,8 +1607,7 @@ void step_object_key_open(const Thread& th, const CompiledSchema& schema, std::v
         key_f.kind      = Frame::Kind::StringBody;
         key_f.schema_id = f.schema_id;
         key_f.flag      = true;  // is_object_key
-        key_f.hi_idx    = 1;     // raw byte offset after '"'
-        key_f.num_len   = obj.properties.empty() ? 0u : 1u;
+        if (!obj.properties.empty()) nt.additional_key.push_back('"');
         nt.stack.push_back(key_f);
         push_unique_thread(out, std::move(nt));
     }
@@ -2109,10 +2119,6 @@ bool StructuredOutputMatcher::Frame::operator==(const Frame& o) const noexcept {
     if (kind == Kind::NumberBody && num_len > 0) {
         return std::memcmp(num_buf.data(), o.num_buf.data(), num_len) == 0;
     }
-    if (kind == Kind::StringBody && flag && num_len > 0 && hi_idx > 1) {
-        const std::size_t n = std::min<std::size_t>(hi_idx, num_buf.size());
-        return std::memcmp(num_buf.data() + 1, o.num_buf.data() + 1, n - 1) == 0;
-    }
     return true;
 }
 
@@ -2482,9 +2488,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
             const std::uint32_t min_len = is_obj_key ? 0u : node.min_length;
             const std::optional<std::uint32_t> max_len =
                 is_obj_key ? std::optional<std::uint32_t>(512u) : node.max_length;
-            const bool has_key_collision_guard =
-                is_obj_key && node.kind == CompiledSchema::NodeKind::Object &&
-                !node.properties.empty() && f.num_len > 0;
+            const bool has_key_collision_guard = !th.additional_key.empty();
 
             if (f.utf8_rem > 0) {
                 need_str_utf8_cont = true;
@@ -2520,6 +2524,19 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
                     }
                 }
                 need_hex_spec[hrem] = true;
+                break;
+            }
+
+            if (mode != StringMode::Normal) {
+                // In the middle of a surrogate pair the next character is
+                // restricted. Recheck full tokens in just the matching buckets.
+                for (char c : std::string_view("0123456789ABCDEFabcdef\\u")) {
+                    auto next = mode;
+                    auto rem = f.hex_rem;
+                    if (advance_escape(next, rem, static_cast<unsigned char>(c))) {
+                        add_literal_candidates(std::string_view(&c, 1), candidates);
+                    }
+                }
                 break;
             }
 

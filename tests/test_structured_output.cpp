@@ -292,6 +292,21 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
                 "s4 rejects string in int additionalProperties");
         require(!accepts_json_text(vocab, s, R"({"id":"u1","id":5})"),
                 "s4 rejects duplicate declared key as additional");
+        require(!accepts_json_text(vocab, s, R"({"id":"u1","\u0069d":5})"),
+                "an escaped declared key cannot be emitted as an additional property");
+        require(accepts_json_text(vocab, s, R"({"id":"u1","\u0069ds":5,"idx":1})", true, "s4_extra"),
+                "accept distinct keys with overlapping escaped prefixes");
+
+        auto long_keys = text::CompiledSchema::from_json_schema(R"({
+            "type": "object",
+            "properties": {"a_property_longer_than_the_number_buffer": {"type": "string"}},
+            "additionalProperties": {"type": "integer"}
+        })");
+        require(!accepts_json_text(vocab, long_keys, R"({"a_property_longer_than_the_number_buffer":42})"),
+                "a long declared key cannot bypass its schema");
+        require(accepts_json_text(vocab, long_keys, R"({"a_property_longer_than_the_number_buffer":"x","a_property_longer_than_the_number_buffer2":42})",
+                                  true, "s4_long"),
+                "a distinct long additional key is still allowed");
     }
 
     // 5. Deeply nested objects (3 levels)
@@ -359,6 +374,17 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
         require(accepts_json_text(vocab, s, R"("ab")", true, "s8_len2"), "s8 len 2");
         require(accepts_json_text(vocab, s, R"("a\"b\n")", true, "s8_esc"), "s8 escapes len 4");
         require(accepts_json_text(vocab, s, R"("\u0041\u0042")", true, "s8_uhex"), "s8 unicode hex");
+        require(!accepts_json_text(vocab, s, R"("\uD83D\uDE00")"),
+                "a surrogate pair is a single code point");
+        require(accepts_json_text(vocab, s, R"("abc\ud83D\uDe00")", true, "paired_escape"),
+                "escaped supplementary character fits remaining length");
+        const auto string = text::CompiledSchema::from_json_schema(R"({"type":"string"})");
+        for (const auto* invalid : {R"("\ud800")", R"("\udfff")", R"("\uD83Dx")",
+                                    R"("\ud83d\u000a")", R"("\uD83D\uD83D")"}) {
+            require(!accepts_json_text(vocab, string, invalid), "reject unpaired surrogate");
+        }
+        require(accepts_json_text(vocab, string, R"("\ud7ff\uD800\udC00\uDBfF\uDfFf\ue000")",
+                                  true, "boundary_escapes"), "valid UTF-16 boundaries");
         // 3 UTF-8 codepoints ("ü€😀" = 9 bytes, 3 codepoints -> within [2,4])
         require(accepts_json_text(vocab, s, "\"\xC3\xBC\xE2\x82\xAC\xF0\x9F\x98\x80\"", true,
                                   "s8_utf8"),
@@ -1215,7 +1241,8 @@ void test_real_qwen4_vocab_oracle_and_perf() {
     {
         auto s_str = text::CompiledSchema::from_json_schema(R"({"type":"string"})");
         text::StructuredOutputMatcher ms(vocab, s_str, false);
-        for (std::string_view piece : {"\"", "hello\\", "u00", "41"}) {
+        for (std::string_view piece : {"\"", "hello\\", "u00", "41", "\\u", "D", "8", "3D",
+                                       "\\", "u", "d", "E", "00"}) {
             const auto pids = vocab->tokenizer().encode(
                 piece, text::EncodeOptions{.parse_added_tokens = false});
             for (TokenId id : pids) {
