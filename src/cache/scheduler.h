@@ -350,6 +350,7 @@ private:
     bool commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
                                  std::int32_t ckpt_slot, bool attach_dflash_tip,
                                  std::int32_t* out_tip_slot);
+    std::uint32_t shared_prefill_end(const RunningRequest& owner, std::uint32_t end) const;
     void share_prefill_checkpoint(const RunningRequest& owner, RadixNodeId base);
     void commit_single_prefill_result(const PrefillChunkResult& result);
     void release_running_request(std::uint64_t request_id, FinishReason reason);

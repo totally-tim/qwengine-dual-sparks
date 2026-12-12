@@ -1044,6 +1044,34 @@ bool Scheduler::ensure_kv_pages_for_request(RunningRequest& requester, std::size
     return kv_alloc_.free_pages() >= needed;
 }
 
+// A branch just before a checkpoint can strand almost a full interval.
+// Check only the suffix beyond the pinned prefix. Keep one private token
+// for each request and avoid an extra save for short or fully shared work.
+std::uint32_t Scheduler::shared_prefill_end(const RunningRequest& owner, std::uint32_t end) const {
+    const auto start = owner.committed_tokens;
+    if (prefilling_.size() < 2 || owner.has_vision || owner.rope_delta != 0 ||
+        end - start <= kPackedShortPrefillMaxTokens) {
+        return end;
+    }
+    constexpr auto page = static_cast<std::uint32_t>(kPageSize);
+    auto shared = start;
+    for (auto id : prefilling_) {
+        const auto& dst = running_.at(id);
+        if (id == owner.request_id || !dst.can_follow(owner, owner.locked_node_id) ||
+            dst.prompt_tokens.size() <= owner.prefill_pos) continue;
+        const auto limit = std::min({end, static_cast<std::uint32_t>(owner.prompt_tokens.size() - 1),
+                                     static_cast<std::uint32_t>(dst.prompt_tokens.size() - 1)});
+        const auto mismatch = std::mismatch(owner.prompt_tokens.begin() + start,
+                                            owner.prompt_tokens.begin() + limit,
+                                            dst.prompt_tokens.begin() + start);
+        const auto length = static_cast<std::uint32_t>(mismatch.first - owner.prompt_tokens.begin());
+        if (length == end) return end;
+        shared = std::max(shared, length / page * page);
+    }
+    return shared > owner.prefill_pos && shared - start >= kPackedShortPrefillMaxTokens
+               ? shared : end;
+}
+
 StepPlan Scheduler::build_prefill_step() {
     while (!prefilling_.empty() && running_.find(prefilling_.front()) == running_.end()) {
         prefilling_.pop_front();
@@ -1067,12 +1095,13 @@ StepPlan Scheduler::build_prefill_step() {
         std::uint32_t aligned_prompt_end = 0;
         std::uint32_t pre_prompt_end_ckpt = 0;
         bool is_final = false;
+        bool shared_boundary = false;
         std::size_t current_pages = 0;
         std::size_t target_pages = 0;
         std::size_t needed_pages = 0;
     };
-    auto compute_bounds = [&](const RunningRequest& req,
-                              std::uint32_t chunk_cap) -> ChunkBounds {
+    auto compute_bounds = [&](const RunningRequest& req, std::uint32_t chunk_cap,
+                              bool look_for_branch = false) -> ChunkBounds {
         ChunkBounds b;
         const std::uint32_t prompt_len = static_cast<std::uint32_t>(req.prompt_tokens.size());
         const std::uint32_t total_uncached =
@@ -1107,6 +1136,12 @@ StepPlan Scheduler::build_prefill_step() {
             b.chunk_len = b.aligned_prompt_end - b.start_pos;
         }
         b.end_pos = b.start_pos + b.chunk_len;
+        if (look_for_branch && allow_prompt_split) {
+            const auto shared = shared_prefill_end(req, b.end_pos);
+            b.shared_boundary = shared < b.end_pos;
+            b.end_pos = shared;
+            b.chunk_len = b.end_pos - b.start_pos;
+        }
         b.is_final = (b.end_pos == prompt_len);
         b.current_pages = req.block_table.size();
         b.target_pages =
@@ -1148,7 +1183,7 @@ StepPlan Scheduler::build_prefill_step() {
             (b.pre_prompt_end_ckpt > 0 && b.end_pos == b.pre_prompt_end_ckpt);
         const bool at_aligned_prompt_end = (b.end_pos == b.aligned_prompt_end && b.end_pos > 0);
         if (req.allow_prefix_reuse && at_aligned_boundary && b.end_pos > req.last_ckpt_pos &&
-            (reached_interval || at_pre_prompt_end || at_aligned_prompt_end)) {
+            (reached_interval || at_pre_prompt_end || at_aligned_prompt_end || b.shared_boundary)) {
             const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
             if (ckpt_slot >= 0) {
                 plan.post_ops.push_back(StepPlan::CheckpointOp{
@@ -1302,7 +1337,7 @@ StepPlan Scheduler::build_prefill_step() {
         const bool is_short =
             config_.short_prefill_threshold > 0 &&
             total_uncached <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
-        const ChunkBounds b = compute_bounds(req, is_short ? full_chunk_cap : long_chunk_cap);
+        const ChunkBounds b = compute_bounds(req, is_short ? full_chunk_cap : long_chunk_cap, !is_short);
 
         if (!ensure_kv_pages_for_request(req, b.needed_pages, nullptr)) continue;
 

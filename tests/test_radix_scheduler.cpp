@@ -1634,6 +1634,68 @@ void test_split_under_pressure() {
     }
 }
 
+void test_shared_branch_boundary() {
+    KvBlockAllocator kv(1024);
+    ActiveSlotPool active(8);
+    GdnCheckpointPool gdn(128);
+    DFlashTipCache tips(8);
+    RadixTree tree(kv, gdn, &tips, 2048);
+    SchedulerConfig cfg;
+    cfg.max_running = 8;
+    cfg.prefill_chunk_size = cfg.checkpoint_interval = 2048;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    RequestSpec base;
+    base.prompt_tokens = make_tokens(644, 3904);
+    base.max_new_tokens = 1;
+    const auto owner = sched.submit_request(base);
+    // Shared through 3033 tokens. The final incomplete common page cannot be reused.
+    ++base.prompt_tokens[3033];
+    const auto other = sched.submit_request(base);
+    int expected_start = 0;
+    for (int n : {2048, 960}) {
+        const auto plan = sched.next_step();
+        require(plan.kind == StepPlan::Kind::PrefillChunk && plan.prefill.request_id == owner &&
+                    plan.prefill.start_pos == static_cast<unsigned>(expected_start) &&
+                    plan.prefill.tokens.size() == static_cast<std::size_t>(n) &&
+                    plan.post_ops.size() == 1, "save at the last full common page");
+        sched.finish_prefill_chunk({owner, std::nullopt});
+        sched.validate_invariants();
+        expected_start += n;
+    }
+    require(sched.cancel_request(owner), "release first branch");
+    const auto next = sched.next_step();
+    require(next.prefill.request_id == other && next.prefill.start_pos == 3008 &&
+                next.pre_ops.size() == 1 && next.prefill.tokens.at(25) == base.prompt_tokens[3033],
+            "restore at the branch and keep the first differing token private");
+    require(sched.cancel_request(other), "cancel second branch in flight");
+    sched.finish_prefill_chunk({other, std::nullopt});
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+            "release both branches");
+
+    // A small common prefix is not worth cutting a long chunk in two.
+    // A sibling that can already take the full checkpoint needs no extra save.
+    for (bool full_sibling : {false, true}) {
+        auto leader = sched.submit_request(base);
+        auto sibling = base;
+        ++sibling.prompt_tokens[full_sibling ? 1800 : 490];
+        auto follower = sched.submit_request(sibling);
+        auto last = full_sibling ? sched.submit_request(base) : 0;
+        const auto step = sched.next_step();
+        require(step.prefill.request_id == leader && step.prefill.tokens.size() == 2048 &&
+                    step.post_ops.size() == 1, "keep full chunks when an early save is unnecessary");
+        sched.finish_prefill_chunk({leader, std::nullopt});
+        sched.cancel_request(leader);
+        sched.cancel_request(follower);
+        if (full_sibling) sched.cancel_request(last);
+        require(sched.next_step().kind == StepPlan::Kind::Idle && sched.empty(),
+                "release cancelled siblings before the next admission");
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+    }
+}
+
 void test_concurrent_split_prefix() {
     KvBlockAllocator kv(512);
     ActiveSlotPool active(8);
@@ -2431,6 +2493,7 @@ int main() {
     test_8_packed_short_prefill_batch();
     test_bounded_short_prefill();
     test_split_under_pressure();
+    test_shared_branch_boundary();
     test_concurrent_split_prefix();
     test_concurrent_prefix_reuse();
     test_tip_lookup_at_restore();
