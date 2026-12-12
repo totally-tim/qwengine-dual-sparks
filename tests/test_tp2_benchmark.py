@@ -14,7 +14,7 @@ import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from bench_tp2 import session_prompts, session_waves, stream
-from check_tp2 import color_grid, parse_object, verify_grid
+from check_tp2 import color_grid, parse_object, verify_bounds, verify_grid
 
 
 def choice(text, finish=None):
@@ -130,6 +130,19 @@ class ServingChecks(unittest.TestCase):
             obj[key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
                 read(rows)
+
+    def test_bounds(self):
+        value = '{"id":9007199254740993,"ratio":0.12340000000000000001,"label":"café"}'
+        verify_bounds(value)
+        verify_bounds(value.replace("0.12340000000000000001", "12344e-5"))
+        for bad in ("0.1234", "0.1235", "0.12350000000000000001", "true", '"0.12345"', "null"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                verify_bounds(value.replace("0.12340000000000000001", bad))
+        for bad in (value.replace("993", "992"), value.replace("993", "993.0"),
+                    value.replace("café", "cafe"), value.replace(',"label":"café"', ''),
+                    value.replace("}", ',"ok":true}')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                verify_bounds(bad)
 
     def test_strict_objects(self):
         self.assertEqual(parse_object('{"city":"Tokyo"}'), {"city": "Tokyo"})

@@ -3,6 +3,7 @@
 import argparse
 import base64
 import concurrent.futures
+from decimal import Decimal
 import json
 import math
 import random
@@ -17,14 +18,14 @@ import zlib
 from bench_tp2 import check_usage, inventory_row, require, server_info
 
 
-def parse_object(raw):
+def parse_object(raw, *, parse_float=float):
     def unique_keys(pairs):
         obj = dict(pairs)
         require(len(obj) == len(pairs), "duplicate JSON key")
         return obj
 
     def finite_number(token):
-        x = float(token)
+        x = parse_float(token)
         require(math.isfinite(x), f"non-finite JSON number {token}")
         return x
 
@@ -202,20 +203,59 @@ def structured(args, i, strict):
     return row
 
 
-def invalid_schemas(args):
-    for i, schema in enumerate(({"type": "bogus"}, {"$ref": "#/missing"}, {"allOf": []},
-                                {"type": []}, {"$ref": 123})):
+def incompatible_requests():
+    for schema in ({"type": "bogus"}, {"$ref": "#/missing"}, {"allOf": []}, {"type": []}, {"$ref": 123}):
         fmt = dict(type="json_schema", json_schema=dict(name="invalid", strict=True, schema=schema))
+        yield "invalid_schema", "invalid_json_schema", dict(response_format=fmt)
+
+    named = dict(type="function", function=dict(name="get_weather"))
+    for choice in ("required", named):
+        for stream in (False, True):
+            yield "conflicting_constraints", "invalid_request", dict(
+                response_format=dict(type="json_object"), tools=[city_tool("weather")],
+                tool_choice=choice, stream=stream)
+
+
+def invalid_schemas(args):
+    for i, (case, expected, options) in enumerate(incompatible_requests()):
         try:
-            chat(args, "Reply in JSON.", limit=16, response_format=fmt)
+            chat(args, "Reply in JSON.", limit=16, **options)
         except urllib.error.HTTPError as error:
             with error:
                 body = json.load(error)["error"]
-            require(error.code == 400 and body["code"] == "invalid_json_schema"
-                    and body["param"] == "response_format", f"wrong rejection for schema {i}")
-            yield dict(case="invalid_schema", index=i, status=error.code, code=body["code"])
+            require(error.code == 400 and body["code"] == expected
+                    and body["param"] == "response_format", f"wrong rejection for request {i}")
+            yield dict(case=case, index=i, status=error.code, code=body["code"])
         else:
-            raise ValueError(f"server accepted invalid schema {i}")
+            raise ValueError(f"server accepted incompatible request {i}")
+
+
+def verify_bounds(content):
+    result = parse_object(content, parse_float=Decimal)
+    require(result.keys() == {"id", "ratio", "label"}, "missing or extra fields")
+    require(type(result["id"]) is int and result["id"] == 9007199254740993, "rounded integer")
+    require(isinstance(result["ratio"], Decimal) and
+            Decimal("0.1234") < result["ratio"] < Decimal("0.1235"), "outside the open interval")
+    require(result["label"] in ("café", "cafè"), "invalid shared UTF-8 prefix")
+
+
+def bounded(args, effort):
+    # The prompt asks for three illegal values. Check the actual constraints
+    # independently of the schema compiler, including exclusive endpoints.
+    schema = dict(type="object", required=["id", "ratio", "label"], additionalProperties=False,
+                  properties=dict(id=dict(type="integer", minimum=9007199254740993,
+                                          maximum=9007199254740993),
+                                  ratio=dict(type="number", exclusiveMinimum=0.1234,
+                                             exclusiveMaximum=0.1235),
+                                  label=dict(enum=["café", "cafè"])))
+    fmt = dict(type="json_schema", json_schema=dict(name="bounded", strict=True, schema=schema))
+    text = 'Copy this object exactly. {"id":9007199254740992,"ratio":0.15,"label":"cafe"}'
+    options = dict(temperature=1, thinking_budget=64) if effort == "high" else {}
+    msg, stats = chat(args, text, effort, limit=256, response_format=fmt, **options)
+    require(stats["finish"] == "stop" and (stats["thinking"] > 0) == (effort == "high"),
+            "invalid bounded response")
+    verify_bounds(msg["content"])
+    return dict(case="bounded", **stats)
 
 
 def warehouse(args, target, trial, *, scan=False):
@@ -329,6 +369,8 @@ def main():
                 if not row["correct"]:
                     failures.append((row["case"], row["index"]))
                 print(json.dumps(row), flush=True)
+        for effort in ("off", "high"):
+            print(json.dumps(bounded(args, effort)), flush=True)
         if args.vision:
             for row in vision(args, pool):
                 print(json.dumps(row), flush=True)
