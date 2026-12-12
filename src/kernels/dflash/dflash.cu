@@ -711,14 +711,14 @@ __launch_bounds__(128, 4) __global__
     __syncthreads();
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    unsigned m = (s_active >> (warp * 8)) & 0xffu;
-    const int s0 = warp * 8;
-    while (m) {
-        const int bit = __ffs(m) - 1;
-        m &= m - 1;
+    const int s0     = warp * 8;
+    const unsigned m = s_active >> s0;
+#pragma unroll
+    for (int bit = 0; bit < 8; ++bit) {
+        if (!(m & (1u << bit))) continue;
         const int s    = s0 + bit;
-        const float w  = s_w[s];
         const float4 v = *reinterpret_cast<const float4*>(base + s * kDflashAttnSplitStride + lane * 4);
+        const float w  = s_w[s];
         acc0 = fmaf(v.x, w, acc0);
         acc1 = fmaf(v.y, w, acc1);
         acc2 = fmaf(v.z, w, acc2);
