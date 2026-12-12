@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Measure synchronized SSE waves on an isolated TP=2 server.
+
+Default waves run from release of a client barrier through the last [DONE].
+--mixed starts a cold ~128K retrieval first. --burst queues short requests
+behind an active decoder. --prefix measures cold and warm shared prompts.
+Gaps are between text-bearing SSE events, including reasoning. One event can
+contain several speculative tokens. Per-stream decode rates estimate the
+token interval from the first and last text events and the final token count.
+"""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import math
+import random
+import statistics
+import threading
+import time
+import urllib.request
+import uuid
+
+
+PROMPTS = {
+    "code": ("Implement a Python job scheduler with bounded retries, dependency graphs, priorities, "
+             "cancellation, persistence and tests. Include at least 200 lines of executable code."),
+    "json": ("Write a JSON array with 150 objects in sequence. Each has integer id, city, country, "
+             "population and two local attractions. Start with id 1. Only output the JSON."),
+    "prose": ("Write a 2500 word field report on how a coastal city adapted to rising tides. Describe "
+              "the engineering, politics, financial constraints and five individual residents in detail."),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def percentile(values, fraction):
+    return sorted(values)[math.ceil(len(values) * fraction) - 1]
+
+
+def server_info(url, model):
+    with urllib.request.urlopen(url + "/get_server_info", timeout=10) as response:
+        info = json.load(response)
+    require(info["tp_size"] == 2 and info["served_model_name"] == model, "wrong TP or model")
+    return info
+
+
+def stream(response, model, start, limit, needle=None, first_text=None):
+    usage = finish = timings = None
+    first_answer = None
+    stamps, chunks = [], []
+    for line in response:
+        line = line.strip()
+        if not line or line.startswith(b":"):
+            continue
+        require(line.startswith(b"data: "), "bad SSE framing")
+        if line == b"data: [DONE]":
+            break
+        event = json.loads(line[6:])
+        require(event["model"] == model, f"unexpected model {event['model']}")
+        if event.get("usage") is not None:
+            require(finish and not event["choices"] and usage is None, "out-of-order usage")
+            usage = event["usage"]
+            timings = event["timings"]
+            continue
+        require(finish is None and len(event["choices"]) == 1, "unexpected stream choice")
+        choice = event["choices"][0]
+        delta = choice["delta"]
+        text = delta.get("content") or delta.get("reasoning_content")
+        if text:
+            stamps.append(time.perf_counter())
+            chunks.append(text)
+            if delta.get("content") and first_answer is None:
+                first_answer = stamps[-1] - start
+            if len(stamps) == 1 and first_text is not None:
+                first_text.set()
+        if choice["finish_reason"]:
+            finish = choice["finish_reason"]
+    else:
+        raise ValueError("stream ended before [DONE]")
+    end = time.perf_counter()
+    require(usage and timings and len(stamps) > 1, "missing usage, timings or text")
+    n = usage["completion_tokens"]
+    require(timings["predicted_n"] == n, "inconsistent token count")
+    thinking = usage["completion_tokens_details"]["reasoning_tokens"]
+    require(0 <= thinking <= n, "invalid reasoning token count")
+    cached = usage["prompt_tokens_details"]["cached_tokens"]
+    require(0 <= cached < usage["prompt_tokens"], "invalid usage")
+    output = "".join(chunks)
+    require(output.strip() and "\x00" not in output, "empty or corrupt output")
+    if needle:
+        require(finish == "stop" and not thinking and output.strip() == needle and 0 < n <= limit,
+                "failed retrieval")
+        require(not cached and usage["prompt_tokens"] >= 128000, "expected cold 128K prefill")
+    else:
+        require(finish == "length" and n == limit, f"expected {limit} tokens, got {n} ({finish})")
+    return dict(tokens=n, prompt=usage["prompt_tokens"], cached=cached, thinking=thinking,
+                first_answer=first_answer,
+                sha256=hashlib.sha256(output.encode()).hexdigest(),
+                ttft=stamps[0] - start, elapsed=end - start,
+                decode_tps=(n - 1) / (stamps[-1] - stamps[0]),
+                gaps=[b - a for a, b in zip(stamps, stamps[1:])], timings=timings)
+
+
+def ledger(seed):
+    rng = random.Random(seed)
+    code = str(uuid.UUID(int=rng.getrandbits(128), version=4))
+    rows = [f"Record {k} products checked in zone {rng.choice('CAJR')} from unit {rng.randint(20, 99)} "
+            f"includes {rng.randint(11, 99)} inspected items under account {rng.randint(100, 999)}.\n"
+            for k in range(4400)]
+    rows[len(rows) // 2] = f"IMPORTANT. The secret authorization code for OSPREY is {code}.\n"
+    return (f"Run {seed}. Retrieve the authorization code from this ledger.\n" + "".join(rows)
+            + "What is the code for OSPREY? Reply only with the exact UUID."), code
+
+
+def chat_request(url, model, prompt, tokens, effort, temperature, streaming=True):
+    body = dict(model=model, messages=[dict(role="user", content=prompt)],
+                max_tokens=tokens, temperature=temperature, reasoning_effort=effort, stream=streaming)
+    if streaming:
+        body["stream_options"] = dict(include_usage=True)
+    if temperature > 0:
+        body.update(top_p=0.95, top_k=20, min_p=0.0)
+    return urllib.request.Request(url + "/v1/chat/completions",
+                                  data=json.dumps(body).encode(),
+                                  headers={"Content-Type": "application/json"})
+
+
+def wave(url, model, prompts, effort, temperature, limit, mixed_seed=None):
+    start = []
+    barrier = threading.Barrier(len(prompts), action=lambda: start.append(time.perf_counter()), timeout=30)
+
+    def send(prompt):
+        req = chat_request(url, model, prompt, limit, effort, temperature)
+        barrier.wait()
+        with urllib.request.urlopen(req, timeout=600) as response:
+            return stream(response, model, start[0], limit)
+
+    def prefill(req, needle, t0):
+        with urllib.request.urlopen(req, timeout=600) as response:
+            return stream(response, model, t0, 100, needle)
+
+    with concurrent.futures.ThreadPoolExecutor(len(prompts) + 1) as pool:
+        if mixed_seed is not None:
+            query, code = ledger(mixed_seed)
+            req = chat_request(url, model, query, 100, "off", 0)
+            t0 = time.perf_counter()
+            long_request = pool.submit(prefill, req, code, t0)
+            time.sleep(0.35)
+        results = list(pool.map(send, prompts))
+        elapsed = max(r["elapsed"] for r in results)
+        gaps = []
+        for result in results:
+            intervals = result.pop("gaps")
+            result["max_gap"] = max(intervals)
+            gaps.extend(intervals)
+        stats = dict(model=model, concurrency=len(results), effort=effort, temperature=temperature,
+                     elapsed=elapsed, aggregate_tps=sum(r["tokens"] for r in results) / elapsed,
+                     ttft_p95=percentile([r["ttft"] for r in results], 0.95),
+                     decode_median=statistics.median(r["decode_tps"] for r in results),
+                     p95_gap=percentile(gaps, 0.95), max_gap=max(gaps), requests=results)
+        if mixed_seed is not None:
+            long = long_request.result()
+            long.pop("gaps")
+            offset = start[0] - t0
+            require(offset + max(r["ttft"] for r in results) < long["ttft"], "no overlap")
+            stats.update(prefill=long, offset=offset, seed=mixed_seed)
+    return stats
+
+
+def one_digit(req, model, expected, start):
+    with urllib.request.urlopen(req, timeout=200) as response:
+        res = json.load(response)
+    elapsed = time.perf_counter() - start
+    usage = res["usage"]
+    require(res["model"] == model and len(res["choices"]) == 1 and
+            usage["completion_tokens"] == res["timings"]["predicted_n"] == 1, "wrong short completion")
+    answer = res["choices"][0]["message"]["content"].strip()
+    require(answer == str(expected), f"wanted digit {expected}, got {answer!r}")
+    cached = usage["prompt_tokens_details"]["cached_tokens"]
+    prompt = usage["prompt_tokens"]
+    require(0 <= cached < prompt, "invalid prefix length")
+    return dict(prompt=prompt, cached=cached, uncached=prompt - cached, actual=answer, elapsed=elapsed)
+
+
+def prefix_waves(url, model, trial):
+    rng = random.Random(3017)
+    archive = ("Review the following archive of warehouse movements.\n"
+               + "".join(f"Log {i} on {rng.choice(['Monday', 'Friday', 'Sunday'])} at "
+                         f"{rng.randrange(10, 24)} recorded {rng.randrange(100, 999)} inventory "
+                         f"items in sector {rng.choice('AXHT')} with {rng.randrange(11, 99)} crates "
+                         "checked.\n" for i in range(600)))
+
+    def run(kind, n, fill, batch):
+        begin = []
+        barrier = threading.Barrier(n, action=lambda: begin.append(time.perf_counter()), timeout=30)
+        prefix = (f"Archive {trial}. " if kind == "shared" else f"Run {trial}. ") + archive
+
+        def send(i):
+            value = (37 * i + 13 * batch) % 8 + 1
+            prompt = (prefix + f"Task {batch}-{i}. " + "Apple pear lemon cherry. " * fill
+                      + f"Reply only with the single digit {value}.")
+            req = chat_request(url, model, prompt, 1, "off", 0, streaming=False)
+            barrier.wait()
+            return one_digit(req, model, value, begin[0])
+
+        with concurrent.futures.ThreadPoolExecutor(n) as pool:
+            results = list(pool.map(send, range(n)))
+        require(all(r["prompt"] >= 16000 for r in results), "expected a long prompt")
+        if kind == "warm":
+            # The suffix can exceed 1,024 tokens. Compare reuse against the
+            # fixed archive, independent of how much new work we request.
+            require(all(r["cached"] > 0.95 * archive_size for r in results), "expected warm prompts")
+        else:
+            require(min(r["cached"] for r in results) == 0, "expected a cold start")
+        times = [r["elapsed"] for r in results]
+        return dict(model=model, trial=trial, kind=kind, concurrency=n, fill=fill, batch=batch,
+                    requests=results, p50=statistics.median(times), max=max(times),
+                    p95=percentile(times, 0.95))
+
+    seed = run("seed", 1, 1, 1)
+    archive_size = seed["requests"][0]["prompt"]
+    yield seed
+    batch = 2
+    for n in (1, 4, 8, 16):
+        for fill in (2, 25, 48, 78, 112, 159, 208):
+            yield run("warm", n, fill, batch)
+            batch += 1
+    yield run("shared", 12, 2, batch)
+
+
+def burst(url, model, trial, count, repeats):
+    """Keep 24 short requests in flight after the long stream emits text."""
+    first = threading.Event()
+    start = time.perf_counter()
+
+    def leader():
+        req = chat_request(url, model, f"Request {trial}. " + PROMPTS["code"], 256, "off", 0)
+        with urllib.request.urlopen(req, timeout=200) as response:
+            return stream(response, model, start, 256, first_text=first)
+
+    def short(i):
+        prompt = (f"Batch {trial}-{i}. " + "Apple pear lemon cherry. " * repeats
+                  + "Reply with a single digit 7.")
+        req = chat_request(url, model, prompt, 1, "off", 0, streaming=False)
+        begin = time.perf_counter()
+        row = one_digit(req, model, 7, begin)
+        require(row["cached"] == 0, "unexpected cache hit")
+        require(row["prompt"] <= 512, "outside short admission threshold")
+        return dict(start=begin - start, **row)
+
+    with concurrent.futures.ThreadPoolExecutor(25) as pool:
+        future = pool.submit(leader)
+        require(first.wait(timeout=15), "leader failed to start")
+        jobs = list(pool.map(short, range(count)))
+        result = future.result()
+    gaps = result.pop("gaps")
+    require(result["cached"] == 0 and jobs[0]["start"] < result["elapsed"], "expected cold overlap")
+    return dict(model=model, trial=trial, count=count, leader=result, max_gap=max(gaps),
+                p95_gap=percentile(gaps, 0.95),
+                short_p95=percentile([j["elapsed"] for j in jobs], 0.95), requests=jobs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", required=True, help="HTTP origin without /v1")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--tokens", type=int, default=256)
+    parser.add_argument("--concurrency", nargs="+", type=int, default=[1, 3, 4, 8, 16, 24])
+    parser.add_argument("--prompt", choices=PROMPTS, default="code")
+    parser.add_argument("--effort", choices=["off", "low", "high"], default="off")
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="positive temperatures use top_p=0.95, top_k=20, min_p=0")
+    parser.add_argument("--repeat", type=int, default=1)
+    load = parser.add_mutually_exclusive_group()
+    load.add_argument("--mixed", action="store_true", help="overlap cold 128K retrieval")
+    load.add_argument("--burst", action="store_true",
+                      help="fixed 256-token stream with 48 or 96 one-token requests")
+    load.add_argument("--prefix", action="store_true", help="measure 17K prefix reuse at up to 16 slots")
+    args = parser.parse_args()
+    require(args.tokens >= 16 and args.repeat > 0, "need >=16 tokens and a positive repeat count")
+    require(math.isfinite(args.temperature) and args.temperature >= 0, "invalid temperature")
+    info = server_info(args.url, args.model)
+    if args.prefix:
+        require(info["max_running_requests"] >= 16, "need a server with at least 16 slots")
+        for i in range(args.repeat):
+            for result in prefix_waves(args.url, args.model, i):
+                print(json.dumps(result), flush=True)
+        return
+    if args.burst:
+        require(info["max_running_requests"] >= 25, "need a server with at least 25 slots")
+        for i in range(args.repeat):
+            for j, (count, repeats) in enumerate(((48, 80), (96, 20))):
+                print(json.dumps(burst(args.url, args.model, 2 * i + j, count, repeats)), flush=True)
+        return
+    for n in args.concurrency:
+        require(0 < n <= info["max_running_requests"] - args.mixed, "concurrency outside server limits")
+        prompts = [f"Project {i + 1}. {PROMPTS[args.prompt]}" for i in range(n)]
+        for trial in range(args.repeat):
+            seed = 12010 + 1000 * n + trial if args.mixed else None
+            result = wave(args.url, args.model, prompts, args.effort, args.temperature, args.tokens, seed)
+            print(json.dumps(dict(prompt=args.prompt, trial=trial, **result)), flush=True)
+
+
+if __name__ == "__main__":
+    main()
