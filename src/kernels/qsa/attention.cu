@@ -125,6 +125,110 @@ struct KeyList {
     }
 };
 
+// Stage two windows of block IDs, then merge up to 32 keys in position order.
+// The first two warps load the windows. Thread zero advances both cursors.
+__device__ __forceinline__ bool fill_sparse_pair(
+    KeyList list0, KeyList list1, bool has_t1, const std::int32_t* sel0, const std::int32_t* sel1,
+    int* sstate, int* ssel0, int* ssel1, int* spos, int* smask) {
+    const int thread = threadIdx.x;
+    const int cur_b0 = sstate[0] >> 2;
+    const int cur_b1 = sstate[1] >> 2;
+    const bool need0 = !list0.dense && sstate[0] < list0.selected_keys &&
+                       (cur_b0 - sstate[3] > 24);
+    const bool need1 = has_t1 && !list1.dense && sstate[1] < list1.selected_keys &&
+                       (cur_b1 - sstate[4] > 24);
+    if (need0 && thread < 32) {
+        const int bi  = cur_b0 + thread;
+        ssel0[thread] = (bi * qsa::kBlock < list0.selected_keys) ? sel0[bi] : INT_MAX;
+    }
+    if (need1 && thread >= 32 && thread < 64) {
+        const int lane1 = thread - 32;
+        const int bi    = cur_b1 + lane1;
+        ssel1[lane1]    = (bi * qsa::kBlock < list1.selected_keys) ? sel1[bi] : INT_MAX;
+    }
+    // Even when neither window needs refilling, every warp must finish
+    // reading the old cursors before thread zero publishes the new ones.
+    __syncthreads();
+    if (thread == 0) {
+        if (need0) sstate[3] = cur_b0;
+        if (need1) sstate[4] = cur_b1;
+        int i0          = sstate[0];
+        int i1          = sstate[1];
+        const int base0 = sstate[3];
+        const int base1 = sstate[4];
+        auto pos0       = [&](int i) {
+            if (!list0.dense && i < list0.selected_keys) {
+                const int bi  = i >> 2;
+                const int blk = (bi - base0 < 32) ? ssel0[bi - base0] : sel0[bi];
+                return blk * qsa::kBlock + (i & 3);
+            }
+            return list0.position(sel0, i);
+        };
+        auto pos1 = [&](int i) {
+            if (!list1.dense && i < list1.selected_keys) {
+                const int bi  = i >> 2;
+                const int blk = (bi - base1 < 32) ? ssel1[bi - base1] : sel1[bi];
+                return blk * qsa::kBlock + (i & 3);
+            }
+            return list1.position(sel1, i);
+        };
+        int n = 0;
+        while (n + qsa::kBlock <= kChunkKeys &&
+               ((!list0.dense && i0 < list0.selected_keys) ||
+                (has_t1 && !list1.dense && i1 < list1.selected_keys))) {
+            const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
+            const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
+            const bool blk0 =
+                !list0.dense && i0 < list0.selected_keys && ((i0 & 3) == 0);
+            const bool blk1 =
+                has_t1 && !list1.dense && i1 < list1.selected_keys && ((i1 & 3) == 0);
+            if (k0 < k1 && blk0 && (k0 + 3 < k1)) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 1; }
+                i0 += 4;
+                n += 4;
+            } else if (k1 < k0 && blk1 && (k1 + 3 < k0)) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { spos[n + j] = k1 + j; smask[n + j] = 2; }
+                i1 += 4;
+                n += 4;
+            } else if (k0 == k1 && blk0 && blk1) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 3; }
+                i0 += 4;
+                i1 += 4;
+                n += 4;
+            } else {
+                const int km = k0 < k1 ? k0 : k1;
+                int mk       = 0;
+                if (k0 == km) { mk |= 1; ++i0; }
+                if (k1 == km) { mk |= 2; ++i1; }
+                spos[n]  = km;
+                smask[n] = mk;
+                ++n;
+            }
+        }
+        while (n < kChunkKeys) {
+            const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
+            const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
+            if (k0 == INT_MAX && k1 == INT_MAX) break;
+            const int km = k0 < k1 ? k0 : k1;
+            int mk       = 0;
+            if (k0 == km) { mk |= 1; ++i0; }
+            if (k1 == km) { mk |= 2; ++i1; }
+            spos[n]  = km;
+            smask[n] = mk;
+            ++n;
+        }
+        for (int j = n; j < kChunkKeys; ++j) { spos[j] = -1; smask[j] = 0; }
+        sstate[0] = i0;
+        sstate[1] = i1;
+        sstate[2] = n;
+    }
+    __syncthreads();
+    return sstate[2] != 0;
+}
+
 __device__ __forceinline__ KeyList make_key_list(std::int32_t p, std::int32_t count) {
     const int nb = (p + 1) / qsa::kBlock;
     KeyList list;
@@ -1808,94 +1912,9 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             }
             __syncthreads();
         } else {
-            {
-                const int cur_b0 = sstate[0] >> 2;
-                const int cur_b1 = sstate[1] >> 2;
-                const bool need0 = !list0.dense && sstate[0] < list0.selected_keys && (cur_b0 - sstate[3] > 24);
-                const bool need1 = has_t1 && !list1.dense && sstate[1] < list1.selected_keys && (cur_b1 - sstate[4] > 24);
-                if (need0 && thread < 32) {
-                    const int bi = cur_b0 + thread;
-                    ssel0[thread] = (bi * qsa::kBlock < list0.selected_keys) ? sel0[bi] : INT_MAX;
-                }
-                if (need1 && thread >= 32 && thread < 64) {
-                    const int lane1 = thread - 32;
-                    const int bi = cur_b1 + lane1;
-                    ssel1[lane1] = (bi * qsa::kBlock < list1.selected_keys) ? sel1[bi] : INT_MAX;
-                }
-                if (need0 || need1) {
-                    __syncthreads();
-                    if (thread == 0) {
-                        if (need0) sstate[3] = cur_b0;
-                        if (need1) sstate[4] = cur_b1;
-                    }
-                }
+            if (!fill_sparse_pair(list0, list1, has_t1, sel0, sel1, sstate, ssel0, ssel1, spos, smask)) {
+                break;
             }
-            if (thread == 0) {
-                int i0 = sstate[0];
-                int i1 = sstate[1];
-                const int base0 = sstate[3];
-                const int base1 = sstate[4];
-                auto pos0 = [&](int i) {
-                    if (!list0.dense && i < list0.selected_keys) {
-                        const int bi = i >> 2;
-                        const int blk = (bi - base0 < 32) ? ssel0[bi - base0] : sel0[bi];
-                        return blk * qsa::kBlock + (i & 3);
-                    }
-                    return list0.position(sel0, i);
-                };
-                auto pos1 = [&](int i) {
-                    if (!list1.dense && i < list1.selected_keys) {
-                        const int bi = i >> 2;
-                        const int blk = (bi - base1 < 32) ? ssel1[bi - base1] : sel1[bi];
-                        return blk * qsa::kBlock + (i & 3);
-                    }
-                    return list1.position(sel1, i);
-                };
-                int n  = 0;
-                while (n + qsa::kBlock <= kChunkKeys &&
-                       ((!list0.dense && i0 < list0.selected_keys) ||
-                        (has_t1 && !list1.dense && i1 < list1.selected_keys))) {
-                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-                    const bool blk0 = !list0.dense && i0 < list0.selected_keys && ((i0 & 3) == 0);
-                    const bool blk1 = has_t1 && !list1.dense && i1 < list1.selected_keys && ((i1 & 3) == 0);
-                    if (k0 < k1 && blk0 && (k0 + 3 < k1)) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 1; }
-                        i0 += 4; n += 4;
-                    } else if (k1 < k0 && blk1 && (k1 + 3 < k0)) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k1 + j; smask[n + j] = 2; }
-                        i1 += 4; n += 4;
-                    } else if (k0 == k1 && blk0 && blk1) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 3; }
-                        i0 += 4; i1 += 4; n += 4;
-                    } else {
-                        const int km = k0 < k1 ? k0 : k1;
-                        int mk = 0;
-                        if (k0 == km) { mk |= 1; ++i0; }
-                        if (k1 == km) { mk |= 2; ++i1; }
-                        spos[n] = km; smask[n] = mk; ++n;
-                    }
-                }
-                while (n < kChunkKeys) {
-                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-                    if (k0 == INT_MAX && k1 == INT_MAX) break;
-                    const int km = k0 < k1 ? k0 : k1;
-                    int mk = 0;
-                    if (k0 == km) { mk |= 1; ++i0; }
-                    if (k1 == km) { mk |= 2; ++i1; }
-                    spos[n] = km; smask[n] = mk; ++n;
-                }
-                for (int j = n; j < kChunkKeys; ++j) { spos[j] = -1; smask[j] = 0; }
-                sstate[0] = i0;
-                sstate[1] = i1;
-                sstate[2] = n;
-            }
-            __syncthreads();
-            if (sstate[2] == 0) break;
         }
         int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
         if constexpr (Format == QsaKvFormat::K8V8) {
@@ -2212,106 +2231,9 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             }
             __syncthreads();
         } else {
-            {
-                const int cur_b0 = sstate[0] >> 2;
-                const int cur_b1 = sstate[1] >> 2;
-                const bool need0 = !list0.dense && sstate[0] < list0.selected_keys &&
-                                   (cur_b0 - sstate[3] > 24);
-                const bool need1 = has_t1 && !list1.dense && sstate[1] < list1.selected_keys &&
-                                   (cur_b1 - sstate[4] > 24);
-                if (need0 && thread < 32) {
-                    const int bi  = cur_b0 + thread;
-                    ssel0[thread] = (bi * qsa::kBlock < list0.selected_keys) ? sel0[bi] : INT_MAX;
-                }
-                if (need1 && thread >= 32 && thread < 64) {
-                    const int lane1 = thread - 32;
-                    const int bi    = cur_b1 + lane1;
-                    ssel1[lane1]    = (bi * qsa::kBlock < list1.selected_keys) ? sel1[bi] : INT_MAX;
-                }
-                if (need0 || need1) {
-                    __syncthreads();
-                    if (thread == 0) {
-                        if (need0) sstate[3] = cur_b0;
-                        if (need1) sstate[4] = cur_b1;
-                    }
-                }
+            if (!fill_sparse_pair(list0, list1, has_t1, sel0, sel1, sstate, ssel0, ssel1, spos, smask)) {
+                break;
             }
-            if (thread == 0) {
-                int i0          = sstate[0];
-                int i1          = sstate[1];
-                const int base0 = sstate[3];
-                const int base1 = sstate[4];
-                auto pos0       = [&](int i) {
-                    if (!list0.dense && i < list0.selected_keys) {
-                        const int bi  = i >> 2;
-                        const int blk = (bi - base0 < 32) ? ssel0[bi - base0] : sel0[bi];
-                        return blk * qsa::kBlock + (i & 3);
-                    }
-                    return list0.position(sel0, i);
-                };
-                auto pos1 = [&](int i) {
-                    if (!list1.dense && i < list1.selected_keys) {
-                        const int bi  = i >> 2;
-                        const int blk = (bi - base1 < 32) ? ssel1[bi - base1] : sel1[bi];
-                        return blk * qsa::kBlock + (i & 3);
-                    }
-                    return list1.position(sel1, i);
-                };
-                int n = 0;
-                while (n + qsa::kBlock <= kChunkKeys &&
-                       ((!list0.dense && i0 < list0.selected_keys) ||
-                        (has_t1 && !list1.dense && i1 < list1.selected_keys))) {
-                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-                    const bool blk0 =
-                        !list0.dense && i0 < list0.selected_keys && ((i0 & 3) == 0);
-                    const bool blk1 =
-                        has_t1 && !list1.dense && i1 < list1.selected_keys && ((i1 & 3) == 0);
-                    if (k0 < k1 && blk0 && (k0 + 3 < k1)) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 1; }
-                        i0 += 4;
-                        n += 4;
-                    } else if (k1 < k0 && blk1 && (k1 + 3 < k0)) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k1 + j; smask[n + j] = 2; }
-                        i1 += 4;
-                        n += 4;
-                    } else if (k0 == k1 && blk0 && blk1) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 3; }
-                        i0 += 4;
-                        i1 += 4;
-                        n += 4;
-                    } else {
-                        const int km = k0 < k1 ? k0 : k1;
-                        int mk       = 0;
-                        if (k0 == km) { mk |= 1; ++i0; }
-                        if (k1 == km) { mk |= 2; ++i1; }
-                        spos[n]  = km;
-                        smask[n] = mk;
-                        ++n;
-                    }
-                }
-                while (n < kChunkKeys) {
-                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-                    if (k0 == INT_MAX && k1 == INT_MAX) break;
-                    const int km = k0 < k1 ? k0 : k1;
-                    int mk       = 0;
-                    if (k0 == km) { mk |= 1; ++i0; }
-                    if (k1 == km) { mk |= 2; ++i1; }
-                    spos[n]  = km;
-                    smask[n] = mk;
-                    ++n;
-                }
-                for (int j = n; j < kChunkKeys; ++j) { spos[j] = -1; smask[j] = 0; }
-                sstate[0] = i0;
-                sstate[1] = i1;
-                sstate[2] = n;
-            }
-            __syncthreads();
-            if (sstate[2] == 0) break;
         }
         int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
         if constexpr (Format == QsaKvFormat::K8V8) {
@@ -2660,106 +2582,9 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             }
             __syncthreads();
         } else {
-            {
-                const int cur_b0 = sstate[0] >> 2;
-                const int cur_b1 = sstate[1] >> 2;
-                const bool need0 = !list0.dense && sstate[0] < list0.selected_keys &&
-                                   (cur_b0 - sstate[3] > 24);
-                const bool need1 = has_t1 && !list1.dense && sstate[1] < list1.selected_keys &&
-                                   (cur_b1 - sstate[4] > 24);
-                if (need0 && thread < 32) {
-                    const int bi  = cur_b0 + thread;
-                    ssel0[thread] = (bi * qsa::kBlock < list0.selected_keys) ? sel0[bi] : INT_MAX;
-                }
-                if (need1 && thread >= 32 && thread < 64) {
-                    const int lane1 = thread - 32;
-                    const int bi    = cur_b1 + lane1;
-                    ssel1[lane1]    = (bi * qsa::kBlock < list1.selected_keys) ? sel1[bi] : INT_MAX;
-                }
-                if (need0 || need1) {
-                    __syncthreads();
-                    if (thread == 0) {
-                        if (need0) sstate[3] = cur_b0;
-                        if (need1) sstate[4] = cur_b1;
-                    }
-                }
+            if (!fill_sparse_pair(list0, list1, has_t1, sel0, sel1, sstate, ssel0, ssel1, spos, smask)) {
+                break;
             }
-            if (thread == 0) {
-                int i0          = sstate[0];
-                int i1          = sstate[1];
-                const int base0 = sstate[3];
-                const int base1 = sstate[4];
-                auto pos0       = [&](int i) {
-                    if (!list0.dense && i < list0.selected_keys) {
-                        const int bi  = i >> 2;
-                        const int blk = (bi - base0 < 32) ? ssel0[bi - base0] : sel0[bi];
-                        return blk * qsa::kBlock + (i & 3);
-                    }
-                    return list0.position(sel0, i);
-                };
-                auto pos1 = [&](int i) {
-                    if (!list1.dense && i < list1.selected_keys) {
-                        const int bi  = i >> 2;
-                        const int blk = (bi - base1 < 32) ? ssel1[bi - base1] : sel1[bi];
-                        return blk * qsa::kBlock + (i & 3);
-                    }
-                    return list1.position(sel1, i);
-                };
-                int n = 0;
-                while (n + qsa::kBlock <= kChunkKeys &&
-                       ((!list0.dense && i0 < list0.selected_keys) ||
-                        (has_t1 && !list1.dense && i1 < list1.selected_keys))) {
-                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-                    const bool blk0 =
-                        !list0.dense && i0 < list0.selected_keys && ((i0 & 3) == 0);
-                    const bool blk1 =
-                        has_t1 && !list1.dense && i1 < list1.selected_keys && ((i1 & 3) == 0);
-                    if (k0 < k1 && blk0 && (k0 + 3 < k1)) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 1; }
-                        i0 += 4;
-                        n += 4;
-                    } else if (k1 < k0 && blk1 && (k1 + 3 < k0)) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k1 + j; smask[n + j] = 2; }
-                        i1 += 4;
-                        n += 4;
-                    } else if (k0 == k1 && blk0 && blk1) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 3; }
-                        i0 += 4;
-                        i1 += 4;
-                        n += 4;
-                    } else {
-                        const int km = k0 < k1 ? k0 : k1;
-                        int mk       = 0;
-                        if (k0 == km) { mk |= 1; ++i0; }
-                        if (k1 == km) { mk |= 2; ++i1; }
-                        spos[n]  = km;
-                        smask[n] = mk;
-                        ++n;
-                    }
-                }
-                while (n < kChunkKeys) {
-                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-                    if (k0 == INT_MAX && k1 == INT_MAX) break;
-                    const int km = k0 < k1 ? k0 : k1;
-                    int mk       = 0;
-                    if (k0 == km) { mk |= 1; ++i0; }
-                    if (k1 == km) { mk |= 2; ++i1; }
-                    spos[n]  = km;
-                    smask[n] = mk;
-                    ++n;
-                }
-                for (int j = n; j < kChunkKeys; ++j) { spos[j] = -1; smask[j] = 0; }
-                sstate[0] = i0;
-                sstate[1] = i1;
-                sstate[2] = n;
-            }
-            __syncthreads();
-            if (sstate[2] == 0) break;
         }
         int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
         if constexpr (Format == QsaKvFormat::K8V8) {
