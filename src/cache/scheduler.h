@@ -342,6 +342,7 @@ private:
     void admit_waiting();
     StepPlan build_prefill_step();
     StepPlan build_decode_step();
+    // On failure the requester has been requeued or completed. Its reference is invalid.
     bool ensure_kv_pages_for_request(RunningRequest& requester, std::size_t needed,
                                      StepPlan* active_decode_plan);
     bool preempt_victim(std::uint64_t protected_request_id, StepPlan* active_decode_plan);

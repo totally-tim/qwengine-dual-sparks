@@ -1024,6 +1024,17 @@ bool Scheduler::ensure_kv_pages_for_request(RunningRequest& requester, std::size
     radix_.evict_kv_pages(needed);
     while (kv_alloc_.free_pages() < needed) {
         if (!preempt_victim(requester.request_id, active_decode_plan)) {
+            // At a split without an earlier checkpoint the request can own
+            // private copies of pages also pinned by its radix lock. Resume
+            // from the newer checkpoint to reclaim them. Requiring progress
+            // beyond the last match bounds retries, even for an oversized job.
+            if (requester.block_table.size() + needed <= kv_alloc_.capacity_pages() &&
+                requester.committed_tokens > requester.matched_tokens &&
+                requester.committed_tokens < requester.all_tokens.size()) {
+                preempt_request(requester.request_id, active_decode_plan);
+            } else {
+                release_running_request(requester.request_id, FinishReason::ContextCapacity);
+            }
             return false;
         }
         if (kv_alloc_.free_pages() < needed) {
@@ -1293,11 +1304,7 @@ StepPlan Scheduler::build_prefill_step() {
             total_uncached <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
         const ChunkBounds b = compute_bounds(req, is_short ? full_chunk_cap : long_chunk_cap);
 
-        if (!ensure_kv_pages_for_request(req, b.needed_pages, nullptr)) {
-            // Single request exceeded physical KV pool capacity.
-            release_running_request(req_id, FinishReason::ContextCapacity);
-            continue;
-        }
+        if (!ensure_kv_pages_for_request(req, b.needed_pages, nullptr)) continue;
 
         std::vector<std::int32_t> delta_pages;
         if (b.needed_pages > 0) {
@@ -1400,10 +1407,7 @@ StepPlan Scheduler::build_decode_step() {
         const std::size_t needed_pages =
             (target_pages > current_pages) ? (target_pages - current_pages) : 0u;
 
-        if (!ensure_kv_pages_for_request(req, needed_pages, &plan)) {
-            release_running_request(req_id, FinishReason::ContextCapacity);
-            continue;
-        }
+        if (!ensure_kv_pages_for_request(req, needed_pages, &plan)) continue;
 
         // Re-fetch iterator after potential preemption mutations to running_.
         it = running_.find(req_id);

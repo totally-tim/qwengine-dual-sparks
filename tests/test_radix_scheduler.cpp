@@ -1558,6 +1558,82 @@ void test_admission_without_reclaimable_pages() {
     subpage.validate_invariants();
 }
 
+void test_split_under_pressure() {
+    // A previous branch covers seven common pages, with its first state
+    // checkpoint on page eight. The new branch has to compute its own page
+    // eight but should never need to keep two copies of pages one through seven.
+    for (bool decode : {false, true}) {
+        KvBlockAllocator kv(16);
+        ActiveSlotPool active(2);
+        GdnCheckpointPool gdn(16);
+        DFlashTipCache tips(2);
+        RadixTree tree(kv, gdn, &tips, 512);
+        SchedulerConfig cfg;
+        cfg.max_running = 2;
+        cfg.prefill_chunk_size = cfg.checkpoint_interval = 512;
+        cfg.min_prompt_split_tokens = 4096;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+        RequestSpec branch;
+        branch.prompt_tokens = make_tokens(8888, decode ? 560 : 704);
+        branch.max_new_tokens = decode ? 64 : 1;
+        RequestSpec seed = branch;
+        seed.prompt_tokens.resize(512);
+        ++seed.prompt_tokens[480];
+        seed.max_new_tokens = 1;
+        run_single_request_to_completion(sched, seed);
+        require(kv.used_pages() == 8, "one cache entry with no intermediate checkpoint");
+        const auto id = sched.submit_request(branch);
+        auto plan = sched.next_step();
+        require(plan.kind == StepPlan::Kind::PrefillChunk && plan.prefill.request_id == id &&
+                    plan.prefill.start_pos == 0 && plan.prefill.tokens.size() == 512 &&
+                    plan.post_ops.size() == 1, "compute through first available checkpoint");
+        sched.finish_prefill_chunk({id, std::nullopt});
+        TokenId next_token = 100;
+        int turns = 0;
+        while (!sched.empty()) {
+            require(++turns < 120, "bounded recovery from KV pressure");
+            plan = sched.next_step();
+            if (plan.kind == StepPlan::Kind::PrefillChunk) {
+                const auto& pf = plan.prefill;
+                require(pf.request_id == id && pf.start_pos >= 512, "do not replay a saved prefix");
+                PrefillChunkResult r{id, std::nullopt};
+                if (pf.is_final_chunk) r.first_generated_token = next_token++;
+                sched.finish_prefill_chunk(r);
+            } else if (plan.kind == StepPlan::Kind::DecodeBatch) {
+                require(plan.decode_entries.size() == 1 && plan.decode_entries[0].request_id == id,
+                        "the same branch continues decoding");
+                DecodeStepResult r;
+                r.request_id = id;
+                r.accepted_tokens.push_back(next_token++);
+                (void)sched.finish_decode_step({&r, 1});
+            }
+            sched.validate_invariants();
+        }
+        const auto done = sched.take_completed();
+        require(done.size() == 1 && done[0].finish_reason == FinishReason::OutputLimit &&
+                    done[0].matched_prefix_tokens == 0 &&
+                    done[0].generated_tokens.size() == branch.max_new_tokens,
+                "a fitting prompt must survive duplicated pages at a radix split");
+        for (std::size_t i = 0; i < done[0].generated_tokens.size(); ++i) {
+            require(done[0].generated_tokens[i] == 100 + static_cast<TokenId>(i),
+                    "preserve accepted tokens on resume");
+        }
+        require(sched.metrics().preemptions_total == 1, "resume from one newer checkpoint");
+        tree.evict_all_unlocked();
+
+        RequestSpec oversized;
+        oversized.prompt_tokens = make_tokens(105, kv.capacity_pages() * kPageSize + 1);
+        oversized.max_new_tokens = 1;
+        const auto rejected = run_single_request_to_completion(sched, oversized);
+        require(rejected.finish_reason == FinishReason::ContextCapacity &&
+                    sched.metrics().preemptions_total == 1 && sched.empty(),
+                "an oversized request still terminates without retry");
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+                "release split pages exactly once");
+    }
+}
+
 void test_concurrent_split_prefix() {
     KvBlockAllocator kv(512);
     ActiveSlotPool active(8);
@@ -2354,6 +2430,7 @@ int main() {
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
     test_bounded_short_prefill();
+    test_split_under_pressure();
     test_concurrent_split_prefix();
     test_concurrent_prefix_reuse();
     test_tip_lookup_at_restore();
