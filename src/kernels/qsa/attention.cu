@@ -3,6 +3,7 @@
 #include "kernels/qsa/qsa.h"
 
 #include "core/device.h"
+#include "core/model_dims.h"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/mma.cuh"
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 
 namespace qwengine::kernels {
 namespace {
@@ -42,8 +44,7 @@ constexpr int kSStride      = kChunkKeys + 4;   // floats per score row
 constexpr int kPStride      = kChunkKeys + 8;   // halves per P row
 constexpr int kOStride      = kD + 4;           // floats per output row (finalization)
 constexpr int kSplitTokenLimit = 16;  // decode/verify widths use split-K + merge
-// At most 33 splits: every split of a full 2051-key list gets >= 2 chunks, which measured as fast
-// as 1-chunk splits while halving the merge traffic.
+// TP=2 uses fixed splits. A full 2051-key list spans 65 chunks of 32 keys.
 constexpr int kMaxSplits    = 33;
 constexpr float kScaleLog2  = 0.0625f * 1.4426950408889634f;  // 1/16 * log2(e)
 
@@ -63,6 +64,33 @@ struct SharedLayout {
     static constexpr int bytes  = u_cur + 4;
 };
 static_assert(kRows * kOStride * 4 <= kChunkKeys * kStride * 2, "output staging reuses sK");
+
+// TP=2 has at most two 32-key chunks per split. Keep all four tiles in E4M3
+// until the MMA operands enter registers. Q shares V1 and S/P share K0.
+template <QsaKvFormat Format, int KvHeads>
+inline constexpr bool kPackedSplit = Format == QsaKvFormat::K8V8 && KvHeads == 1;
+
+struct PackedSplitLayout {
+    static constexpr int tile   = kChunkKeys * kD;
+    static constexpr int k      = 0;
+    static constexpr int v      = tile;
+    static constexpr int q      = 3 * tile;
+    static constexpr int s      = k;
+    static constexpr int p      = s + kRows * kSStride * 4;
+    static constexpr int p_lo   = p;  // no low halves on K8V8
+    static constexpr int pos    = 4 * tile;
+    static constexpr int alpha  = pos + 2 * kChunkKeys * 4;
+    static constexpr int l      = alpha + kRows * 4;  // per-chunk V scale for split CTAs
+    static constexpr int kscale = l + 2 * 4;
+    static constexpr int vscale = kscale + 2 * kChunkKeys * 4;
+    static constexpr int u_cur  = vscale + 2 * kChunkKeys * 4;
+    static constexpr int bytes  = u_cur + 4;
+    static_assert(kChunkKeys == 32 && qsa::kGroup == 8 && kD == 256);
+    static_assert(qsa::kMaxKeys <= 2 * kMaxSplits * kChunkKeys);
+    static_assert(kRows * kStride * 2 <= tile && p + kRows * kPStride * 2 <= tile);
+};
+template <bool Packed>
+using AttentionLayout = std::conditional_t<Packed, PackedSplitLayout, SharedLayout>;
 
 // K8V4 and K8V8 store Hadamard-rotated K/V and multiply in FP16; BF16 stores K/V as is.
 template <QsaKvFormat Format>
@@ -804,30 +832,95 @@ __device__ __forceinline__ void store_output_row(float (&values)[8], int token, 
     }
 }
 
+__device__ __forceinline__ unsigned fp8x2_to_f16x2_bits(std::uint16_t storage) {
+    const __half2 h = kv_cache_fp8_code2_to_half2(storage);
+    unsigned bits;
+    memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+// Place the eight rows read by each ldmatrix in eight disjoint groups of four shared banks.
+__device__ __forceinline__ int packed_offset(int row, int col) {
+    return row * kD + (col ^ ((row & 7) << 4));
+}
+
+template <bool Keys, bool Values, bool TreeMode>
+__device__ __forceinline__ void copy_packed_kv(
+    KvPlanes cache, KvPlanes tree_kv, const int* phys, std::uint8_t* dst, int thread) {
+    constexpr int kParts = kD / 16;
+#pragma unroll
+    for (int j = 0; j < kChunkKeys * kParts / kThreads; ++j) {
+        const int idx     = j * kThreads + thread;
+        const int key     = idx / kParts;
+        const int col     = (idx % kParts) * 16;
+        const int pp      = phys[key];
+        const bool branch = TreeMode && pp < -1;
+        const auto planes = branch ? tree_kv : cache;
+        const int row     = branch ? -2 - pp : max(pp, 0);
+        const auto src    = phys_pos_fp8_code_off<1>(row, 0, col);
+        const auto offset = packed_offset(key, col);
+        const int bytes   = pp == -1 ? 0 : 16;
+        if constexpr (Keys) {
+            cp_async_zfill<16, Cache::cg>(dst + offset,
+                                          static_cast<const std::uint8_t*>(planes.k) + src, bytes);
+        }
+        if constexpr (Values) {
+            cp_async_zfill<16, Cache::cg>(dst + PackedSplitLayout::tile + offset,
+                                          static_cast<const std::uint8_t*>(planes.v) + src, bytes);
+        }
+    }
+}
+
+__device__ __forceinline__ void packed_k_fragments(
+    const std::uint8_t* tile, int row, int col, unsigned& b0, unsigned& b1, unsigned& b2, unsigned& b3) {
+    const auto* lo = tile + packed_offset(row, col);
+    const auto* hi = tile + packed_offset(row, col + 16);
+    b0 = fp8x2_to_f16x2_bits(load_vec<std::uint16_t>(lo));
+    b1 = fp8x2_to_f16x2_bits(load_vec<std::uint16_t>(lo + 8));
+    b2 = fp8x2_to_f16x2_bits(load_vec<std::uint16_t>(hi));
+    b3 = fp8x2_to_f16x2_bits(load_vec<std::uint16_t>(hi + 8));
+}
+
+__device__ __forceinline__ void packed_v_fragments(
+    const std::uint8_t* tile, int row, int col, unsigned& b0, unsigned& b1, unsigned& b2, unsigned& b3) {
+    // The transposed halfwords hold adjacent FP8 columns. Unzip the two rows
+    // into even and odd column fragments and interleave outputs on store.
+    unsigned x, y;
+    ldmatrix_x2_t(x, y, smem_addr(tile + packed_offset(row, col)));
+    b0 = fp8x2_to_f16x2_bits(__byte_perm(x, 0, 0x20));
+    b1 = fp8x2_to_f16x2_bits(__byte_perm(y, 0, 0x20));
+    b2 = fp8x2_to_f16x2_bits(__byte_perm(x, 0, 0x31));
+    b3 = fp8x2_to_f16x2_bits(__byte_perm(y, 0, 0x31));
+}
+
 template <QsaKvFormat Format, int KvHeads, bool Split, bool TreeMode = false>
-__global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
+__global__ __launch_bounds__(kThreads, (Split && kPackedSplit<Format, KvHeads> ? 3 : 2))
+void qsa_attention_kernel(
     KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
     const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ block_tables,
     std::int32_t max_pages_per_seq, std::int32_t tokens_per_seq, std::int32_t splits,
     float* __restrict__ part_o, float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out,
     KvPlanes tree_kv = {}, const SpecTreeDesc* __restrict__ tree = nullptr) {
+    constexpr bool kPacked = Split && kPackedSplit<Format, KvHeads>;
+    static_assert(!kPacked || !kSplitHiLo<Format>);
+    using Layout   = AttentionLayout<kPacked>;
     using Geometry = qsa::TpGeometry<KvHeads>;
     using E        = Elem<Format>;
     using T        = typename E::type;
     extern __shared__ __align__(16) std::uint8_t smem[];
-    T* sq        = reinterpret_cast<T*>(smem + SharedLayout::q);
-    T* sk        = reinterpret_cast<T*>(smem + SharedLayout::k);
-    T* sv        = reinterpret_cast<T*>(smem + SharedLayout::v);
-    float* ss    = reinterpret_cast<float*>(smem + SharedLayout::s);
-    T* sp        = reinterpret_cast<T*>(smem + SharedLayout::p);
-    T* sp_lo     = reinterpret_cast<T*>(smem + SharedLayout::p_lo);
-    int* spos    = reinterpret_cast<int*>(smem + SharedLayout::pos);
-    float* salpha = reinterpret_cast<float*>(smem + SharedLayout::alpha);
-    float* sl    = reinterpret_cast<float*>(smem + SharedLayout::l);
-    float* skscale = reinterpret_cast<float*>(smem + SharedLayout::kscale);
-    float* svscale = reinterpret_cast<float*>(smem + SharedLayout::vscale);
-    float* su_cur  = reinterpret_cast<float*>(smem + SharedLayout::u_cur);
+    T* sq        = reinterpret_cast<T*>(smem + Layout::q);
+    T* sk        = reinterpret_cast<T*>(smem + Layout::k);
+    T* sv        = reinterpret_cast<T*>(smem + Layout::v);
+    float* ss    = reinterpret_cast<float*>(smem + Layout::s);
+    T* sp        = reinterpret_cast<T*>(smem + Layout::p);
+    T* sp_lo     = reinterpret_cast<T*>(smem + Layout::p_lo);
+    int* spos    = reinterpret_cast<int*>(smem + Layout::pos);
+    float* salpha = reinterpret_cast<float*>(smem + Layout::alpha);
+    float* sl    = reinterpret_cast<float*>(smem + Layout::l);
+    float* skscale = reinterpret_cast<float*>(smem + Layout::kscale);
+    float* svscale = reinterpret_cast<float*>(smem + Layout::vscale);
+    float* su_cur  = reinterpret_cast<float*>(smem + Layout::u_cur);
 
     // Programmatic dependent (pdl.cuh): everything it reads comes from earlier kernels.
     pdl_trigger();
@@ -876,7 +969,7 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         selected != nullptr ? (selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks)
                             : nullptr;
     const int chunks        = (list.keys + kChunkKeys - 1) / kChunkKeys;
-    const int per_split     = (chunks + splits - 1) / splits;
+    const int per_split     = kPacked ? 1 + (chunks > kMaxSplits) : (chunks + splits - 1) / splits;
     const int chunk_begin   = split * per_split;
     const int chunk_end     = min(chunks, chunk_begin + per_split);
 
@@ -890,6 +983,42 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         }
     }
 
+    const bool two_chunks = chunk_begin + 1 < chunk_end;
+    if constexpr (kPacked) {
+        // Resolve all keys once. -1 denotes padding, -2-u denotes tree node u.
+        const bool active = thread < kChunkKeys || (two_chunks && thread < 2 * kChunkKeys);
+        int pp = -1;
+        if (active) {
+            const int i = chunk_begin * kChunkKeys + thread;
+            const int p = i < list.keys ? list.position(sel, i) : -1;
+            if (p >= 0) {
+                pp = TreeMode && p >= tree->pos0 ? -2 - tree->ancestors[token][p - tree->pos0]
+                                                  : resolve_kv_phys_pos(p, seq_bt);
+            }
+            spos[thread] = pp;
+        }
+        __syncthreads();
+        copy_packed_kv<true, true, TreeMode>(cache, tree_kv, spos, smem, thread);
+        if (two_chunks) {
+            copy_packed_kv<true, false, TreeMode>(cache, tree_kv, spos + kChunkKeys,
+                                                  smem + 2 * Layout::tile, thread);
+        }
+        cp_commit();
+
+        if (active) {
+            const bool branch = TreeMode && pp < -1;
+            const auto planes = branch ? tree_kv : cache;
+            const int row     = branch ? -2 - pp : pp;
+            skscale[thread] =
+                row < 0 ? 0.0f : __half2float(static_cast<const __half*>(planes.k_scale)[row]);
+            // All eight query heads use the same normalized V scale per key.
+            const float v =
+                row < 0 ? 0.0f : __half2float(static_cast<const __half*>(planes.v_scale)[row]);
+            const float u = warp_max(v);
+            svscale[thread] = u == 0.0f ? 0.0f : v / u;
+            if (lane == 0) sl[warp] = u;
+        }
+    }
     T* sq_lo = sk;
     for (int row = warp; row < kRows; row += kWarps) {
         float values[8];
@@ -935,6 +1064,15 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
         }
     }
 
+    if constexpr (kPacked) {
+        if (two_chunks) {
+            __syncthreads();  // All warps have loaded Q. Its tile can now hold V1.
+            copy_packed_kv<false, true, TreeMode>(cache, tree_kv, spos + kChunkKeys,
+                                                  smem + 2 * Layout::tile, thread);
+            cp_commit();
+        }
+    }
+
     float o[8][kHalfGroup ? 2 : 4] = {};
     // Softmax row state, owned by the 8 threads of row thread >> 3.
     const int srow = thread >> 3;
@@ -947,32 +1085,44 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
         const int key_base = chunk * kChunkKeys;
         const int valid    = min(kChunkKeys, list.keys - key_base);
-        __syncthreads();  // previous chunk's PV reads of sv/sp are done
-        if (thread < kChunkKeys) {
-            const int p = thread < valid ? list.position(sel, key_base + thread) : -1;
-            spos[thread] =
-                (!TreeMode && Format == QsaKvFormat::K8V8 && p >= 0)
-                    ? resolve_kv_phys_pos(p, seq_bt)
-                    : p;
-        }
-        __syncthreads();
-        if constexpr (TreeMode) {
-            load_chunk_tree<Format, KvHeads>(cache, tree_kv, tree, token, tree->pos0, kv_head, spos,
-                                             seq_bt, sk, sv, skscale, svscale, thread);
+        const int slot = kPacked ? chunk - chunk_begin : 0;
+        if constexpr (kPacked) {
+            if (two_chunks && slot == 0) cp_wait<1>();  // V1 may arrive while we process K0/V0.
+            else cp_wait<0>();
+            __syncthreads();
         } else {
-            load_chunk<Format, KvHeads>(cache, kv_head, spos, seq_bt, sk, sv, skscale, svscale,
-                                        thread);
+            __syncthreads();  // previous chunk's PV reads of sv/sp are done
+            if (thread < kChunkKeys) {
+                const int p = thread < valid ? list.position(sel, key_base + thread) : -1;
+                spos[thread] =
+                    (!TreeMode && Format == QsaKvFormat::K8V8 && p >= 0)
+                        ? resolve_kv_phys_pos(p, seq_bt)
+                        : p;
+            }
+            __syncthreads();
+            if constexpr (TreeMode) {
+                load_chunk_tree<Format, KvHeads>(cache, tree_kv, tree, token, tree->pos0, kv_head, spos,
+                                                 seq_bt, sk, sv, skscale, svscale, thread);
+            } else {
+                load_chunk<Format, KvHeads>(cache, kv_head, spos, seq_bt, sk, sv, skscale, svscale,
+                                            thread);
+            }
         }
 
-        // S = Q K^T for this warp's 8 keys (one n-tile; one x4 ldmatrix covers two k-steps).
+        // S = Q K^T for this warp's eight keys.
         {
             float acc[kHalfGroup ? 2 : 4] = {};
 #pragma unroll
             for (int ks = 0; ks < kD / 16; ks += 2) {
-                const int key = warp * 8 + (lane & 7);
-                const int col = ks * 16 + (lane >> 3) * 8;
                 unsigned b0, b1, b2, b3;
-                ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
+                if constexpr (kPacked) {
+                    const auto* tile = smem + 2 * slot * Layout::tile;
+                    packed_k_fragments(tile, warp * 8 + g, ks * 16 + 2 * c, b0, b1, b2, b3);
+                } else {
+                    const int key = warp * 8 + (lane & 7);
+                    const int col = ks * 16 + (lane >> 3) * 8;
+                    ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
+                }
                 if constexpr (kHalfGroup) {
                     E::mma_half(acc, qa[ks], b0, b1);
                     E::mma_half(acc, qa[ks + 1], b2, b3);
@@ -989,11 +1139,12 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
                     }
                 }
             }
+            if constexpr (kPacked) __syncthreads();  // S and P overwrite K0.
             const int key = warp * 8 + 2 * c;
             float scale0 = kScaleLog2, scale1 = kScaleLog2;
             if constexpr (kRotated<Format>) {
-                scale0 *= skscale[key];
-                scale1 *= skscale[key + 1];
+                scale0 *= skscale[slot * kChunkKeys + key];
+                scale1 *= skscale[slot * kChunkKeys + key + 1];
             }
             const float s0 = key < valid ? acc[0] * scale0 : -INFINITY;
             const float s1 = key + 1 < valid ? acc[1] * scale1 : -INFINITY;
@@ -1034,10 +1185,13 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             if constexpr (Format == QsaKvFormat::K8V8) {
                 // Fold each key's V scale into its probability, relative to the chunk's largest
                 // scale u, so the FP16 halves stay in [0, 1]; rescale O from the old unit to u.
-                float u = warp_max(svscale[lane]);
+                float u = kPacked ? sl[slot] : warp_max(svscale[lane]);
                 if (u == 0.0f) u = u_run;  // all-zero V rows: every scaled probability is 0
 #pragma unroll
-                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] / u;
+                for (int i = 0; i < 4; ++i) {
+                    const float scale = svscale[slot * kChunkKeys + ssub * 4 + i];
+                    p[i] *= kPacked ? scale : scale / u;
+                }
                 alpha_out = alpha * (u_run / u);
                 u_run     = u;
             }
@@ -1081,10 +1235,16 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
                 }
 #pragma unroll
                 for (int np = 0; np < 4; ++np) {
-                    const int key = kk * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
-                    const int dim = warp * 64 + np * 16 + ((lane >> 4) << 3);
                     unsigned b0, b1, b2, b3;
-                    ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + key * kStride + dim));
+                    if constexpr (kPacked) {
+                        const auto* tile = smem + (2 * slot + 1) * Layout::tile;
+                        packed_v_fragments(tile, kk * 16 + (lane & 15), warp * 64 + np * 16,
+                                           b0, b1, b2, b3);
+                    } else {
+                        const int key = kk * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
+                        const int dim = warp * 64 + np * 16 + ((lane >> 4) << 3);
+                        ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + key * kStride + dim));
+                    }
                     if constexpr (kHalfGroup) {
                         E::mma_half(o[2 * np], pa, b0, b1);
                         E::mma_half(o[2 * np + 1], pa, b2, b3);
@@ -1123,12 +1283,21 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
                 }
             }
         }
+        if constexpr (kPacked) {
 #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            const int dim = warp * 64 + nt * 8 + 2 * c;
-            if (g < qsa::kGroup) store_vec(dst + g * kD + dim, make_float2(o[nt][0], o[nt][1]));
-            if constexpr (!kHalfGroup) {
-                if (g + 8 < qsa::kGroup) store_vec(dst + (g + 8) * kD + dim, make_float2(o[nt][2], o[nt][3]));
+            for (int np = 0; np < 4; ++np) {
+                const int dim = warp * 64 + np * 16 + 4 * c;
+                store_vec(dst + g * kD + dim, make_float4(o[2 * np][0], o[2 * np + 1][0],
+                                                           o[2 * np][1], o[2 * np + 1][1]));
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int dim = warp * 64 + nt * 8 + 2 * c;
+                if (g < qsa::kGroup) store_vec(dst + g * kD + dim, make_float2(o[nt][0], o[nt][1]));
+                if constexpr (!kHalfGroup) {
+                    if (g + 8 < qsa::kGroup) store_vec(dst + (g + 8) * kD + dim, make_float2(o[nt][2], o[nt][3]));
+                }
             }
         }
     } else {
@@ -1252,13 +1421,6 @@ __device__ __forceinline__ void fetch_k8v8_codes_phys(
                                                   phys_pos_fp8_code_off<KvHeads>(pp, kv_head, part * 16))
                                  : make_int4(0, 0, 0, 0);
     }
-}
-
-__device__ __forceinline__ unsigned fp8x2_to_f16x2_bits(std::uint16_t storage) {
-    const __half2 h = kv_cache_fp8_code2_to_half2(storage);
-    unsigned bits;
-    memcpy(&bits, &h, sizeof(bits));
-    return bits;
 }
 
 template <int ChunkKeys, int Threads = kThreads>
@@ -2767,9 +2929,8 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
     }
 }
 
-// Split-K merge: one CTA per (token, query head); thread d owns output dim d. Every split's
-// partial (empty splits wrote zeros) is loaded up front, independent of the split weights that
-// warp 0 forms meanwhile, so the kernel pays about two global-load latencies.
+// One CTA per (token, query head). Warp 0 finds the active prefix from part_ml.
+// Each thread accumulates one dimension in split order, skipping unwritten part_o tails.
 constexpr int kMergeThreads = kD;
 template <QsaKvFormat Format, int KvHeads>
 __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
@@ -2812,10 +2973,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
                                : make_float2(-INFINITY, 0.0f);
             if (ml[k].y > 0.0f) last_active = s;
         }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            last_active = max(last_active, __shfl_xor_sync(kFullWarpMask, last_active, o));
-        }
+        last_active = __reduce_max_sync(kFullWarpMask, last_active);
         float m_max = -INFINITY;
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
@@ -2841,6 +2999,12 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     constexpr std::int64_t kSplitStride = static_cast<std::int64_t>(qsa::kGroup) * kD;
     float acc = 0.0f;
     int s     = 0;
+    // Expose independent loads for a full top-k list without changing the FMA order.
+    if (n_active >= 32) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) acc += weight[i] * src[i * kSplitStride];
+        s = 32;
+    }
     for (; s + 4 <= n_active; s += 4) {
         const float p0 = src[s * kSplitStride];
         const float p1 = src[(s + 1) * kSplitStride];
@@ -2940,8 +3104,9 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
     const dim3 grid(static_cast<unsigned>(splits), Geometry::kKvHeads,
                     static_cast<unsigned>(tokens));
     if (splits > 1) {
+        using Layout = AttentionLayout<kPackedSplit<Format, KvHeads>>;
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, true, false>, grid,
-                              dim3(kThreads), SharedLayout::bytes, stream, planes, q, qkv,
+                              dim3(kThreads), Layout::bytes, stream, planes, q, qkv,
                               positions, selected, counts, block_tables, max_pages_per_seq,
                               tokens_per_seq, splits, part_o, part_ml, out, KvPlanes{},
                               static_cast<const SpecTreeDesc*>(nullptr)));
@@ -3112,6 +3277,33 @@ void qsa_attention_batched(const QsaKvCache& cache, const __nv_bfloat16* q,
     }
     init_attention_attributes();
     const int32_t total_tokens = B * T_per_seq;
+    // Give each TP=2 decode row the same split boundaries as an isolated
+    // token. Reuse scratch between groups of complete sequences so each
+    // launch can address its page tables starting at local sequence zero.
+    static_assert(dims::kMaxStepTokens <= kSplitTokenLimit);
+    if (cache.format == QsaKvFormat::K8V8 && cache.kv_heads == 1 &&
+        T_per_seq <= dims::kMaxStepTokens) {
+        using Geometry = qsa::TpGeometry<1>;
+        const int32_t group = kSplitTokenLimit / T_per_seq;
+        const int32_t rows  = std::min(B, group) * T_per_seq;
+        if (!workspace || workspace_bytes < split_workspace_bytes(rows, kMaxSplits, 1)) {
+            throw std::invalid_argument("qsa_attention_batched: workspace too small");
+        }
+        auto* part_o = static_cast<float*>(workspace);
+        for (int32_t b = 0; b < B; b += group) {
+            const std::int64_t first = static_cast<std::int64_t>(b) * T_per_seq;
+            const int32_t n = std::min(group, B - b) * T_per_seq;
+            const auto* tables = block_tables && max_pages_per_seq > 0
+                                     ? block_tables + static_cast<std::int64_t>(b) * max_pages_per_seq
+                                     : block_tables;
+            launch<QsaKvFormat::K8V8, 1>(
+                cache, q + first * Geometry::kOutLd, qkv + first * Geometry::kQkvLd, positions + first,
+                selected ? selected + first * qsa::kTopBlocks : nullptr, counts ? counts + first : nullptr,
+                tables, max_pages_per_seq, T_per_seq, false, n, kMaxSplits, part_o,
+                part_o + n * kMaxSplits * Geometry::kOutLd, out + first * Geometry::kOutLd, stream);
+        }
+        return;
+    }
     const int32_t splits       = qsa_attention_splits(total_tokens, cache.kv_heads);
     if constexpr (kHalfGroup) {
         if (splits == 1 && T_per_seq >= 2 &&
@@ -3262,8 +3454,9 @@ void launch_tree_attn(const QsaKvCache& cache, const QsaKvCache& tree_kv, const 
     const KvPlanes tplanes{tree_kv.k, tree_kv.v, tree_kv.k_scale, tree_kv.v_scale};
     const dim3 grid(static_cast<unsigned>(splits), Geometry::kKvHeads, static_cast<unsigned>(M));
     if (splits > 1) {
+        using Layout = AttentionLayout<kPackedSplit<Format, KvHeads>>;
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, KvHeads, true, true>, grid,
-                              dim3(kThreads), SharedLayout::bytes, stream, planes, q, qkv,
+                              dim3(kThreads), Layout::bytes, stream, planes, q, qkv,
                               positions, selected, counts, block_table, 0, 0, splits, part_o,
                               part_ml, out, tplanes, tree_dev));
         CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format, KvHeads>,

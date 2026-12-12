@@ -223,8 +223,9 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream, const int32_t* block_table = nullptr);
 
-// Batched sparse attention across B sequences (each T_per_seq tokens) in one CUDA-graph-capturable
-// attention (+ split-merge) launch using `block_tables[B][max_pages_per_seq]`.
+// Batched sparse attention over `block_tables[B][max_pages_per_seq]`. The CUDA graph can
+// reuse split workspace between groups. Size it for B * T_per_seq rows with
+// qsa_attention_workspace_bytes(B * T_per_seq, cache.kv_heads).
 void qsa_attention_batched(const QsaKvCache& cache, const __nv_bfloat16* q,
                            const __nv_bfloat16* qkv, const int32_t* positions,
                            const int32_t* selected, const int32_t* counts,

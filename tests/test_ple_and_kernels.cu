@@ -939,14 +939,14 @@ void test_gdn_record_and_fold_head_batched() {
     std::cout << "  gdn_record_batched + gdn_fold_head_batched (ctas=0 & 30L ctas=12) bit-exact ok\n";
 }
 
-void test_qsa_attention_pair_batched() {
+void test_qsa_attention_batched() {
     constexpr int32_t kKvHeads = 1;  // TP=2
     constexpr int32_t kHeads   = 8;  // kGroup=8
     constexpr int32_t kD       = 256;
     constexpr int32_t kQkvLd   = kHeads * 2 * kD + 2 * kKvHeads * kD;  // 4608
     constexpr int32_t kOutLd   = kHeads * kD;                          // 2048
-    constexpr int32_t kMaxPages = 48;                                  // 3072 tokens/seq
-    constexpr int32_t kB        = 8;
+    constexpr int32_t kMaxPages = 52;                                  // 3328 tokens/seq
+    constexpr int32_t kMaxBatch = 32;
     constexpr int32_t kTotalPages = 128;
 
     std::mt19937 rng(2026);
@@ -974,8 +974,8 @@ void test_qsa_attention_pair_batched() {
                   static_cast<const int32_t*>(d_fpos.p), fill_toks, nullptr);
 
     // Build per-sequence block tables (wrapping pages across kTotalPages).
-    std::vector<int32_t> h_bt(std::size_t(kB) * kMaxPages, 0);
-    for (int32_t b = 0; b < kB; ++b) {
+    std::vector<int32_t> h_bt(std::size_t(kMaxBatch) * kMaxPages, 0);
+    for (int32_t b = 0; b < kMaxBatch; ++b) {
         for (int32_t p = 0; p < kMaxPages; ++p) {
             h_bt[std::size_t(b) * kMaxPages + p] = (b * 13 + p) % kTotalPages;
         }
@@ -983,8 +983,10 @@ void test_qsa_attention_pair_batched() {
     DeviceBuffer d_bt(h_bt.size() * sizeof(int32_t));
     CUDA_CHECK(cudaMemcpy(d_bt.p, h_bt.data(), d_bt.bytes, cudaMemcpyHostToDevice));
 
-    // Exercise both odd T=3 (M=24 > 16) and even T=4 (M=32 > 16), dense + sparse + padded (-1).
-    for (int32_t T : {3, 4}) {
+    // Every supported decode width. T=5, 6 and 7 leave unused scratch
+    // rows between groups because a sequence always stays on one launch.
+    for (int32_t T = 1; T <= dims::kMaxStepTokens; ++T) {
+        const int32_t kB = T == 1 ? kMaxBatch : 8;
         const int32_t M = kB * T;
         std::vector<__nv_bfloat16> h_q(std::size_t(M) * kHeads * kD);
         std::vector<__nv_bfloat16> h_qkv(std::size_t(M) * kQkvLd);
@@ -1002,11 +1004,12 @@ void test_qsa_attention_pair_batched() {
                 const int32_t row = b * T + t;
                 h_pos[row]        = p0 + t;
                 if (sparse) {
-                    const int32_t nblk = 128;
+                    const int32_t nblk = T == 1 ? 512 : 128;
                     h_counts[row]      = nblk;
                     // Sorted unique blocks with partial overlap across t=0..T-1.
                     for (int32_t j = 0; j < nblk; ++j) {
-                        h_sel[std::size_t(row) * 512 + j] = j * 3 + (t & 1) * (j == 10 ? 1 : 0);
+                        h_sel[std::size_t(row) * 512 + j] =
+                            T == 1 ? j : j * 3 + (t & 1) * (j == 10 ? 1 : 0);
                     }
                 }
             }
@@ -1016,9 +1019,9 @@ void test_qsa_attention_pair_batched() {
             d_cnt(M * 4), d_sel(h_sel.size() * 4);
         DeviceBuffer d_out_batched(std::size_t(M) * kOutLd * 2);
         DeviceBuffer d_out_ref(std::size_t(M) * kOutLd * 2);
-        DeviceBuffer d_ws(std::max<std::size_t>(qsa_attention_workspace_bytes(T, kKvHeads), 256));
+        DeviceBuffer d_ws(std::max<std::size_t>(qsa_attention_workspace_bytes(M, kKvHeads), 256));
         d_out_batched.fill(0x55);
-        d_out_ref.fill(0x55);
+        d_out_ref.fill(0xff);
 
         CUDA_CHECK(cudaMemcpy(d_q.p, h_q.data(), d_q.bytes, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_qkv.p, h_qkv.data(), d_qkv.bytes, cudaMemcpyHostToDevice));
@@ -1053,25 +1056,15 @@ void test_qsa_attention_pair_batched() {
         CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out_ref.p, d_out_ref.bytes, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaDeviceSynchronize());
 
-        double max_err = 0.0;
-        for (int32_t b = 0; b < kB; ++b) {
-            for (int32_t t = 0; t < T; ++t) {
-                const int32_t row = b * T + t;
-                for (int32_t i = 0; i < kOutLd; ++i) {
-                    const float g = __bfloat162float(h_got[std::size_t(row) * kOutLd + i]);
-                    const float r = __bfloat162float(h_ref[std::size_t(row) * kOutLd + i]);
-                    if (b == kB - 1) {
-                        require(g == 0.0f, "qsa_attention_pair_batched padded slot not zero");
-                    } else {
-                        require(std::isfinite(g), "qsa_attention_pair_batched produced NaN/Inf");
-                        max_err = std::max(max_err, std::fabs(double(g - r)));
-                    }
-                }
-            }
+        require(std::memcmp(h_got.data(), h_ref.data(), d_out_batched.bytes) == 0,
+                "QSA decode changed with batch size");
+        for (std::size_t i = 0; i < h_got.size(); ++i) {
+            const float g = __bfloat162float(h_got[i]);
+            require(std::isfinite(g), "QSA decode produced NaN/Inf");
+            if (i >= std::size_t(M - T) * kOutLd) require(g == 0.0f, "QSA padded slot not zero");
         }
-        require(max_err < 2.5e-2, "qsa_attention_pair_batched error exceeded tolerance");
-        std::cout << "  qsa_attention_pair_batched (K8V8 B=" << kB << " T=" << T
-                  << " dense+sparse+pad) max_err=" << max_err << " ok\n";
+        std::cout << "  QSA decode (K8V8 B=" << kB << " T=" << T
+                  << " dense+sparse+pad) bit-exact ok\n";
     }
 }
 
@@ -1091,7 +1084,7 @@ int main() {
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
     test_gdn_record_and_fold_head_batched();
-    test_qsa_attention_pair_batched();
+    test_qsa_attention_batched();
     std::cout << "PASS\n";
     return 0;
 }
