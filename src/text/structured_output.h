@@ -17,6 +17,14 @@ namespace qwengine::text {
 
 class Tokenizer;
 
+inline void validate_output_constraints(bool require_tool_call, const ResponseFormat& format) {
+    if (require_tool_call && format.is_constrained()) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "a tool_choice that requires a function call cannot be combined "
+                           "with a JSON response_format");
+    }
+}
+
 // Precomputed vocabulary classification index for sub-50us JSON / JSON-Schema token bitmask
 // generation over Qwen4's 248,320-token vocabulary. Built once at Frontend::load() and shared
 // read-only across all concurrent requests.

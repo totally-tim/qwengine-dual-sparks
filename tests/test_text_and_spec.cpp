@@ -216,6 +216,38 @@ void test_tool_and_sampling_request() {
     req = parse();
     require(lower(req).output.require_tool_call && req.tools.size() == 1 &&
             req.tools.front().name == "reserve_inventory", "named tool choice");
+    const auto restricted = RequestJson::parse(R"({
+        "type":"allowed_tools", "allowed_tools":{"mode":"required",
+        "tools":[{"type":"function","name":"reserve_inventory"}]}
+    })");
+    const auto required = RequestJson::array({"required", body["tool_choice"], restricted});
+    const auto formats = RequestJson::parse(R"([
+        {"type":"json_object"},
+        {"type":"json_schema","json_schema":{"name":"stock","schema":{"type":"object"}}}
+    ])");
+    for (const auto& format : formats) {
+        body["response_format"] = format;
+        for (const auto& choice : required) {
+            body["tool_choice"] = choice;
+            try {
+                (void)parse();
+                require(false, "accepted mutually exclusive tool and JSON constraints");
+            } catch (const ApiException& e) {
+                require(e.error().status == 400 && e.error().code == "invalid_request" &&
+                        e.error().param == "response_format", "constraint conflict error");
+            }
+        }
+        for (const auto* choice : {"auto", "none"}) {
+            body["tool_choice"] = choice;
+            const auto options = lower(parse());
+            require(options.execution.response_format.is_constrained() &&
+                    !options.output.require_tool_call, "JSON with optional tools remains valid");
+        }
+    }
+    body["response_format"] = {{"type","text"}};
+    body["tool_choice"] = restricted;
+    require(lower(parse()).output.require_tool_call, "restricted tool with text remains required");
+    body.erase("response_format");
     body["tool_choice"] = "auto";
     require(!lower(parse()).output.require_tool_call, "auto permits normal text");
     body["repetition_penalty"] = 0;

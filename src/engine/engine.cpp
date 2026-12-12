@@ -3284,6 +3284,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                                 GenerationObservationOptions observation,
                                 std::chrono::steady_clock::time_point pending_deadline) {
     if (!prompt) throw std::invalid_argument("prepared prompt is empty");
+    text::validate_output_constraints(options.output.require_tool_call,
+                                      options.execution.response_format);
     if (options.output.require_tool_call &&
         (options.output.raw || !prompt.impl_->text.tool_call_output ||
          prompt.impl_->text.tool_call_output->tools.empty())) {

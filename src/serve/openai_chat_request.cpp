@@ -965,6 +965,12 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_response_observations(body, output);
     parse_output_limit(body, limits, output);
     parse_response_format(body, output.generation);
+    try {
+        text::validate_output_constraints(output.generation.tool_choice.mode == ToolChoiceMode::Required,
+                                          output.generation.response_format);
+    } catch (const RequestError& error) {
+        bad_request(error.what(), "response_format", "invalid_request");
+    }
     parse_reasoning_effort(body, output.generation);
     parse_loop_options(body, output.generation);
     const TemplateOptions template_options      = parse_template_options(body);
