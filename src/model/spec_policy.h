@@ -55,6 +55,13 @@ inline int select_tree_bucket(const kernels::SpecTreeDesc& tree, int min_m, int 
     return best_m;
 }
 
+// A sampled row can influence a later width decision through earlier draws.
+// Dropping it to T=1 only when that decision overflows its context would
+// condition those draws. A forced prefix sets a draw-independent lower bound.
+inline int fit_batch_width(int width, int soft_room, int forced_drafts) noexcept {
+    return std::max(forced_drafts + 1, std::min(width, soft_room));
+}
+
 // The second draft distribution depends on the first token. Only the first
 // concentration is known before choosing the source of a sampled chain.
 inline bool prefer_lookup(float prob, int lookup_len, std::span<const float> expected,

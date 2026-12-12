@@ -1856,6 +1856,7 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
     int32_t max_kd_batch     = 0;
     int32_t max_forced_batch = 0;
     int32_t static_T         = 1;
+    int32_t soft_room        = kStepMaxTokens;
 
     // B == 1 lossless dynamic speculative tree verification (QWENGINE_SPEC_TREE=0|auto|1):
     // Requires spec_width >= 8 so depth-7 tree paths stay strictly within remaining budget,
@@ -1905,6 +1906,9 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
 
             const int32_t room_kd = static_cast<int32_t>(
                 std::min<std::int64_t>(k::kDflashDraftSlots, std::int64_t(max_ctx) - e.position - 1));
+            if (e.sampling.temperature > 0.0f && !e.sampling.replay_seed) {
+                soft_room = std::min(soft_room, room_kd + 1);
+            }
             const int32_t cap_max =
                 std::min({req_T - 1, room_kd,
                           rule ? std::max(rule->kmax, e.forced_count) : k::kDflashDraftSlots});
@@ -2011,6 +2015,7 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
             primary_T        = kd + 1;
         }
 
+        primary_T = fit_batch_width(primary_T, soft_room, max_forced_batch);
         slot_plans.resize(static_cast<std::size_t>(B_actual));
         for (int32_t b = 0; b < B_actual; ++b) {
             const auto& e      = *entries[std::size_t(b)];

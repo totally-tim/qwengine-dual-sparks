@@ -467,6 +467,25 @@ void test_proposal_decisions() {
     require(choose(3.57f, false) == 8 && choose(3.58f, false) == 10, "insensitive tree control");
     tree.expected_gain[8] = 3.25f;
     require(choose(3.5f) == 8, "weak marginal failed to stop expansion");
+
+    // A row with four positions left has p=q=(.6,.4). Suppose T grows from
+    // three to five only after two independent high-probability draws.
+    // Redrawing that row only on overflow changes its first marginal to .456.
+    auto first_mass = [](bool protect) {
+        double mass = 0.0;
+        for (bool a : {false, true}) {
+            for (bool b : {false, true}) {
+                int width = a && b ? 5 : 3;
+                if (protect) width = model::fit_batch_width(width, 4, 0);
+                mass += (a ? .6 : .4) * (b ? .6 : .4) * (width > 4 ? .6 : double(a));
+            }
+        }
+        return mass;
+    };
+    require(std::abs(first_mass(false) - .456) < 1e-12, "insensitive overflow control");
+    require(std::abs(first_mass(true) - .6) < 1e-12, "width discarded a sampled prefix");
+    require(model::fit_batch_width(8, 4, 5) == 6, "width cut through a forced prefix");
+    require(model::fit_batch_width(8, 8, 0) == 8, "width shortened a fitting batch");
 }
 
 void test_step_plan_lookup_roundtrip() {
