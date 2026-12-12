@@ -8,6 +8,7 @@
 #include "cache/scheduler.h"
 #include "io/ple_store.h"
 #include "kernels/common/spec_tree.h"
+#include "model/spec_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -442,6 +443,32 @@ void test_ngram_tree_row_ids() {
     std::cout << "[PASS] test_ngram_tree_row_ids (500 trees x 16 nodes, 100% bit-exact)\n";
 }
 
+void test_proposal_decisions() {
+    // The second distribution can be concentrated or diffuse depending on the
+    // first sample. Switching source on that basis distorts its distribution.
+    std::array<float, 3> peaked{0.5f, 1.0f, 1.0f};
+    std::array<float, 3> diffuse{0.5f, 0.1f, 0.1f};
+    auto lookup = [](auto& confidence, bool soft = true) {
+        return model::prefer_lookup(0.9f, 2, confidence, 3, soft, false);
+    };
+    require(lookup(peaked) == lookup(diffuse) && lookup(peaked), "lookup leaked the first draw");
+    require(!lookup(peaked, false) && lookup(diffuse, false), "insensitive lookup control");
+
+    // Choosing the ninth node must be independent of the slope after it.
+    k::SpecTreeDesc tree;
+    tree.num_nodes = 10;
+    const float prefix[] = {0, 0.6f, 1.15f, 1.65f, 2.05f, 2.40f, 2.70f, 3.0f, 3.29f};
+    std::copy(std::begin(prefix), std::end(prefix), tree.expected_gain);
+    auto choose = [&](float gain, bool soft = true) {
+        tree.expected_gain[9] = gain;
+        return model::select_tree_bucket(tree, 3, 10, 1.0f, soft);
+    };
+    require(choose(3.57f) == 10 && choose(3.58f) == 10, "tree leaked the ninth draw");
+    require(choose(3.57f, false) == 8 && choose(3.58f, false) == 10, "insensitive tree control");
+    tree.expected_gain[8] = 3.25f;
+    require(choose(3.5f) == 8, "weak marginal failed to stop expansion");
+}
+
 void test_step_plan_lookup_roundtrip() {
     cache::StepPlan plan;
     plan.kind    = cache::StepPlan::Kind::DecodeBatch;
@@ -500,6 +527,7 @@ int main() {
     test_lossless_sampled_distribution();
     test_ngram_tree_row_ids();
     test_step_plan_lookup_roundtrip();
+    test_proposal_decisions();
     test_auto_dispatch_policy();
     std::cout << "ALL test_spec_tree CPU TESTS PASSED\n";
     return 0;

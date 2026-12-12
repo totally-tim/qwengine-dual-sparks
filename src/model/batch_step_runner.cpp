@@ -1,4 +1,5 @@
 #include "model/batch_step_runner.h"
+#include "model/spec_policy.h"
 
 #include "comm/allreduce_kernels.cuh"
 #include "comm/rdma_transport.h"
@@ -886,35 +887,6 @@ void BatchStepRunner::reset_graphs() {
     tree_graphs_.clear();
 }
 
-int32_t BatchStepRunner::select_tree_bucket(const k::SpecTreeDesc& tree) const noexcept {
-    // Empirically measured B=1 real-text step latency relative to M=8 (17.5 ms) on 2x DGX Spark:
-    // reflects unique-expert LPDDR5X scaling (M=4 ~13.8ms, M=8 ~17.5ms, M=12 ~22.5ms, M=16 ~25.5ms).
-    static constexpr float kLatRel[k::kSpecTreeMaxNodes + 1] = {
-        1.000f,
-        0.634f, 0.686f, 0.737f, 0.789f, 0.846f, 0.897f, 0.949f, 1.000f,
-        1.074f, 1.143f, 1.214f, 1.286f, 1.331f, 1.374f, 1.417f, 1.457f,
-    };
-    static constexpr int32_t kBuckets[] = {3, 4, 5, 6, 7, 8, 10, 12, 16};
-    const int32_t min_m = spec_tree_min_m_;
-    const int32_t max_m = std::min<int32_t>(spec_tree_max_m_, k::kSpecTreeMaxNodes);
-    if (min_m >= max_m) return max_m;
-
-    int32_t best_m   = min_m;
-    float best_score = -1.0f;
-    for (const int32_t m : kBuckets) {
-        if (m < min_m || m > max_m) continue;
-        const int32_t idx = std::min<int32_t>(m, tree.num_nodes) - 1;
-        const float gain  = (idx >= 0) ? tree.expected_gain[idx] : 0.0f;
-        const float rel   = 1.0f + spec_tree_lat_slope_ * (kLatRel[m] - 1.0f);
-        const float score = (1.0f + gain) / std::max(0.25f, rel);
-        if (score > best_score) {
-            best_score = score;
-            best_m     = m;
-        }
-    }
-    return best_m;
-}
-
 std::vector<std::pair<int32_t, int32_t>> BatchStepRunner::recommended_warmup_pairs(
     bool warmup_batch, bool warmup_t8) const {
     std::vector<std::pair<int32_t, int32_t>> pairs;
@@ -1003,7 +975,7 @@ void BatchStepRunner::warmup_graph_pairs(std::span<const std::pair<int32_t, int3
         (void)get_or_capture_graph(B, T, df_mode, eff_depth, eff_cd, s);
     }
     if (spec_tree_enabled() && df_mode != 0 && eff_depth <= 1) {
-        for (const int32_t M : {3, 4, 5, 6, 7, 8, 10, 12, 16}) {
+        for (const int32_t M : kTreeBuckets) {
             if (M < spec_tree_min_m_ || M > spec_tree_max_m_) continue;
             const TreeGraphKey tkey{M, 1};
             if (tree_graphs_.count(tkey)) continue;
@@ -1206,6 +1178,7 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
     // Obtain current SpecTreeDesc (upgrade linear drafts if coming from B>1 batch).
     k::SpecTreeDesc tree;
     const bool greedy = !(e.sampling.temperature > 0.0f);
+    const bool soft = !greedy && !e.sampling.replay_seed;
     if (slot_has_tree_[std::size_t(slot)] && !spec_tree_force_linear_) {
         tree           = slot_tree_[std::size_t(slot)];
         tree.tokens[0] = e.anchor;
@@ -1214,7 +1187,7 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
                                                 k::kDflashDraftSlots);
         tree = k::spec_tree_make_linear(e.anchor, slot_drafts_[std::size_t(slot)].data(), avail,
                                         greedy);
-        if (!greedy && avail > 0) {
+        if (soft && avail > 0) {
             CUDA_CHECK(cudaMemcpyAsync(
                 slot_tree_dists_dev_ + std::size_t(slot) * k::kSpecTreeMaxNodes,
                 slot_draft_dists_dev_ + std::size_t(slot) * kStepMaxTokens,
@@ -1226,8 +1199,10 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
         }
     }
 
-    int32_t M_bucket = spec_tree_force_linear_ ? std::min<int32_t>(8, spec_tree_max_m_)
-                                               : select_tree_bucket(tree);
+    int32_t M_bucket = spec_tree_force_linear_
+                           ? std::clamp(k::kSpecTreeMaxDepth, spec_tree_min_m_, spec_tree_max_m_)
+                           : select_tree_bucket(tree, spec_tree_min_m_, spec_tree_max_m_,
+                                                spec_tree_lat_slope_, soft);
     if (tree.num_nodes > M_bucket) {
         tree = k::spec_tree_truncate(tree, M_bucket);
     }
@@ -1243,16 +1218,19 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
             const int32_t pl_len = std::min<int32_t>(
                 e.lookup_count, std::min<int32_t>(k::kDflashDraftSlots, spec_tree_max_m_ - 1));
             tree             = k::spec_tree_make_linear(e.anchor, e.lookup_drafts, pl_len, true);
-            M_bucket         = std::clamp<int32_t>(tree.num_nodes, spec_tree_min_m_,
-                                                   std::min<int32_t>(8, spec_tree_max_m_));
+            M_bucket         = std::clamp(tree.num_nodes, spec_tree_min_m_, spec_tree_max_m_);
             used_pure_lookup = true;
         } else if (pl_p >= spec_tree_pl_min_prob_) {
             const int32_t graft_cap =
                 (pl_p >= 0.75f) ? std::min<int32_t>(spec_tree_max_m_, k::kSpecTreeMaxNodes)
                                 : std::min<int32_t>(8, spec_tree_max_m_);
-            k::spec_tree_graft_lookup(tree, e.lookup_drafts, e.lookup_count, graft_cap);
+            // Evicting a sampled edge based on a later match would condition
+            // the proposal on its value. Graft only when all draws fit.
+            if (!soft || tree.num_nodes + e.lookup_count <= graft_cap) {
+                k::spec_tree_graft_lookup(tree, e.lookup_drafts, e.lookup_count, graft_cap);
+            }
             if (tree.num_nodes > M_bucket) {
-                for (const int32_t bm : {3, 4, 5, 6, 7, 8, 10, 12, 16}) {
+                for (const int32_t bm : kTreeBuckets) {
                     if (bm >= tree.num_nodes && bm <= spec_tree_max_m_) {
                         M_bucket = bm;
                         break;
@@ -1267,7 +1245,10 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
     // and any soft proposal distributions referenced by tree.dist_slot[].
     if (comm::RdmaTransport* comm = rt_.comm(); comm != nullptr && comm->is_distributed()) {
         int32_t dist_cnt = 0;
-        if (!greedy && !used_pure_lookup) {
+        if (!soft) {
+            // Target draws use only the tree topology, including seeded replay.
+            std::fill_n(tree.dist_slot, k::kSpecTreeMaxNodes, int8_t{-1});
+        } else if (!used_pure_lookup) {
             for (int32_t u = 0; u < tree.num_nodes; ++u) {
                 if (tree.dist_slot[u] >= 0) {
                     dist_cnt = std::max<int32_t>(dist_cnt, static_cast<int32_t>(tree.dist_slot[u]) + 1);
@@ -1509,8 +1490,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
                 : 0;
         in_host_->forced_count[b] = forced_cnt;
         in_host_->draft_counts[b] = avail_drafts;
-        // draft_kind == 0 => exact one-hot residual verification (PromptLookup / override without dists)
-        // draft_kind == 1 => exact DFlash2 soft-distribution verification
+        // Only soft rejection sampling consumes the proposal probabilities.
         in_host_->draft_kind[b] = (avail_drafts > 0) ? static_cast<int32_t>(sp.draft_kind) : 0;
 
         in_host_->tokens[b * T_bucket + 0]    = e.anchor;
@@ -1816,8 +1796,7 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
     const int32_t B_bucket    = select_batch_bucket(B_actual);
     const BatchSpecRule* rule = spec_rule_for(B_bucket);
 
-    // Strictly causal per-slot source choice (PromptLookup vs DFlash2):
-    // uses only committed-history lookup_prob and draw-independent slot_draft_expected_.
+    // Per-slot source choice precedes the shared width decision.
     std::array<uint8_t, kMaxBatchSeqs> slot_use_lookup{};
     int32_t max_kd_batch     = 0;
     int32_t max_forced_batch = 0;
@@ -1895,22 +1874,10 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
                     // Either --spec lookup (no DFlash2) or immediately after a confident lookup step.
                     pick_lk = !rt_.has_dflash() || (e.lookup_prob >= 0.40f);
                 } else if (e.lookup_prob >= 0.88f) {
-                    double e_lk = 0.0;
-                    double p_lk = 1.0;
-                    for (int32_t j = 0; j < lk_k; ++j) {
-                        p_lk *= double(e.lookup_prob);
-                        e_lk += p_lk;
-                    }
-                    double e_df = 0.0;
-                    double p_df = 1.0;
-                    for (int32_t j = 0; j < df_k; ++j) {
-                        p_df *= double(slot_draft_expected_[std::size_t(slot)][std::size_t(j)]);
-                        e_df += p_df;
-                    }
-                    // Only override soft DFlash2 on high-confidence verbatim copies/repetitions so
-                    // short spurious n-gram matches never displace stronger DFlash2 soft proposals.
-                    const double margin = (e.sampling.temperature <= 0.0f) ? 0.15 : 0.40;
-                    pick_lk             = (e_lk > e_df + margin);
+                    const bool greedy = !(e.sampling.temperature > 0.0f);
+                    const auto expected = std::span(slot_draft_expected_[std::size_t(slot)]);
+                    pick_lk = prefer_lookup(e.lookup_prob, lk_k, expected.first(df_k), cap_max,
+                                            !greedy && !e.sampling.replay_seed, greedy);
                 }
             }
             slot_use_lookup[std::size_t(b)] = pick_lk ? 1u : 0u;
@@ -2021,7 +1988,8 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
             sp.lookup_confident = (slot_lk && e.lookup_confident) ? 1u : 0u;
             sp.avail_drafts     = static_cast<uint8_t>(avail_drafts);
             sp.draft_kind =
-                (!slot_lk && avail_drafts > 0 &&
+                (!slot_lk && avail_drafts > 0 && e.sampling.temperature > 0.0f &&
+                 !e.sampling.replay_seed &&
                  (!e.has_override_drafts || e.override_keep_dflash_dists))
                     ? 1u
                     : 0u;

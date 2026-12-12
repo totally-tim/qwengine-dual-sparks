@@ -192,7 +192,6 @@ private:
 
     int32_t select_batch_bucket(int32_t actual_b) const;
     const BatchSpecRule* spec_rule_for(int32_t B_bucket) const noexcept;
-    int32_t select_tree_bucket(const kernels::SpecTreeDesc& tree) const noexcept;
     int32_t draft_slots_for(int32_t B_bucket, int32_t T_bucket) const noexcept;
     int32_t fill_batch_supplement(std::span<const int32_t> active_slots, int32_t* out_ids);
     void clear_slot_supplement(int32_t active_slot);

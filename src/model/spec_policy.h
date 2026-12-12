@@ -1,0 +1,70 @@
+#pragma once
+
+#include "kernels/common/spec_tree.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <span>
+
+namespace qwengine::model {
+
+inline constexpr std::array<int, 9> kTreeBuckets = {3, 4, 5, 6, 7, 8, 10, 12, 16};
+
+// Each expected gain is published before its corresponding child is sampled.
+// For a soft proposal the decision to include that child cannot consult gains
+// from later children, which already depend on the draw.
+inline int select_tree_bucket(const kernels::SpecTreeDesc& tree, int min_m, int max_m,
+                              float lat_slope, bool soft) noexcept {
+    // Measured B=1 step latency on 2x DGX Spark, relative to M=8.
+    static constexpr float kLatRel[kernels::kSpecTreeMaxNodes + 1] = {
+        1.000f,
+        0.634f, 0.686f, 0.737f, 0.789f, 0.846f, 0.897f, 0.949f, 1.000f,
+        1.074f, 1.143f, 1.214f, 1.286f, 1.331f, 1.374f, 1.417f, 1.457f,
+    };
+    if (min_m >= max_m) return max_m;
+
+    int best_m = min_m;
+    float best_score = -1.0f;
+    for (const int m : kTreeBuckets) {
+        if (m < min_m || m > max_m) continue;
+        const float rel = std::max(0.25f, 1.0f + lat_slope * (kLatRel[m] - 1.0f));
+        if (soft && best_score >= 0.0f) {
+            if (best_m >= tree.num_nodes) break;
+            // For a multi-node step (e.g. 8 -> 10), project the first marginal
+            // over the bucket. Once chosen, the entire prefix is kept.
+            const float current = tree.expected_gain[best_m - 1];
+            const float next = tree.expected_gain[best_m] - current;
+            if ((1.0f + current + (m - best_m) * next) / rel <= best_score) break;
+        }
+        const int idx = std::min(m, tree.num_nodes) - 1;
+        const float score = (1.0f + (idx >= 0 ? tree.expected_gain[idx] : 0.0f)) / rel;
+        if (soft || score > best_score) {
+            best_score = score;
+            best_m = m;
+        }
+    }
+    return best_m;
+}
+
+// The second draft distribution depends on the first token. Only the first
+// concentration is known before choosing the source of a sampled chain.
+inline bool prefer_lookup(float prob, int lookup_len, std::span<const float> expected,
+                          int limit, bool soft, bool greedy) noexcept {
+    double lookup_gain = 0.0;
+    double mass = 1.0;
+    for (int j = 0; j < lookup_len; ++j) {
+        mass *= prob;
+        lookup_gain += mass;
+    }
+    double draft_gain = 0.0;
+    mass = 1.0;
+    const int n = soft ? limit : static_cast<int>(expected.size());
+    for (int j = 0; j < n; ++j) {
+        mass *= expected[soft ? 0 : j];
+        draft_gain += mass;
+    }
+    return lookup_gain > draft_gain + (greedy ? 0.15 : 0.40);
+}
+
+}  // namespace qwengine::model
