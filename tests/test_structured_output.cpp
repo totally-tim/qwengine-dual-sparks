@@ -899,6 +899,48 @@ void test_tool_call_parser_hardening() {
     };
     auto contract = text::build_tool_call_output_contract(tools, true);
 
+    // String-array arguments have an unambiguous element type. Do not repair
+    // mixed expressions, escapes, or an array-shaped literal in a text field.
+    {
+        const auto call = [&](const std::string& value, const auto& spec) {
+            const auto response =
+                "<tool_call>\n<function=run_code>\n<parameter=flags>\n" + value +
+                "\n</parameter>\n<parameter=code>\n" + value +
+                "\n</parameter>\n</function>\n</tool_call>";
+            auto parsed = text::parse_qwen_tool_call_output(response, 128, *spec);
+            require(parsed.is_tool_call_response && parsed.tool_calls.size() == 1, "list call frame");
+            auto args = Json::parse(parsed.tool_calls[0].arguments_json);
+            require(args.at("code") == value, "retain list in text");
+            return args.at("flags");
+        };
+        require(call("['alpha', 'beta']", contract) == Json::array({"alpha", "beta"}),
+                "typed single-quoted string list");
+        require(call(" [ '東 京', 'a,b', '', 'a\"b', '[]' ] ", contract) ==
+                    Json::array({"東 京", "a,b", "", "a\"b", "[]"}), "list quoting and spaces");
+        require(call(R"(["a'b","x\ny"])", contract) == Json::array({"a'b", "x\ny"}),
+                "valid JSON stays JSON");
+        for (const std::string s : {"['a', 1]", "['a'] + ['b']", "['a',]", "['a' 'b']",
+                                    "['a', ['b']]", "['a\\nb']", "['a\nb']", "['don't']", "['a'"}) {
+            require(call(s, contract) == s, "unsupported list must stay literal");
+        }
+        for (const std::string schema : {R"({"type":["array","string"],"items":{"type":"string"}})",
+                                         R"({"type":"array","items":{"type":"integer"}})",
+                                         R"({"type":"array"})", R"({"type":"string"})"}) {
+            auto definition = Json::parse(tools.front());
+            definition["function"]["parameters"]["properties"]["flags"] = Json::parse(schema);
+            const std::string value = "['1']";
+            std::vector<std::string> input{definition.dump()};
+            require(call(value, text::build_tool_call_output_contract(input, true)) == value,
+                    "preserve unsupported argument type");
+            input.push_back(tools.front());
+            auto ambiguous = text::build_tool_call_output_contract(input, true);
+            require(call(value, ambiguous) == value, "conflicting tool declarations");
+            if (definition["function"]["parameters"]["properties"]["flags"]["type"] == "array") {
+                require(call("123", ambiguous) == 123, "numeric fallback in conflicting list");
+            }
+        }
+    }
+
     // 1. Parallel multi-tool calls + escaped quotes/newlines + unbalanced <parameter=x> in string + union/null/$ref types
     {
         const std::string output =

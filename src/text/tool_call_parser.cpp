@@ -229,21 +229,30 @@ Contract::Tool compile_tool_contract(const Json& definition) {
         Contract::Parameter parameter;
         parameter.name = parameter_name;
         if (compile_schema_types(property, parameter.types, *schema)) {
-            parameter.policy = NormalizationPolicy::DeclaredTypes;
+            const auto items = property.find("items");
+            const bool string_array = parameter.types.bits == type_bit(SchemaType::Array) &&
+                property.contains("type") && property["type"] == "array" &&
+                items != property.end() && items->is_object() && items->contains("type") &&
+                items->at("type") == "string";
+            parameter.policy = string_array ? NormalizationPolicy::StringArray
+                                            : NormalizationPolicy::DeclaredTypes;
         }
         contract.parameters.push_back(std::move(parameter));
     }
     return contract;
 }
 
-bool same_contract(const Contract::Tool& lhs, const Contract::Tool& rhs) {
+bool merge_contract(Contract::Tool& lhs, const Contract::Tool& rhs) {
     if (lhs.parameters.size() != rhs.parameters.size()) { return false; }
     for (std::size_t i = 0; i < lhs.parameters.size(); ++i) {
-        const Contract::Parameter& left  = lhs.parameters[i];
+        Contract::Parameter& left        = lhs.parameters[i];
         const Contract::Parameter& right = rhs.parameters[i];
-        if (left.name != right.name || left.policy != right.policy ||
-            left.types.bits != right.types.bits) {
-            return false;
+        if (left.name != right.name || left.types.bits != right.types.bits) return false;
+        if (left.policy != right.policy) {
+            if (left.policy == NormalizationPolicy::Legacy ||
+                right.policy == NormalizationPolicy::Legacy) return false;
+            // Conflicting item types still agree on the array and on all other fields.
+            left.policy = NormalizationPolicy::DeclaredTypes;
         }
     }
     return true;
@@ -259,7 +268,7 @@ void append_tool_contract(Contract& contracts, const Json& definition) {
         contracts.tools.push_back(std::move(compiled));
         return;
     }
-    if (existing->unambiguous && !same_contract(*existing, compiled)) {
+    if (existing->unambiguous && !merge_contract(*existing, compiled)) {
         existing->parameters.clear();
         existing->unambiguous = false;
     }
@@ -420,7 +429,36 @@ std::string encode_json_string(std::string_view value) {
     return Json(std::string(value)).dump(-1, ' ', false, Json::error_handler_t::replace);
 }
 
-NormalizedParameter normalize_declared_parameter(std::string_view encoded_value, TypeSet types) {
+// Qwen sometimes copies a Python-style list directly from a prompt. Accept
+// only plain single-quoted elements with no escapes, expressions or nesting.
+std::string plain_string_array(std::string_view value) {
+    if (!value.starts_with('[') || !value.ends_with(']')) return {};
+    value = trim_format_whitespace(value.substr(1, value.size() - 2));
+    std::string result = "[";
+    for (;;) {
+        if (!value.starts_with('\'')) return {};
+        value.remove_prefix(1);
+        const auto end = value.find('\'');
+        if (end == std::string_view::npos) return {};
+        const auto item = value.substr(0, end);
+        for (const unsigned char c : item) {
+            if (c == '\\' || c < 0x20) return {};
+        }
+        result += encode_json_string(item);
+        value = trim_format_whitespace(value.substr(end + 1));
+        if (value.empty()) {
+            result.push_back(']');
+            return result;
+        }
+        if (!value.starts_with(',')) return {};
+        result.push_back(',');
+        value = trim_format_whitespace(value.substr(1));
+    }
+}
+
+NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
+                                                   const Contract::Parameter& parameter) {
+    const auto types = parameter.types;
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
     const bool admits_string      = admits_type(types, SchemaType::String);
     const bool admits_non_string  = (types.bits & ~type_bit(SchemaType::String)) != 0;
@@ -459,6 +497,10 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
                 .json_value  = std::string(value)};
     }
 
+    if (parameter.policy == NormalizationPolicy::StringArray) {
+        auto json = plain_string_array(value);
+        if (!json.empty()) return {.json_value = std::move(json)};
+    }
     if (admits_type(types, SchemaType::Boolean)) {
         if (ascii_case_equal(value, "true")) { return {.json_value = "true"}; }
         if (ascii_case_equal(value, "false")) { return {.json_value = "false"}; }
@@ -476,8 +518,8 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
 
 NormalizedParameter normalize_parameter(std::string_view encoded_value,
                                         const Contract::Parameter* parameter) {
-    if (parameter != nullptr && parameter->policy == NormalizationPolicy::DeclaredTypes) {
-        return normalize_declared_parameter(encoded_value, parameter->types);
+    if (parameter != nullptr && parameter->policy != NormalizationPolicy::Legacy) {
+        return normalize_declared_parameter(encoded_value, *parameter);
     }
 
     const std::string_view value = trim_format_whitespace(encoded_value);

@@ -35,6 +35,7 @@ struct ToolCallOutputContract {
     enum class NormalizationPolicy : std::uint8_t {
         Legacy,
         DeclaredTypes,
+        StringArray,
     };
 
     struct Parameter {
