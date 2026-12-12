@@ -29,7 +29,7 @@ namespace {
 constexpr std::size_t kAlign = 256;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
-constexpr std::array<int32_t, 9> kDefaultBatchBuckets{1, 2, 4, 6, 8, 12, 16, 24, 32};
+constexpr std::array<int32_t, 9> kSingleGpuBatchBuckets{1, 2, 4, 6, 8, 12, 16, 24, 32};
 constexpr std::uint32_t kTp2DigestMagic = 0x54503244u;  // "TP2D"
 
 std::uint64_t fnv1a64_bytes(const void* data, std::size_t bytes,
@@ -464,7 +464,9 @@ std::span<const int32_t> BatchStepRunner::peek_slot_drafts(int32_t active_slot) 
 }
 
 int32_t BatchStepRunner::select_batch_bucket(int32_t actual_b) const {
-    for (const int32_t b : kDefaultBatchBuckets) {
+    // Padding a TP batch also runs the extra rows through every expert layer and collective.
+    if (rt_.tp_size() == 2) return actual_b;
+    for (const int32_t b : kSingleGpuBatchBuckets) {
         if (b >= actual_b && b <= max_running_) return b;
     }
     return max_running_;
@@ -918,7 +920,7 @@ int32_t BatchStepRunner::select_tree_bucket(const k::SpecTreeDesc& tree) const n
 }
 
 std::vector<std::pair<int32_t, int32_t>> BatchStepRunner::recommended_warmup_pairs(
-    std::span<const int32_t> hot_b, bool warmup_t8) const {
+    bool warmup_batch, bool warmup_t8) const {
     std::vector<std::pair<int32_t, int32_t>> pairs;
     const bool dflash = rt_.has_dflash();
     pairs.emplace_back(1, 1);
@@ -932,8 +934,14 @@ std::vector<std::pair<int32_t, int32_t>> BatchStepRunner::recommended_warmup_pai
             pairs.emplace_back(1, 8);
         }
     }
-    for (const int32_t b : hot_b) {
-        if (b < 2 || b > max_running_) continue;
+    if (!warmup_batch) return pairs;
+    for (int32_t b = 2; b <= max_running_; ++b) {
+        // TP=1 still captures its largest and partial last buckets on demand.
+        if (rt_.tp_size() == 1 &&
+            (b == kSingleGpuBatchBuckets.back() ||
+             !std::binary_search(kSingleGpuBatchBuckets.begin(), kSingleGpuBatchBuckets.end(), b))) {
+            continue;
+        }
         pairs.emplace_back(b, 1);
         if (!dflash) continue;
         if (const BatchSpecRule* rule = spec_rule_for(b)) {
@@ -999,73 +1007,6 @@ void BatchStepRunner::warmup_graph_pairs(std::span<const std::pair<int32_t, int3
         (void)get_or_capture_graph(B, T, df_mode, eff_depth, eff_cd, s);
     }
     if (spec_tree_enabled() && df_mode != 0 && eff_depth <= 1) {
-        for (const int32_t M : {3, 4, 5, 6, 7, 8, 10, 12, 16}) {
-            if (M < spec_tree_min_m_ || M > spec_tree_max_m_) continue;
-            const TreeGraphKey tkey{M, 1};
-            if (tree_graphs_.count(tkey)) continue;
-            DecodeGraphDefinition def;
-            def.capture(s, [&] { enqueue_tree_step(M, true, s); });
-            auto g = std::make_unique<DecodeGraphExecutable>();
-            g->instantiate(def);
-            g->upload(s);
-            tree_graphs_.emplace(tkey, std::move(g));
-        }
-    }
-    CUDA_CHECK(cudaStreamSynchronize(s));
-}
-
-void BatchStepRunner::warmup_graphs(std::span<const int32_t> batch_buckets,
-                                    std::span<const int32_t> width_buckets, int32_t loop_depth,
-                                    int32_t cd_mode) {
-    finish_pending_tail();
-    if (!use_graphs_) return;
-    std::vector<int32_t> bs;
-    if (batch_buckets.empty()) {
-        for (const int32_t b : kDefaultBatchBuckets) {
-            if (b <= max_running_) bs.push_back(b);
-        }
-        if (bs.empty() || bs.back() != max_running_) bs.push_back(max_running_);
-    } else {
-        for (const int32_t b : batch_buckets) {
-            if (b >= 1 && b <= max_running_) bs.push_back(b);
-        }
-    }
-    std::vector<int32_t> ts;
-    if (width_buckets.empty()) {
-        if (rt_.has_dflash()) {
-            ts = {1, 4, 8};
-        } else {
-            ts = {1};
-        }
-    } else {
-        ts.assign(width_buckets.begin(), width_buckets.end());
-    }
-
-    const ResolvedLoopParameters def_lp = rt_.default_loop_params();
-    const int32_t eff_depth             = (loop_depth > 0) ? loop_depth : def_lp.depth;
-    const int32_t eff_cd =
-        (eff_depth < 2) ? 0 : (cd_mode >= 0 ? cd_mode : cd_mode_for(def_lp));
-
-    cudaStream_t s   = rt_.stream();
-    const bool df_en = rt_.has_dflash();
-    for (const int32_t B : bs) {
-        std::vector<int32_t> b_ts = ts;
-        if (width_buckets.empty() && df_en) {
-            if (const BatchSpecRule* rule = spec_rule_for(B)) {
-                b_ts.clear();
-                b_ts.push_back(1);
-                for (int32_t t = std::max<int32_t>(2, rule->kmin + 1); t <= rule->kmax + 1; ++t) {
-                    b_ts.push_back(t);
-                }
-            }
-        }
-        for (const int32_t T : b_ts) {
-            if (T < 1 || T > kStepMaxTokens) continue;
-            if (T > 1 && !df_en) continue;
-            (void)get_or_capture_graph(B, T, df_en ? 1 : 0, eff_depth, eff_cd, s);
-        }
-    }
-    if (spec_tree_enabled() && rt_.has_dflash() && eff_depth <= 1) {
         for (const int32_t M : {3, 4, 5, 6, 7, 8, 10, 12, 16}) {
             if (M < spec_tree_min_m_ || M > spec_tree_max_m_) continue;
             const TreeGraphKey tkey{M, 1};

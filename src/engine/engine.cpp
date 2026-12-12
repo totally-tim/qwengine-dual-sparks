@@ -942,14 +942,7 @@ void Engine::Impl::start_runtime() {
             const bool warmup_batch = (wb_env == nullptr || wb_env[0] == '\0' || std::atoi(wb_env) != 0);
             const char* wt8_env = std::getenv("QWENGINE_WARMUP_T8");
             const bool warmup_t8 = (wt8_env != nullptr && wt8_env[0] != '\0' && std::atoi(wt8_env) != 0);
-            std::vector<std::int32_t> hot_b;
-            if (warmup_batch) {
-                constexpr std::int32_t kHotB[] = {2, 4, 6, 8, 12, 16, 24};
-                for (const std::int32_t b : kHotB) {
-                    if (b <= ro.max_running) hot_b.push_back(b);
-                }
-            }
-            const auto pairs = batch_runner_->recommended_warmup_pairs(hot_b, warmup_t8);
+            const auto pairs = batch_runner_->recommended_warmup_pairs(warmup_batch, warmup_t8);
             if (!rt_->has_loop()) {
                 batch_runner_->warmup_graph_pairs(pairs);
             } else {

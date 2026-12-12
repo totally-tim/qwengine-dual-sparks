@@ -1,7 +1,7 @@
 #pragma once
 
-// Continuous-batching multi-sequence decode/verify runner with CUDA-graph bucket caching
-// (B in {1, 2, 4, 8, 12, 16, 24, 32} x T_per_seq in {1, 4, 8}), TP=2 col-parallel Top-K exchange,
+// Continuous-batching multi-sequence decode/verify runner with CUDA graphs,
+// TP=2 col-parallel Top-K exchange,
 // per-slot penalty counts, and batched DFlash2 block-diffusion speculative decoding.
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -116,7 +116,7 @@ public:
                                    cudaStream_t s = nullptr);
 
     // Runs one continuous-batching decode/verify step for `entries` (1 <= B <= max_running).
-    // Automatically pads B up to the next captured CUDA-graph bucket in {1,2,4,6,8,12,16,24,32},
+    // Uses the active batch size at TP=2 and padded batches on a single GPU,
     // selects causal confidence-adaptive verify width T when enabled, runs TP=2 col-parallel
     // Top-K exchange + exact verification + batched GDN/PLE fold + batched DFlash2, and returns
     // one BatchDecodeOutput per entry. When `defer_tail` is true and pipelining is enabled, returns
@@ -124,18 +124,13 @@ public:
     std::vector<BatchDecodeOutput> step(std::span<const BatchDecodeEntry> entries,
                                         bool defer_tail = false);
 
-    // Pre-captures CUDA graphs for the specified (or default) batch x width buckets.
-    void warmup_graphs(std::span<const int32_t> batch_buckets = {},
-                       std::span<const int32_t> width_buckets = {},
-                       int32_t loop_depth = 0, int32_t cd_mode = -1);
-
     // Pre-captures CUDA graphs for exact (B, T) bucket pairs.
     void warmup_graph_pairs(std::span<const std::pair<int32_t, int32_t>> pairs,
                             int32_t loop_depth = 0, int32_t cd_mode = -1);
 
-    // Returns the active (B, T) graph pairs to pre-warm for `hot_b` under current SPEC_CONF rules.
+    // Derive hot graph pairs from the batch policy and confidence rules.
     [[nodiscard]] std::vector<std::pair<int32_t, int32_t>> recommended_warmup_pairs(
-        std::span<const int32_t> hot_b, bool warmup_t8 = false) const;
+        bool warmup_batch, bool warmup_t8) const;
 
     void reset_graphs();
 
