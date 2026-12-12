@@ -737,7 +737,7 @@ std::span<const std::byte> ModelRuntime::prefill_paged_chunk(
     io.block_table    = state_->block_table_slot(active_slot);
     io.cold_start     = cold_start;
     io.capture_dflash = do_dflash;
-    io.cache_only     = !compute_last_logits;
+    io.output         = compute_last_logits ? PrefillOutput::FinalRows : PrefillOutput::Cache;
     io.near_done      = use_async ? prefill_near_done_ : nullptr;
     if (loop != nullptr && loop->depth > 0) {
         const ResolvedLoopParameters nl = loop->normalized();
@@ -873,11 +873,11 @@ std::span<const std::byte> ModelRuntime::prefill_paged_chunk(
     return activation;
 }
 
-void ModelRuntime::prefill_packed_batch(
+std::span<const std::byte> ModelRuntime::prefill_packed_batch(
     std::span<const PackedPrefillRequest> reqs, std::span<int32_t> first_tokens_out,
     const std::function<void(std::span<const int32_t>)>& on_first_tokens,
     bool sync_after_dflash) {
-    if (reqs.empty()) return;
+    if (reqs.empty()) return {};
     const int32_t K = static_cast<int32_t>(reqs.size());
     if (K > kMaxPackedPrefillSeqs) {
         throw std::invalid_argument("prefill_packed_batch: batch exceeds 32 sequences");
@@ -1000,11 +1000,10 @@ void ModelRuntime::prefill_packed_batch(
     pio.loop_cd_omega     = batch_loop.cd_omega;
     pio.loop_cd_ref_first = batch_loop.cd_ref_first ? 1 : 0;
 
-    forward_->packed_prefill(pio, stream_);
+    const auto activation = forward_->packed_prefill(pio, gather_tbl, stream_);
 
     step_scatter_ple_history(state_->ple_history_dev(), ple_hist_tbl, stream_);
     if (gather_tbl.num_rows > 0) {
-        step_gather_rows_f32(w.X, gather_tbl, dims::kStreamHidden, w.X_mtp, stream_);
         sample_packed_rows(reqs, std::span(final_rows).first(gather_tbl.num_rows), first_tokens_out);
     } else {
         CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -1022,6 +1021,7 @@ void ModelRuntime::prefill_packed_batch(
             async_tail_pending_ = true;
         }
     }
+    return activation;
 }
 
 // A batch can include checkpoint boundaries and prompt ends. Run the head,

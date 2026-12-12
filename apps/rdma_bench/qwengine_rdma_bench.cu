@@ -227,38 +227,46 @@ void verify_allreduce_size(RdmaTransport& transport,
 }
 
 void verify_partitioned_mix(RdmaTransport& transport, cudaStream_t stream) {
-    constexpr std::uint32_t width = 256 * kHiddenDim * sizeof(__nv_bfloat16);
+    constexpr std::uint32_t row = kHiddenDim * sizeof(__nv_bfloat16);
+    constexpr std::uint32_t width = 256 * row;
     const auto h = transport.device_handle();
     const auto rank = static_cast<std::uint32_t>(transport.rank());
-    // Simulate the two halves of a prefill collective. Preserve the peer's
-    // partials except for a stripe-specific marker written by their owner.
-    for (std::uint32_t n : {1u, 2u, 4u}) {
+    // Each owner echoes the other rank's partial, replacing only the first
+    // cache line. Exercise uneven ownership and both full and short tails.
+    for (std::uint32_t rows : {512u, 513u, 703u, 768u, 792u, 1024u, 1025u,
+                               1344u, 1792u, 2047u, 2048u, 3585u, 3897u, 4096u}) {
+        const auto n = (rows + 255u) / 256u;
+        const auto local = rank * (n / 2);
+        const auto peer = (1u - rank) * (n / 2);
+        const auto owned = rank ? n - local : n / 2;
+        const auto sent = n - owned;
+        const auto size = [=](unsigned i) { return std::min(width, rows * row - i * width); };
         for (auto slot : {kSmallSlots, kSmallSlots + 1u}) {
             const auto base = slot == kSmallSlots ? 96u : 112u;
-            const auto local = rank * n;
-            const auto peer = (1u - rank) * n;
             auto* tx = h.tx_buf_as<std::uint8_t>(slot);
-            std::vector<std::uint8_t> got(2u * n * width);
-            const auto partial = [=](unsigned r) { return 64u + 2u * n + r; };
+            std::vector<std::uint8_t> got(rows * row);
+            const auto partial = [=](unsigned r) { return 64u + n + r; };
             BENCH_CUDA_CHECK(cudaMemsetAsync(tx, partial(rank), got.size(), stream));
-            launch_tp2_signal_stripes_range(stream, h, slot, peer * width, n, width, width, base);
-            for (std::uint32_t i = 0; i < n; ++i) {
+            launch_tp2_signal_stripes_range(stream, h, slot, peer * width, sent, width,
+                                             size(peer + sent - 1), base);
+            for (std::uint32_t i = 0; i < owned; ++i) {
                 const auto at = (local + i) * width;
-                launch_tp2_receive_mix(stream, h, slot, at, {base + i, n - 1u, width});
+                const auto bytes = size(local + i);
+                launch_tp2_receive_mix(stream, h, slot, at, {base + i, sent - 1u, bytes});
                 BENCH_CUDA_CHECK(cudaMemsetAsync(tx + at, local + i + 1u, 64, stream));
-                launch_tp2_signal_stripes_range(stream, h, slot, at, 1, width, width, base + n + i);
+                launch_tp2_signal_stripes_range(stream, h, slot, at, 1, bytes, bytes, base + sent + i);
             }
-            for (std::uint32_t i = 0; i < n; ++i) {
+            for (std::uint32_t i = 0; i < sent; ++i) {
                 launch_tp2_receive_mix(stream, h, slot, (peer + i) * width,
-                                       {base + n + i, n - 1u - i, width});
+                                       {base + owned + i, sent - 1u - i, size(peer + i)});
             }
             BENCH_CUDA_CHECK(cudaStreamSynchronize(stream));
             BENCH_CUDA_CHECK(cudaMemcpy(got.data(), tx, got.size(), cudaMemcpyDeviceToHost));
-            for (std::uint32_t i = 0; i < 2 * n; ++i) {
+            for (std::uint32_t i = 0; i < n; ++i) {
                 const auto start = got.begin() + i * width;
-                const auto value = partial(i < n ? 1u : 0u);
+                const auto value = partial(i < n / 2 ? 1u : 0u);
                 if (!std::all_of(start, start + 64, [=](auto b) { return b == i + 1u; }) ||
-                    !std::all_of(start + 64, start + width, [=](auto b) { return b == value; })) {
+                    !std::all_of(start + 64, start + size(i), [=](auto b) { return b == value; })) {
                     throw std::runtime_error("partitioned mix mismatch at stripe " + std::to_string(i));
                 }
             }

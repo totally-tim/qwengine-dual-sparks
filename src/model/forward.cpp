@@ -83,28 +83,38 @@ std::uint32_t tp2_large_trailer_base(std::uint32_t slot) noexcept {
 
 constexpr std::uint32_t kMixRowBytes = dims::kHidden * sizeof(__nv_bfloat16);
 
-// Both producers fill the same two halves. When each rank owns half the
-// residuals, send the peer's partials first, then compute the local partials
-// while they are in flight. Otherwise send every stripe in logical order.
+// Both ranks must keep the original GEMM row shapes, including a possible
+// third, short batch. Send the peer's partials first. With an odd number
+// of stripes rank 1 owns the extra one.
+int32_t prefill_split(int32_t T, int32_t stripe_T) {
+    return ((T + stripe_T - 1) / stripe_T / 2) * stripe_T;
+}
+
+std::uint32_t publish_stripes(const comm::DeviceCommHandle& h, std::uint32_t slot,
+                              int32_t off, int32_t len, int32_t stripe_T,
+                              std::uint32_t trailer, cudaStream_t s) {
+    const auto count = (len + stripe_T - 1) / stripe_T;
+    const auto last  = len - (count - 1) * stripe_T;
+    comm::launch_tp2_signal_stripes_range(s, h, slot, off * kMixRowBytes, count,
+                                          stripe_T * kMixRowBytes, last * kMixRowBytes, trailer);
+    return trailer + count;
+}
+
 template <class Produce>
 void produce_stripes(const comm::DeviceCommHandle& h, std::uint32_t slot, int32_t T,
                      int32_t stripe_T, bool partitioned, int32_t rank, cudaStream_t s,
                      Produce produce) {
-    const auto stripes = (T + stripe_T - 1) / stripe_T;
-    const auto half_T  = std::max(1, stripes / 2) * stripe_T;
-    auto trailer       = tp2_large_trailer_base(slot);
-    for (int32_t batch = 0; batch < T; batch += half_T) {
-        const auto off = partitioned && rank == 0 ? half_T - batch : batch;
-        const auto len = std::min(half_T, T - off);
+    const auto batch = std::max(stripe_T, prefill_split(T, stripe_T));
+    auto trailer     = tp2_large_trailer_base(slot);
+    const bool defer_first = partitioned && rank == 0;
+    for (int32_t off = defer_first ? batch : 0; off < T; off += batch) {
+        const auto len = std::min(batch, T - off);
         produce(off, len);
-        if (partitioned && batch != 0) break;
+        if (partitioned && rank == 1 && off != 0) continue;
 
-        const auto count = (len + stripe_T - 1) / stripe_T;
-        const auto last  = len - (count - 1) * stripe_T;
-        comm::launch_tp2_signal_stripes_range(s, h, slot, off * kMixRowBytes, count,
-                                              stripe_T * kMixRowBytes, last * kMixRowBytes, trailer);
-        trailer += count;
+        trailer = publish_stripes(h, slot, off, len, stripe_T, trailer, s);
     }
+    if (defer_first) produce(0, batch);
 }
 
 struct ResolvedStepLoop {
@@ -215,12 +225,11 @@ bool Forward::can_pipe_tp2_ar_gr(int32_t T, Pass pass, std::uint32_t slot,
 }
 
 bool Forward::partition_residuals(const StepIo& io, int32_t layer) const {
-    // All sublayers have the same GR geometry. PLE needs every residual row,
-    // so the first split happens after its read. The final QSA consumes only
-    // the reconstructed mix. No caller can observe a partial residual.
+    // PLE reads every residual at entry. Later layers consume only the
+    // reconstructed mix, except for the rows passed to the final mixer.
     static_assert(dims::is_qsa_layer(dims::kLayers - 1));
-    if (!io.cache_only || layer < dims::kPleLayer || ctx_.ablation ||
-        (io.T != 512 && io.T != 1024 && io.T != 2048)) return false;
+    if (io.output == PrefillOutput::All || layer < dims::kPleLayer || ctx_.ablation ||
+        io.T > 4096) return false;
     return can_pipe_tp2_ar_gr(io.T, io.pass, tp2_ar_slot(layer, true, io.T),
                                &ctx_.weights->layer(layer).mlp_gr, false);
 }
@@ -237,9 +246,13 @@ void Forward::tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_
                                      bool ablate, cudaStream_t s, bool partitioned) {
     const auto h                      = ctx_.comm->device_handle();
     const std::uint32_t trailer_base  = tp2_large_trailer_base(slot);
-    const int32_t rows = partitioned ? T / 2 : T;
-    const int32_t local = partitioned ? ctx_.tp_rank * rows : 0;
-    const auto num_stripes = static_cast<std::uint32_t>((rows + stripe_T - 1) / stripe_T);
+    const auto split = prefill_split(T, stripe_T);
+    const int32_t local = partitioned && ctx_.tp_rank == 1 ? split : 0;
+    const auto total = static_cast<std::uint32_t>((T + stripe_T - 1) / stripe_T);
+    const auto num_stripes = partitioned ? (local ? total - total / 2 : total / 2) : total;
+    // The local sequence clock counts outgoing stripes. We first sent
+    // partials for the peer's rows, then send one mix per local stripe.
+    const auto sent = partitioned ? total - num_stripes : total;
     if (partitioned && !pipe_gr) throw std::logic_error("partitioned prefill requires pipelined GR");
     Workspace& ws                     = *ctx_.ws;
     const bool fuse_norm = (T > k::kGrNormDownMaxTokens) && (next_gr != nullptr) && !ablate;
@@ -251,7 +264,7 @@ void Forward::tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_
         const std::uint32_t stripe_bytes = static_cast<std::uint32_t>(t_len) * kMixRowBytes;
         // Each mixed stripe publishes one extra sequence number, so the
         // distance back to its corresponding peer partial stays constant.
-        const auto back = num_stripes - 1u - (partitioned ? 0u : si);
+        const auto back = sent - 1u - (partitioned ? 0u : si);
         const comm::StripeWaitParams wp{trailer_base + si, back, stripe_bytes};
 
         const float* inj_s = ws.inj + std::size_t(t_off) * dims::kStreams;
@@ -304,7 +317,7 @@ void Forward::tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_
             if (partitioned) {
                 comm::launch_tp2_signal_stripes_range(
                     s, h, slot, t_off * kMixRowBytes, 1, stripe_bytes, stripe_bytes,
-                    trailer_base + num_stripes + si);
+                    trailer_base + sent + si);
             }
         } else if (fuse_norm) {
             comm::GrNormNextQuantParams np{};
@@ -320,11 +333,12 @@ void Forward::tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_
     }
 
     if (partitioned) {
-        for (std::uint32_t si = 0; si < num_stripes; ++si) {
-            const auto off = (rows - local + si * stripe_T) * kMixRowBytes;
+        for (std::uint32_t si = 0; si < sent; ++si) {
+            const auto off = split - local + static_cast<int32_t>(si) * stripe_T;
+            const auto len = std::min(stripe_T, T - off);
             const comm::StripeWaitParams wait{trailer_base + num_stripes + si,
-                                               num_stripes - 1u - si, stripe_T * kMixRowBytes};
-            comm::launch_tp2_receive_mix(s, h, slot, off, wait);
+                                               sent - 1u - si, len * kMixRowBytes};
+            comm::launch_tp2_receive_mix(s, h, slot, off * kMixRowBytes, wait);
         }
     }
 }
@@ -806,9 +820,11 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                            nullptr, nullptr, ws.moe_prefill, s, nullptr, tx_ptr,
                            overlap_shared ? bg_join_ : nullptr);
             const auto stripe_T    = effective_prefill_stripe_t(T);
-            const bool partitioned = partition_residuals(io, l);
-            produce_stripes(h, slot, T, stripe_T, partitioned, ctx_.tp_rank, s,
-                            [](int32_t, int32_t) {});
+            const bool partitioned = next_attn_gr && partition_residuals(io, l);
+            const auto split = prefill_split(T, stripe_T);
+            const auto first = partitioned && ctx_.tp_rank == 0 ? split : 0;
+            const auto last  = partitioned && ctx_.tp_rank == 1 ? split : T;
+            publish_stripes(h, slot, first, last - first, stripe_T, tp2_large_trailer_base(slot), s);
             const bool pipe_next = can_pipe_tp2_ar_gr(T, io.pass, slot, next_attn_gr, ablate_mlp);
             tp2_consume_ar_stripes(slot, target_X, T, stripe_T, next_attn_gr, pipe_next, ablate_mlp,
                                    s, partitioned);
@@ -905,7 +921,7 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
     if (L.qsa) {
         // A non-final prompt chunk needs the last layer's index and KV writes.
         // Its attention output and MoE have no consumers after the final tap.
-        const bool cache_only = io.cache_only && l == dims::kLayers - 1;
+        const bool cache_only = io.output == PrefillOutput::Cache && l == dims::kLayers - 1;
         qsa(L.attn, ctx_.state->qsa_cache_index(l, loop_pass), l, ws.X, io, s, next_mlp_gr,
             cache_only);
         if (cache_only) return;
@@ -953,8 +969,9 @@ std::span<const std::byte> Forward::all_layers(
     StepIo io = input;
     const ResolvedStepLoop rl = resolve_step_loop(
         ctx_.loop, io.loop_depth, io.loop_cd_omega, io.loop_cd_ref_first, io.loop_cd_omega_dev);
-    io.cache_only = io.cache_only && io.pass == Pass::Prefill && rl.passes == 1 &&
-                    !after_layer && !gr_read_hook_ && !proj_in_hook_;
+    if (io.pass != Pass::Prefill || rl.passes != 1 || after_layer || gr_read_hook_ || proj_in_hook_) {
+        io.output = PrefillOutput::All;
+    }
     bool have_attn_norm = false;
     bool have_attn_read = false;
 
@@ -986,10 +1003,7 @@ std::span<const std::byte> Forward::all_layers(
             run_layer(l, /*loop_pass=*/0, /*capture_dflash=*/io.capture_dflash,
                       /*allow_fuse_next=*/true, /*emit_after=*/true);
         }
-        if (io.cache_only) {
-            const auto* mix = mix_input(io, dims::kLayers - 1, /*mlp=*/false);
-            return std::as_bytes(std::span(mix, std::size_t(io.T) * dims::kHidden));
-        }
+        if (io.output != PrefillOutput::All) return prefill_result(io, nullptr, s);
         return residual;
     }
 
@@ -1304,8 +1318,47 @@ void Forward::batched_step(const BatchStepIo& bio, cudaStream_t s) {
     lm_head(ws.mix, M, ws.logits, s);
 }
 
-void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
-    if (pio.num_seqs <= 0 || pio.M_total <= 0) return;
+std::span<const std::byte> Forward::prefill_result(const StepIo& io,
+                                                   const PackedRowGatherTable* rows,
+                                                   cudaStream_t s) {
+    auto& ws = *ctx_.ws;
+    if (io.output == PrefillOutput::Cache) {
+        const auto* mix = mix_input(io, dims::kLayers - 1, /*mlp=*/false);
+        return std::as_bytes(std::span(mix, std::size_t(io.T) * dims::kHidden));
+    }
+    constexpr int32_t cols = dims::kStreamHidden;
+    const int32_t last = io.T - 1;
+    const auto count = rows ? rows->num_rows : 1;
+    if (rows && count) step_gather_rows_f32(ws.X, *rows, cols, ws.X_mtp, s);
+    if (io.output == PrefillOutput::All) {
+        return std::as_bytes(std::span(ws.X, std::size_t(io.T) * cols));
+    }
+
+    // Only the owner has a valid final residual. Exchange at most 32
+    // gathered FP32 rows, preserving the original final mixer and head.
+    float* out = rows ? ws.X_mtp : ws.X + std::size_t(last) * cols;
+    if (partition_residuals(io, dims::kLayers - 1)) {
+        const auto split = prefill_split(io.T, effective_prefill_stripe_t(io.T));
+        const auto* ids = rows ? rows->row_indices : &last;
+        const auto cut = std::lower_bound(ids, ids + count, split) - ids;
+        const auto begin = ctx_.tp_rank ? 0 : cut;
+        const auto end = ctx_.tp_rank ? cut : count;
+        static_assert(dims::kVocab / 2 >= cols);
+        static_assert(kMaxBatchSeqs * cols * sizeof(float) <= comm::kSmallSlotBytes);
+        comm::launch_tp2_exchange_bytes(s, ctx_.comm->device_handle(), 88u, out, ws.logits,
+                                        std::size_t(count) * cols * sizeof(float));
+        if (begin < end) {
+            check(cudaMemcpyAsync(out + begin * cols, ws.logits + begin * cols,
+                                  (end - begin) * cols * sizeof(float), cudaMemcpyDeviceToDevice, s),
+                  "gather peer final residuals");
+        }
+    }
+    return std::as_bytes(std::span(out, std::size_t(count) * cols));
+}
+
+std::span<const std::byte> Forward::packed_prefill(
+    const PackedPrefillIo& pio, const PackedRowGatherTable& rows, cudaStream_t s) {
+    if (pio.num_seqs <= 0 || pio.M_total <= 0) return {};
     Workspace& ws    = *ctx_.ws;
     ModelState& st   = *ctx_.state;
     const int32_t M  = pio.M_total;
@@ -1346,6 +1399,10 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
     const ResolvedStepLoop rl = resolve_step_loop(
         ctx_.loop, pio.loop_depth, pio.loop_cd_omega, pio.loop_cd_ref_first, nullptr);
 
+    if (rl.passes == 1 && !gr_read_hook_ && !proj_in_hook_) {
+        moe_io.output = rows.num_rows ? PrefillOutput::FinalRows : PrefillOutput::Cache;
+    }
+
     bool have_attn_norm = false;
     bool have_attn_read = false;
 
@@ -1357,8 +1414,8 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             if (ctx_.ple_device_table.data != nullptr) {
                 k::ple_gather_dequant_packed(ctx_.ple_device_table, pio.tokens, ple_tbl, ws.E, s);
             } else {
-                const uint8_t* rows = pio.ple_rows ? pio.ple_rows : ctx_.ple_rows;
-                k::ple_dequant(rows, M, ctx_.ple_weight_scale, ws.E, s);
+                const uint8_t* ple_rows = pio.ple_rows ? pio.ple_rows : ctx_.ple_rows;
+                k::ple_dequant(ple_rows, M, ctx_.ple_weight_scale, ws.E, s);
                 if (pio.ple_done) check(cudaEventRecord(pio.ple_done, s), "packed ple_done record");
             }
             dense(ws.E, M, pw.key, k::linear_store_bf16(ws.K), s);
@@ -1373,10 +1430,11 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             gr_read(L.attn_gr, ws.X, M, s, /*skip_norm=*/have_attn_norm);
         }
 
+        const auto* mix = mix_input(moe_io, l, false);
         if (capture_dflash) {
             const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
             if (tap_slot >= 0) {
-                k::dflash_capture_tap(ws.mix, M, /*row_offset=*/0, tap_slot, ws.dflash_feat, s);
+                k::dflash_capture_tap(mix, M, /*row_offset=*/0, tap_slot, ws.dflash_feat, s);
             }
         }
 
@@ -1388,13 +1446,14 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
             const QsaWeights& qw    = L.attn;
             const int32_t cache     = st.qsa_cache_index(l, loop_pass);
             const QsaLayerState& qs = st.qsa(cache);
-            dense(ws.mix, M, qw.qkv, k::linear_store_bf16(ws.qkv), s);
-            dense(ws.mix, M, qw.idx_qk, k::linear_store_bf16(ws.idx), s);
+            dense(mix, M, qw.qkv, k::linear_store_bf16(ws.qkv), s);
+            dense(mix, M, qw.idx_qk, k::linear_store_bf16(ws.idx), s);
             k::qsa_qk_norm_rope_kv_append_packed(qs.kv, ws.qkv, qw.q_norm.data, qw.k_norm.data,
                                                  pio.positions, qsa_tbl, ws.q, ws.k, s);
             k::indexer_prepare_packed(ws.idx, pio.positions, qsa_tbl, qw.idx_q_norm.data,
                                       qw.idx_k_norm.data, st.indexer_rings(cache), qs.block_keys,
                                       ws.q_idx, s);
+            if (moe_io.output == PrefillOutput::Cache && l == dims::kLayers - 1) return;
             if (!all_qsa_dense) {
                 for (int32_t si = 0; si < pio.num_seqs; ++si) {
                     const auto& seq = pio.seqs[si];
@@ -1417,13 +1476,14 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
                 dense(ws.attn, M, qw.o, k::linear_gr_write(ws.X, ws.inj), s);
             } else {
                 tp2_prefill_attn_proj_and_ar(attn_slot, ws.attn, qw.o, ws.X, M, Pass::Prefill,
-                                             next_mlp_gr, /*ablate=*/false, s);
+                                             next_mlp_gr, /*ablate=*/false, s,
+                                             partition_residuals(moe_io, l));
             }
         } else {
             const GdnWeights& gw = L.gdn;
             const int32_t gi     = dims::gdn_index(l);
-            dense(ws.mix, M, gw.qkvz, k::linear_store_bf16(ws.qkvz), s);
-            dense(ws.mix, M, gw.ab, k::linear_store_f32(ws.ab), s);
+            dense(mix, M, gw.qkvz, k::linear_store_bf16(ws.qkvz), s);
+            dense(mix, M, gw.ab, k::linear_store_f32(ws.ab), s);
             k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, M, s, tp);
             k::gdn_conv_prefill_packed(ws.qkvz, gw.conv.data, st.gdn_pool(loop_pass), gi, gdn_tbl,
                                        ws.conv_out, s);
@@ -1434,7 +1494,8 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
                 dense(ws.normed, M, gw.out, k::linear_gr_write(ws.X, ws.inj), s);
             } else {
                 tp2_prefill_attn_proj_and_ar(attn_slot, ws.normed, gw.out, ws.X, M, Pass::Prefill,
-                                             next_mlp_gr, /*ablate=*/false, s);
+                                             next_mlp_gr, /*ablate=*/false, s,
+                                             partition_residuals(moe_io, l));
             }
         }
 
@@ -1462,7 +1523,7 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
         for (int32_t l = 0; l < dims::kLayers; ++l) {
             run_packed_layer(l, /*loop_pass=*/0, do_capture_dflash, /*allow_fuse_next=*/true);
         }
-        return;
+        return prefill_result(moe_io, &rows, s);
     }
 
     const LoopWeights& lw     = *ctx_.loop;
@@ -1521,6 +1582,7 @@ void Forward::packed_prefill(const PackedPrefillIo& pio, cudaStream_t s) {
         run_packed_layer(l, /*loop_pass=*/0, do_capture_dflash,
                          /*allow_fuse_next=*/(l + 1 < dims::kLayers));
     }
+    return prefill_result(moe_io, &rows, s);
 }
 
 void Forward::packed_dflash_context_materialize(const PackedPrefillIo& pio, cudaStream_t s) {

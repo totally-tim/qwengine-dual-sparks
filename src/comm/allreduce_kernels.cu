@@ -524,15 +524,15 @@ __global__ void tp1_bf16_add_scale_kernel(const __nv_bfloat16* __restrict__ in,
 }
 
 // ---------------------------------------------------------------------------
-// TopKPair exchange kernels (8 bytes per TopKPair).
+// Exchange 64-bit words.
 // ---------------------------------------------------------------------------
-__global__ void tp2_exchange_topk_fused_cta_kernel(DeviceCommHandle handle,
-                                                   std::uint32_t slot,
-                                                   const TopKPair* __restrict__ local_topk,
-                                                   TopKPair* __restrict__ peer_topk,
-                                                   std::size_t count,
-                                                   bool direct_tx,
-                                                   bool direct_rx) {
+__global__ void tp2_exchange_fused_cta_kernel(DeviceCommHandle handle,
+                                              std::uint32_t slot,
+                                              const std::uint64_t* __restrict__ src,
+                                              std::uint64_t* __restrict__ dst,
+                                              std::size_t count,
+                                              bool direct_tx,
+                                              bool direct_rx) {
     const int tid      = threadIdx.x;
     const int nthreads = blockDim.x;
 
@@ -540,19 +540,17 @@ __global__ void tp2_exchange_topk_fused_cta_kernel(DeviceCommHandle handle,
     auto* rx = handle.rx_buf_as<const std::uint64_t>(slot);
 
     if (!direct_tx) {
-        const auto* src = reinterpret_cast<const std::uint64_t*>(local_topk);
         for (std::size_t i = tid; i < count; i += nthreads) { tx[i] = src[i]; }
         __threadfence_system();
         __syncthreads();
     }
 
     if (tid == 0) {
-        signal_and_wait_device(handle, slot, static_cast<std::uint32_t>(count * sizeof(TopKPair)));
+        signal_and_wait_device(handle, slot, static_cast<std::uint32_t>(count * sizeof(std::uint64_t)));
     }
     __syncthreads();
 
     if (!direct_rx) {
-        auto* dst = reinterpret_cast<std::uint64_t*>(peer_topk);
         for (std::size_t i = tid; i < count; i += nthreads) { dst[i] = ld_cv_u64(rx + i); }
     }
 }
@@ -1159,38 +1157,40 @@ void launch_tp2_allreduce_bf16_add_scale(cudaStream_t stream,
     }
 }
 
-void launch_tp2_exchange_topk(cudaStream_t stream,
-                              const DeviceCommHandle& handle,
-                              std::uint32_t slot,
-                              const TopKPair* local_topk,
-                              TopKPair* peer_topk,
-                              int T,
-                              int K) {
-    if (T <= 0 || K <= 0 || handle.world_size <= 1) { return; }
-
-    const std::size_t count = static_cast<std::size_t>(T) * static_cast<std::size_t>(K);
-    const std::size_t bytes = collective_bytes(count, sizeof(TopKPair));
-    validate_launch(handle, slot, bytes, peer_topk);
-
-    const bool direct_tx = (static_cast<const void*>(local_topk) == handle.tx_buf(slot));
-    const bool direct_rx = (static_cast<const void*>(peer_topk) == handle.rx_buf(slot));
+void launch_tp2_exchange_bytes(cudaStream_t stream,
+                               const DeviceCommHandle& handle,
+                               std::uint32_t slot,
+                               const void* local,
+                               void* peer,
+                               std::size_t bytes) {
+    if (bytes == 0 || handle.world_size <= 1) return;
+    if (!local || !peer || (bytes | reinterpret_cast<std::uintptr_t>(local) |
+                           reinterpret_cast<std::uintptr_t>(peer)) % sizeof(std::uint64_t)) {
+        throw std::invalid_argument("TP=2 exchange requires 8-byte aligned buffers and size");
+    }
+    validate_launch(handle, slot, bytes, peer);
+    const auto count     = bytes / sizeof(std::uint64_t);
+    const auto* src      = static_cast<const std::uint64_t*>(local);
+    auto* dst            = static_cast<std::uint64_t*>(peer);
+    const bool direct_tx = local == handle.tx_buf(slot);
+    const bool direct_rx = peer == handle.rx_buf(slot);
 
     if (bytes <= kFusedSingleCtaMaxBytes) {
-        tp2_exchange_topk_fused_cta_kernel<<<1, kBulkThreads, 0, stream>>>(
-            handle, slot, local_topk, peer_topk, count, direct_tx, direct_rx);
+        tp2_exchange_fused_cta_kernel<<<1, kBulkThreads, 0, stream>>>(
+            handle, slot, src, dst, count, direct_tx, direct_rx);
     } else {
         auto* tx       = handle.tx_buf_as<std::uint64_t>(slot);
         auto* rx       = handle.rx_buf_as<const std::uint64_t>(slot);
         const int grid = bulk_grid_size(count);
         if (!direct_tx) {
             tp2_copy_u64_to_tx_kernel<<<grid, kBulkThreads, 0, stream>>>(
-                reinterpret_cast<const std::uint64_t*>(local_topk), tx, count);
+                src, tx, count);
         }
         tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(
             handle, slot, static_cast<std::uint32_t>(bytes));
         if (!direct_rx) {
             tp2_copy_rx_u64_cv_kernel<<<grid, kBulkThreads, 0, stream>>>(
-                rx, reinterpret_cast<std::uint64_t*>(peer_topk), count);
+                rx, dst, count);
         }
     }
 }

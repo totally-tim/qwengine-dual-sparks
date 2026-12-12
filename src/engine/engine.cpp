@@ -1483,8 +1483,8 @@ double Engine::Impl::execute_step_plan(
                 on_batch_first_tokens(adjusted);
             };
         }
-        rt_->prefill_packed_batch(preqs, sampled_first, on_packed_first,
-                                  /*sync_after_dflash=*/false);
+        const auto activation = rt_->prefill_packed_batch(
+            preqs, sampled_first, on_packed_first, /*sync_after_dflash=*/false);
         for (const auto& pf : plan.prefill_batch) {
             batch_runner_->note_slot_tokens(pf.active_slot, pf.tokens);
             append_slot_lookup_tokens(pf.active_slot, pf.tokens);
@@ -1522,10 +1522,7 @@ double Engine::Impl::execute_step_plan(
             d.step_id  = plan.step_id;
             d.slot     = static_cast<std::int32_t>(plan.prefill_batch.size());
             d.T        = total_batch_tokens;
-            d.h_activation = tp2_fnv1a64_dev(
-                rt_->ws().X,
-                static_cast<std::size_t>(total_batch_tokens) * dims::kStreamHidden * sizeof(float),
-                s);
+            d.h_activation = tp2_fnv1a64_dev(activation.data(), activation.size_bytes(), s);
             d.h_vision = tp2_fnv1a64(sampled_first.data(),
                                      sampled_first.size() * sizeof(std::int32_t));
             std::uint64_t hd = 14695981039346656037ULL;

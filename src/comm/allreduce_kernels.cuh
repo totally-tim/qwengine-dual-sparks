@@ -37,15 +37,28 @@ void launch_tp2_allreduce_bf16_add_scale(cudaStream_t stream,
                                          float scale,
                                          std::size_t num_elems);
 
+// Copy both directions through one RDMA slot. Buffers and sizes must
+// be aligned to 8 bytes. The two ranks must agree on the byte count.
+void launch_tp2_exchange_bytes(cudaStream_t stream,
+                               const DeviceCommHandle& handle,
+                               std::uint32_t slot,
+                               const void* local,
+                               void* peer,
+                               std::size_t bytes);
+
 // TP=2 exchange of T * K TopKPair entries via RDMA so both ranks hold local_topk and peer_topk
 // in GPU memory. 100% CUDA-Graph-native. No-op when world_size <= 1 or T * K == 0.
-void launch_tp2_exchange_topk(cudaStream_t stream,
-                              const DeviceCommHandle& handle,
-                              std::uint32_t slot,
-                              const TopKPair* local_topk,
-                              TopKPair* peer_topk,
-                              int T,
-                              int K);
+inline void launch_tp2_exchange_topk(cudaStream_t stream,
+                                     const DeviceCommHandle& handle,
+                                     std::uint32_t slot,
+                                     const TopKPair* local_topk,
+                                     TopKPair* peer_topk,
+                                     int T,
+                                     int K) {
+    if (T <= 0 || K <= 0 || handle.world_size <= 1) return;
+    launch_tp2_exchange_bytes(stream, handle, slot, local_topk, peer_topk,
+                              collective_bytes(std::size_t(T) * K, sizeof(TopKPair)));
+}
 
 // Fused TP=2 BF16 AllReduce + 4-stream GR residual write:
 //   y[t, d] = float(tx[t, d]) + float(rx[t, d])

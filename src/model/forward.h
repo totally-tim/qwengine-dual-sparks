@@ -45,6 +45,12 @@ struct RuntimeAblation {
 
 enum class Pass : uint8_t { Prefill, Decode, Verify };
 
+struct PackedRowGatherTable;
+
+// Cache may discard the last residual once the layer caches are built.
+// FinalRows keeps only the last position of each completed request.
+enum class PrefillOutput : uint8_t { All, Cache, FinalRows };
+
 struct StepIo {
     int32_t T                      = 0;
     const int32_t* tokens          = nullptr;  // device [T]
@@ -71,7 +77,7 @@ struct StepIo {
     const int32_t* vision_chunk_pos     = nullptr;  // device [vision_count]
     int32_t vision_count                = 0;
     bool cold_start                     = false;    // Prefill at pos 0: skip reading zero GDN state
-    bool cache_only                     = false;    // prefill with no hidden states or logits consumed
+    PrefillOutput output                = PrefillOutput::All;
     bool capture_dflash                 = true;     // capture 5 target taps when DFlash2 is active
     cudaEvent_t near_done               = nullptr;  // optional event recorded near end of all_layers
     // Optional per-step loop override (0/-1/null => adapter default; loop_depth=1 => skip loop).
@@ -181,8 +187,8 @@ public:
     void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
                bool capture_dflash = true, bool skip_attn_gr_norm = false,
                const GrWeights* next_attn_gr = nullptr, bool skip_attn_gr_read = false);
-    // Last complete activation on this rank, for TP diagnostics. Cache-only chunks
-    // stop at the input of the last attention layer and may partition X by row.
+    // Last shared activation for TP diagnostics. Cache returns the final
+    // attention input. FinalRows returns the reassembled last residual.
     std::span<const std::byte> all_layers(
         const StepIo& io, cudaStream_t s, const std::function<void(int32_t)>& after_layer = {});
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
@@ -212,8 +218,10 @@ public:
     void batched_step(const BatchStepIo& bio, cudaStream_t s);
 
     // Packed multi-request short prefill across K text-only sequences (M_total = sum(T_k)).
-    // Runs one embed + one set of dense/MoE GEMMs + one set of TP=2 AllReduces across all K seqs.
-    void packed_prefill(const PackedPrefillIo& pio, cudaStream_t s);
+    // Final rows are sorted by position and gathered into ws.X_mtp in that order.
+    // Returns a device view of the complete activation for TP consistency checks.
+    std::span<const std::byte> packed_prefill(
+        const PackedPrefillIo& pio, const PackedRowGatherTable& rows, cudaStream_t s);
 
     // Packed DFlash2 context KV materialization across K variable-length sequences in pio.
     void packed_dflash_context_materialize(const PackedPrefillIo& pio, cudaStream_t s);
@@ -289,6 +297,8 @@ private:
     void join_aux(cudaStream_t s);
     bool can_pipe_tp2_ar_gr(int32_t T, Pass pass, std::uint32_t slot, const GrWeights* next_gr,
                             bool ablate) const;
+    std::span<const std::byte> prefill_result(const StepIo& io, const PackedRowGatherTable* rows,
+                                              cudaStream_t s);
     bool partition_residuals(const StepIo& io, int32_t layer) const;
     const __nv_bfloat16* mix_input(const StepIo& io, int32_t layer, bool mlp) const;
     void tp2_consume_ar_stripes(std::uint32_t slot, float* target_X, int32_t T, int32_t stripe_T,

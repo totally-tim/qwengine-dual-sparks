@@ -239,7 +239,7 @@ public:
     // samples first tokens only for rows that reached the end of their prompt
     // (invoking `on_first_tokens` as soon as host tokens arrive, before DFlash2 KV materialization),
     // advances device PLE history for every active slot, and materializes DFlash2 context KV.
-    void prefill_packed_batch(
+    std::span<const std::byte> prefill_packed_batch(
         std::span<const PackedPrefillRequest> reqs, std::span<int32_t> first_tokens_out,
         const std::function<void(std::span<const int32_t>)>& on_first_tokens = {},
         bool sync_after_dflash = true);
