@@ -1,4 +1,4 @@
-# qwengine for two DGX Sparks
+# qwengine-dual-sparks
 
 This is a fork of [satellitedown/qwengine](https://github.com/satellitedown/qwengine), a C++20 and CUDA inference engine for Qwen4-35B-A3B. Upstream runs the model on one Blackwell GPU. This fork adds tensor parallelism across two NVIDIA DGX Spark machines (GB10, `sm_121a`, 128 GB unified memory each), a continuous-batching scheduler, and a 1,048,576-token context window. The single-GPU `sm_120a` path (RTX 5090, RTX PRO 6000) is kept but was not re-tested for this fork; see the upstream README for it.
 
@@ -6,18 +6,19 @@ This is a fork of [satellitedown/qwengine](https://github.com/satellitedown/qwen
 
 - TP=2 across two Sparks over both ConnectX-7 ports. A custom `libibverbs` RoCEv2 transport does the AllReduce, and decode runs it inside CUDA graphs. Prefill AllReduce is bit-exact BF16 and pipelines the transfer behind the kernel that produces it.
 - A paged K8V8 KV cache with 64-token pages, plus a radix prefix cache that also stores Gated DeltaNet state checkpoints. Eviction weighs access frequency (a TinyLFU sketch) so long one-off prompts do not flush hot multi-turn sessions.
-- Continuous batching for up to 32 running requests. While other requests are decoding, prefill drops to 256-token chunks so token gaps stay short; otherwise it uses `--prefill-chunk`.
-- DFlash2 speculative decoding at TP=2, with a 49,152-row draft head and a 512-token prompt supplement. At TP=2, greedy and low-temperature requests verify a Sequoia-style tree of 3 to 8 draft nodes per step instead of one chain; `QWENGINE_SPEC_TREE=off` turns this off.
-- `response_format` with `json_object` and `json_schema`, enforced by a token mask during decoding. The mask is off inside `<think>` blocks, so reasoning is unconstrained.
+- Continuous batching for up to 32 running requests. The scheduler alternates decode with prefill work and packs compatible prompt tails, including cache hits. Long prefills use 256-token chunks during decode and `--prefill-chunk` when running alone.
+- Sparse attention reuses the scoring work for shared prefix blocks. Each request still scores its own suffix. The two ranks split long index scans.
+- DFlash2 speculative decoding at TP=2, with a 49,152-row draft head and a 512-token prompt supplement. Eligible single requests can verify a tree of 3 to 8 nodes. A complete, high-confidence prompt match can skip a draft prediction. `QWENGINE_SPEC_TREE=off` disables tree verification.
+- `response_format` with `json_object` and `json_schema`. Verification follows the grammar through each draft token, including a token that ends reasoning and starts the answer.
 - `tool_choice` set to `required` or a named function is enforced by logit masking. Also `repetition_penalty`, a `thinking_budget` that closes the reasoning block before the limit, and parallel tool calls.
 - Recurrent-depth looping (`--loop`) at TP=2. With `--loop-xhigh-only`, requests run one pass unless they ask for `reasoning_effort: xhigh` or set `loop_depth`.
-- Qwen4-VL image input with 3D mRoPE.
+- Qwen4-VL image input with 3D mRoPE. Both Sparks share the vision encoder's attention and feed-forward work.
 - FP8 activation quantization for the A8 GEMMs now uses full-range block-64 E4M3 scales and FP32 MMA accumulation. The previous FP16-accumulated path underflowed on long prefills.
 - SGLang-compatible `/metrics`, `/get_server_info`, `/get_load` and `/tokenize` endpoints, and an idle heartbeat between ranks so rank 0 stops serving when rank 1 dies.
 
-## Measured results
+## Earlier comparison with SGLang
 
-All numbers come from one run of each harness on two DGX Sparks (CUDA 13.0, driver 580.178), serving [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) with the [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter and the launch flags shown under [Run on two Sparks](#run-on-two-sparks).
+The following tables predate the current scheduler and kernel changes. They report one run of each harness on two DGX Sparks (CUDA 13.0, driver 580.178), serving [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) with the [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter and the launch flags shown under [Run on two Sparks](#run-on-two-sparks).
 
 The baseline is SGLang at TP=2 on the same machines and checkpoints, with a BF16 KV cache, DFlash2 speculative decoding, at most 24 running requests and 2,048-token prefill chunks, measured on 2026-12-07. qwengine was measured at commit `e3e6e74` on 2026-12-08. Both columns come from the same benchmark script.
 
@@ -84,6 +85,11 @@ The 1M-token and cache-churn runs below used the earlier commit `5b99340`, befor
 ## Build and test
 
 ```bash
+git clone https://github.com/totally-tim/qwengine-dual-sparks.git
+cd qwengine-dual-sparks
+```
+
+```bash
 # DGX Spark, release build
 cmake --preset spark
 cmake --build --preset spark -j
@@ -139,6 +145,22 @@ To add recurrent-depth looping, pass the same Open-Channel v4 adapter directory 
 
 While idle, rank 0 pings rank 1 every 3 seconds. If rank 1 does not answer within 9 seconds, rank 0 marks itself unavailable, returns 503 on `/health` for one second and exits so a supervisor can restart the pair.
 
+## Verify and benchmark a pair
+
+Use the same binary on both ranks. A change to the step plan requires both ranks to restart together. Run each command against a fresh, isolated pair so that previous requests cannot supply cached tokens. The examples use the default model ID.
+
+```bash
+server=(--url http://localhost:8080 --model qwen4-35b-a3b)
+python3 scripts/check_tp2.py "${server[@]}" --vision --long --churn
+python3 scripts/bench_tp2.py "${server[@]}" --concurrency 1 3 4 8 16 24 32
+python3 scripts/bench_tp2.py "${server[@]}" --sessions
+python3 scripts/bench_tp2.py "${server[@]}" --concurrency 4 --mixed
+```
+
+The checks cover tool calls, structured output, images, cold and cached retrieval through one million tokens, and eight sessions under cache pressure. They verify the served model ID. The tool checks never execute a function.
+
+The benchmarks emit JSON Lines. Aggregate throughput counts completion tokens across the whole wave and includes time to first token. The session workload makes 54 requests against three reusable contexts. The mixed workload measures token gaps while a 128K prompt is loading. For comparisons, alternate which binary runs first and retain the individual runs.
+
 ## Endpoints
 
 | Method and path | Purpose |
@@ -151,6 +173,8 @@ While idle, rank 0 pings rank 1 every 3 seconds. If rank 1 does not answer withi
 | `POST /tokenize` | Token IDs for a string |
 
 `/v1/chat/completions` accepts `reasoning_effort` (`off`, `low`, `high`, `xhigh`), `thinking_budget`, `tools` and `tool_choice`, `response_format`, `repetition_penalty`, `image_url` content parts and `stream_options.include_usage`.
+
+A request that requires a tool call and a JSON response at the same time returns HTTP 400 with `param` set to `response_format`. Request the tool call first and apply the JSON schema to the follow-up answer.
 
 ## Credits and license
 
