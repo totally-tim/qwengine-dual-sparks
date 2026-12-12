@@ -69,6 +69,7 @@ struct StepIo {
     const int32_t* vision_chunk_pos     = nullptr;  // device [vision_count]
     int32_t vision_count                = 0;
     bool cold_start                     = false;    // Prefill at pos 0: skip reading zero GDN state
+    bool cache_only                     = false;    // prefill with no hidden states or logits consumed
     bool capture_dflash                 = true;     // capture 5 target taps when DFlash2 is active
     cudaEvent_t near_done               = nullptr;  // optional event recorded near end of all_layers
     // Optional per-step loop override (0/-1/null => adapter default; loop_depth=1 => skip loop).
@@ -265,7 +266,7 @@ private:
     void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
              const GrWeights* next_mlp_gr = nullptr);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
-             cudaStream_t s, const GrWeights* next_mlp_gr = nullptr);
+             cudaStream_t s, const GrWeights* next_mlp_gr = nullptr, bool cache_only = false);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
              const GrWeights* next_attn_gr = nullptr);
     void batched_ple(const BatchStepIo& bio, cudaStream_t s);

@@ -736,6 +736,7 @@ void ModelRuntime::prefill_paged_chunk(int32_t active_slot, std::span<const int3
     io.block_table    = state_->block_table_slot(active_slot);
     io.cold_start     = cold_start;
     io.capture_dflash = do_dflash;
+    io.cache_only     = !compute_last_logits;
     io.near_done      = use_async ? prefill_near_done_ : nullptr;
     if (loop != nullptr && loop->depth > 0) {
         const ResolvedLoopParameters nl = loop->normalized();

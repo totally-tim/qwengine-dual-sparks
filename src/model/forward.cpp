@@ -603,7 +603,7 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
 }
 
 void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
-                  cudaStream_t s, const GrWeights* next_mlp_gr) {
+                  cudaStream_t s, const GrWeights* next_mlp_gr, bool cache_only) {
     Workspace& ws           = *ctx_.ws;
     const QsaLayerState& st = ctx_.state->qsa(cache);
     __nv_bfloat16* ring     = ctx_.state->indexer_ring_slot(cache, io.active_slot);
@@ -613,13 +613,18 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
                                    ? std::max<int32_t>(1, (io.last_position + 1) / 4)
                                    : ctx_.state->max_blocks();
     const cudaStream_t aux = fork_aux(io.pass, T, s);
+    auto prepare_index = [&](cudaStream_t stream) {
+        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, ring,
+                           st.block_keys, ws.q_idx, stream, io.block_table, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
+        if (!cache_only) {
+            k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
+                                  ws.score_ws_bytes, ws.selected, ws.counts, stream, io.block_table);
+        }
+    };
     if (aux) {
         dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
-        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, ring,
-                           st.block_keys, ws.q_idx, aux, io.block_table, io.mrope_pos, io.mrope_ld,
-                           io.rope_delta_dev);
-        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                              ws.score_ws_bytes, ws.selected, ws.counts, aux, io.block_table);
+        prepare_index(aux);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
@@ -629,12 +634,9 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     if (aux) {
         join_aux(s);
     } else {
-        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, ring,
-                           st.block_keys, ws.q_idx, s, io.block_table, io.mrope_pos, io.mrope_ld,
-                           io.rope_delta_dev);
-        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
-                              ws.score_ws_bytes, ws.selected, ws.counts, s, io.block_table);
+        prepare_index(s);
     }
+    if (cache_only) return;
     k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
                      ws.attn_ws_bytes, ws.attn, s, io.block_table);
     if (proj_in_hook_ && io.pass == Pass::Prefill && layer_idx >= 0) {
@@ -876,7 +878,12 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
     const std::uint32_t attn_slot = tp2_ar_slot(l, /*is_mlp=*/false, io.T);
     const bool pipe_mlp = can_pipe_tp2_ar_gr(io.T, io.pass, attn_slot, next_mlp_gr, ablate_attn);
     if (L.qsa) {
-        qsa(L.attn, ctx_.state->qsa_cache_index(l, loop_pass), l, ws.X, io, s, next_mlp_gr);
+        // A non-final prompt chunk needs the last layer's index and KV writes.
+        // Its attention output and MoE have no consumers after the final tap.
+        const bool cache_only = io.cache_only && l == dims::kLayers - 1;
+        qsa(L.attn, ctx_.state->qsa_cache_index(l, loop_pass), l, ws.X, io, s, next_mlp_gr,
+            cache_only);
+        if (cache_only) return;
     } else {
         gdn(l, io, s, loop_pass, next_mlp_gr);
     }
@@ -916,10 +923,13 @@ void Forward::apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx,
                          lc.delta_rms_match, T, s);
 }
 
-void Forward::all_layers(const StepIo& io, cudaStream_t s,
+void Forward::all_layers(const StepIo& input, cudaStream_t s,
                          const std::function<void(int32_t)>& after_layer) {
+    StepIo io = input;
     const ResolvedStepLoop rl = resolve_step_loop(
         ctx_.loop, io.loop_depth, io.loop_cd_omega, io.loop_cd_ref_first, io.loop_cd_omega_dev);
+    io.cache_only = io.cache_only && io.pass == Pass::Prefill && rl.passes == 1 &&
+                    !after_layer && !gr_read_hook_ && !proj_in_hook_;
     bool have_attn_norm = false;
     bool have_attn_read = false;
 
