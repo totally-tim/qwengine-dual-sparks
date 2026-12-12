@@ -11,6 +11,14 @@ namespace qwengine::model {
 
 inline constexpr std::array<int, 9> kTreeBuckets = {3, 4, 5, 6, 7, 8, 10, 12, 16};
 
+// A complete prompt continuation fills the default tree with a single path.
+// The linear verifier can consume that path without predicting unused siblings.
+inline bool full_lookup_chain(kernels::SpecTreeMode mode, int max_nodes,
+                              bool confident, int count) noexcept {
+    return mode == kernels::SpecTreeMode::Auto && max_nodes == kernels::kSpecTreeMaxDepth &&
+           confident && count == kernels::kSpecTreeMaxDepth - 1;
+}
+
 // Each expected gain is published before its corresponding child is sampled.
 // For a soft proposal the decision to include that child cannot consult gains
 // from later children, which already depend on the draw.

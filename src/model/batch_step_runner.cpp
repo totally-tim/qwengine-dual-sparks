@@ -1089,7 +1089,7 @@ void BatchStepRunner::enqueue_tail_step(int32_t B_bucket, int32_t T_bucket, int3
         const cudaStream_t bg = run_ctx_mat ? fwd.fork_background(s) : nullptr;
         const cudaStream_t fs = bg ? bg : s;
         const int32_t fold_ctas =
-            bg ? ((B_bucket == 1) ? bg_fold_ctas_b1_ : bg_fold_ctas_batch_) : 0;
+            bg && run_draft ? (B_bucket == 1 ? bg_fold_ctas_b1_ : bg_fold_ctas_batch_) : 0;
         if (!combine_fold(B_bucket, T_bucket, loop_depth)) {
             k::gdn_fold_batched(st.gdn_pool(0), st.gdn_records(0), B_bucket, T_bucket,
                                 in_dev_->active_slots, out_dev_->licensed_count, fs, fold_ctas);
@@ -1862,7 +1862,8 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
     // checkpoint boundaries, and max_context. Falls back cleanly to linear verification whenever
     // loop_depth > 1, structured output masks, token filters, forced tokens, or override drafts
     // are active so there are zero cross-feature hazards.
-    bool can_tree = false;
+    bool can_tree      = false;
+    bool linear_lookup = false;
     if (entries.size() == 1u && spec_tree_enabled() && rt_.has_dflash() && loop_cfg.depth <= 1) {
         const auto& e      = *entries[0];
         const int32_t slot = e.active_slot;
@@ -1876,14 +1877,17 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
             (e.forced_token < 0) && (e.forced_count == 0) && !e.has_override_drafts &&
             (e.max_valid_drafts < 0) && !has_col_masks &&
             (e.sampling.target_filter.size == 0);
-        const bool want_tree =
-            tree_safe && k::spec_tree_should_dispatch(spec_tree_mode_, e.sampling.temperature,
-                                                      e.lookup_confident, e.lookup_count);
-        can_tree = want_tree && e.enable_dflash &&
-                   e.spec_width >= k::kSpecTreeMaxDepth &&
-                   (slot_has_tree_[std::size_t(slot)] ||
-                    slot_draft_count_[std::size_t(slot)] > 0) &&
-                   (std::int64_t(e.position) + k::kSpecTreeMaxDepth <= max_ctx);
+        const bool want_tree = tree_safe && e.enable_dflash &&
+            e.spec_width >= k::kSpecTreeMaxDepth &&
+            std::int64_t(e.position) + k::kSpecTreeMaxDepth <= max_ctx &&
+            k::spec_tree_should_dispatch(spec_tree_mode_, e.sampling.temperature,
+                                         e.lookup_confident, e.lookup_count);
+        static_assert(k::kDflashDraftSlots + 1 == k::kSpecTreeMaxDepth);
+        linear_lookup = want_tree && !spec_tree_force_linear_ && rt_.tp_size() == 2 &&
+                        full_lookup_chain(spec_tree_mode_, spec_tree_max_m_, e.lookup_confident,
+                                          e.lookup_count);
+        can_tree = want_tree && !linear_lookup &&
+                   (slot_has_tree_[std::size_t(slot)] || slot_draft_count_[std::size_t(slot)] > 0);
     }
 
     int32_t primary_T = 1;
@@ -1925,8 +1929,8 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
 
             bool pick_lk = false;
             if (lk_k > 0) {
-                if (df_k == 0) {
-                    // Either --spec lookup (no DFlash2) or immediately after a confident lookup step.
+                if (linear_lookup || df_k == 0) {
+                    // A complete lookup chain needs no competing DFlash prediction.
                     pick_lk = !rt_.has_dflash() || (e.lookup_prob >= 0.40f);
                 } else if (e.lookup_prob >= 0.88f) {
                     const bool greedy = !(e.sampling.temperature > 0.0f);

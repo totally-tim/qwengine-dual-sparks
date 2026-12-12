@@ -516,6 +516,17 @@ void test_auto_dispatch_policy() {
             "Auto temp=1 confident PL >=4 toks true");
     require(spec_tree_should_dispatch(SpecTreeMode::Auto, 1.0f, true, 7),
             "Auto temp=1 confident PL 7 toks true");
+    for (auto mode : {SpecTreeMode::Off, SpecTreeMode::Auto, SpecTreeMode::All}) {
+        for (int nodes : {7, 8, 10, 16}) {
+            for (int n = 0; n <= 7; ++n) {
+                require(!model::full_lookup_chain(mode, nodes, false, n),
+                        "uncertain lookup displaced the tree");
+                const bool complete = mode == SpecTreeMode::Auto && nodes == 8 && n == 7;
+                require(model::full_lookup_chain(mode, nodes, true, n) == complete,
+                        "only a full default path can skip the draft");
+            }
+        }
+    }
     std::cout << "[PASS] test_auto_dispatch_policy (Off/Auto/All matrix verified)\n";
 }
 
