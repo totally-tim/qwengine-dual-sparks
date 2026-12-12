@@ -360,6 +360,32 @@ void test_gr_read_fused_case(int32_t T) {
     std::cout << "  GR fused T=" << T << " ok\n";
 }
 
+void check_gr_mix_rows(Fp8RowWeight weight, const __nv_bfloat16* r, const __nv_bfloat16* xn) {
+    // Two eight-row projections use a different SIMT schedule from one 9-16 row projection.
+    constexpr int elements = 17 * dims::kHidden;
+    DeviceBuffer output(elements * sizeof(__nv_bfloat16));
+    auto run = [&](int start, int count) {
+        auto* dst = static_cast<__nv_bfloat16*>(output.p) + start * dims::kHidden;
+        linear_fp8(r + start * dims::kGrLowRank, count, weight,
+                   linear_gr_mix(dst, xn + start * dims::kStreamHidden), nullptr, 0, nullptr,
+                   Fp8LinearPath::A16);
+    };
+    std::vector<uint16_t> ref(elements), got(elements);
+    output.fill(0xff);
+    run(0, 8);
+    run(8, 8);
+    output.copy_to_host(ref.data(), output.bytes);
+    for (int rows = 9; rows <= 16; ++rows) {
+        output.fill(0xff);
+        run(0, rows);
+        output.copy_to_host(got.data(), output.bytes);
+        const auto end = got.begin() + rows * dims::kHidden;
+        require(std::equal(got.begin(), end, ref.begin()), "GR mix changed with verify width");
+        require(std::all_of(end, got.end(), [](uint16_t v) { return v == 0xffffu; }),
+                "GR mix overwrote tail");
+    }
+}
+
 void test_a8_vs_a16_precision_regression() {
     constexpr int32_t T = 525;
     std::mt19937 rng(777);
@@ -505,6 +531,9 @@ void test_a8_vs_a16_precision_regression() {
                    linear_gr_mix(static_cast<__nv_bfloat16*>(d_mix_a16.p),
                                  static_cast<const __nv_bfloat16*>(d_Xn.p)),
                    d_lin_ws.p, d_lin_ws.bytes, nullptr, Fp8LinearPath::A16);
+
+        check_gr_mix_rows(w_up, static_cast<const __nv_bfloat16*>(d_r_ref.p),
+                          static_cast<const __nv_bfloat16*>(d_Xn.p));
 
         // Fused A8 prequantized GR read
         auto xq = detail::fp8_a8_workspace(d_xq.p, q_bytes, T, dims::kStreamHidden);

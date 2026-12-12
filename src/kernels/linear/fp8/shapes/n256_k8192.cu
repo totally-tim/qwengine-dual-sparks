@@ -26,7 +26,7 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
 }
 
 using Gemm = Fp8A16GemmSchedule<32, 64, 64, 32, 16, 2, 4, Cache::cg, Cache::cg, true>;
-#ifdef QWENGINE_GB10_GR_DOWN_TILE
+#ifdef QWENGINE_GB10_GR_TILES
 // At 17-64 tokens the generic GEMM launches just 8-16 CTAs for this projection.
 // Each CTA here owns 16 rows and shares the packed weights across four token warps.
 // Keep K in order so the FP32 MMA sums match the tiled A16 path bit for bit.
