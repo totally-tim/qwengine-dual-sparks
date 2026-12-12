@@ -177,6 +177,56 @@ __device__ __forceinline__ float dot8(const float (&w)[kFuseValues], const uint4
     return a;
 }
 
+#ifdef QWENGINE_GB10_GR_TILES
+// On GB10, repeating normalization in every cluster costs more than a separate
+// pass once the verify window exceeds four rows.
+template <int Tokens>
+inline constexpr bool kSplitNorm = Tokens > 4;
+#else
+template <int Tokens>
+inline constexpr bool kSplitNorm = false;
+#endif
+
+__device__ __forceinline__ float lane_sum_squares(const float (&x)[kFuseValues]) {
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < kFuseValues; ++i) sum = fmaf(x[i], x[i], sum);
+    return sum;
+}
+
+__device__ __forceinline__ uint4 normalized_pack(const float (&v)[kFuseValues],
+                                                 const float (&h)[kFuseValues], float sum) {
+    const float rs = rsqrtf(sum / kHidden + dims::kRmsEps);
+    std::uint32_t packed[kFuseValues / 2];
+#pragma unroll
+    for (int i = 0; i < kFuseValues; i += 2)
+        packed[i / 2] = pack_bf16x2(v[i] * rs * h[i], v[i + 1] * rs * h[i + 1]);
+    return make_uint4(packed[0], packed[1], packed[2], packed[3]);
+}
+
+// Each CTA normalizes one stream of one token. The next grid prefetches its
+// weights while these CTAs finish, then waits for Xn before reading it.
+__global__ __launch_bounds__(kFuseThreads) void gr_norm_stream_kernel(
+    const float* __restrict__ x, const float* __restrict__ hc_norm, __nv_bfloat16* __restrict__ xn) {
+    pdl_trigger();
+    const int d      = static_cast<int>(threadIdx.x) * kFuseValues;
+    const int row    = static_cast<int>(blockIdx.x);
+    const int offset = row * kHidden + d;
+    float h[kFuseValues], v[kFuseValues];
+    load_f32x8(hc_norm + (row % kStreams) * kHidden + d, h);
+    pdl_wait();
+    load_f32x8(pdl_coherent(x) + offset, v);
+
+    __shared__ float partial[kFuseWarps];
+    const float subtotal = warp_sum(lane_sum_squares(v));
+    if ((threadIdx.x & 31) == 0) partial[threadIdx.x >> 5] = subtotal;
+    __syncthreads();
+    float sum = 0.f;
+#pragma unroll
+    for (int w = 0; w < kFuseWarps; ++w) sum += partial[w];
+    store_vec(xn + offset, normalized_pack(v, h, sum));
+}
+
 // Cluster rank s = stream s. Warp w / lane l own the eight values at s*kHidden + w*256 + l*8 of every
 // row; every lane keeps the FuseRows rows' code packs in registers for all tokens.
 template <bool Inject, int Tokens, int FuseRows>
@@ -192,10 +242,9 @@ gr_norm_down_kernel(const float* __restrict__ x, const float* __restrict__ hc_no
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const int d0     = warp * kFuseSlice + lane * kFuseValues;  // offset inside stream s
     const int k0     = s * kHidden + d0;                         // offset inside a full row
-    const bool owner = group == 0;  // cluster 0 also writes Xn and reduces inj
+    const bool owner = group == 0;  // cluster 0 reduces inj and owns any fused Xn writes
     constexpr int kRowsAll = FuseRows + 4;
 
-    __shared__ float s_ss[kFuseWarps][Tokens];
     __shared__ float s_part[kFuseWarps][kRowsAll][Tokens];
     __shared__ float s_cta[4][kRowsAll][Tokens];  // rank 0 only: stream partials
 
@@ -211,7 +260,7 @@ gr_norm_down_kernel(const float* __restrict__ x, const float* __restrict__ hc_no
     for (int j = 0; j < FuseRows; ++j)
         wq[j] = load_codes_cg(codes + static_cast<std::int64_t>(group * FuseRows + j) * kWidth + k0);
     float h[kFuseValues];
-    load_f32x8(hc_norm + k0, h);
+    if constexpr (!kSplitNorm<Tokens>) load_f32x8(hc_norm + k0, h);
     uint4 iw[4] = {};
     if (Inject && owner) {
 #pragma unroll
@@ -221,66 +270,62 @@ gr_norm_down_kernel(const float* __restrict__ x, const float* __restrict__ hc_no
     const float row_scale = __bfloat162float(
         scales[group * FuseRows + min(static_cast<int>(threadIdx.x) / Tokens, FuseRows - 1)]);
     pdl_wait();
-    // Let gr_up prefetch during normalization, after the predecessor has finished.
+    // Let gr_up prefetch after the predecessor has finished.
     pdl_trigger();
 
-    // Keep four input rows live across the CTA reduction. Reload the rest, then keep
-    // normalized BF16 pairs in registers so every weight is decoded just once.
-    constexpr int kXvSlots = Tokens < 4 ? Tokens : 4;
-    float xv[kXvSlots][kFuseValues];
-    const float* const xs = pdl_coherent(x);
-    auto x_at = [&](int t) {
-        return xs + (static_cast<std::int64_t>(t) * kStreams + s) * kHidden + d0;
-    };
-    auto lane_ss = [&](const float (&v)[kFuseValues]) {
-        float ss = 0.f;
+    uint4 xb[Tokens];
+    if constexpr (kSplitNorm<Tokens>) {
+        const auto* src = pdl_coherent(xn);
 #pragma unroll
-        for (int i = 0; i < kFuseValues; ++i) ss = fmaf(v[i], v[i], ss);
-        return ss;
-    };
+        for (int u = 0; u < Tokens; ++u) xb[u] = load_vec<uint4>(src + u * kWidth + k0);
+    } else {
+        __shared__ float s_ss[kFuseWarps][Tokens];
+        // Keep four input rows live across the CTA reduction. Reload the rest, then keep
+        // normalized BF16 pairs in registers so every weight is decoded just once.
+        constexpr int kXvSlots = Tokens < 4 ? Tokens : 4;
+        float xv[kXvSlots][kFuseValues];
+        const float* const xs = pdl_coherent(x);
+        auto x_at = [&](int t) {
+            return xs + (static_cast<std::int64_t>(t) * kStreams + s) * kHidden + d0;
+        };
 #pragma unroll
-    for (int u = 0; u < kXvSlots; ++u) load_f32x8(x_at(u), xv[u]);
+        for (int u = 0; u < kXvSlots; ++u) load_f32x8(x_at(u), xv[u]);
 #pragma unroll
-    for (int base = 0; base < Tokens; base += 4) {
-        float ss[4] = {};
+        for (int base = 0; base < Tokens; base += 4) {
+            float ss[4] = {};
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (base + i < Tokens) {
-                if (base == 0) {
-                    ss[i] = lane_ss(xv[i]);
-                } else {
-                    float v[kFuseValues];
-                    load_f32x8(x_at(base + i), v);
-                    ss[i] = lane_ss(v);
+            for (int i = 0; i < 4; ++i) {
+                if (base + i < Tokens) {
+                    if (base == 0) {
+                        ss[i] = lane_sum_squares(xv[i]);
+                    } else {
+                        float v[kFuseValues];
+                        load_f32x8(x_at(base + i), v);
+                        ss[i] = lane_sum_squares(v);
+                    }
                 }
             }
+            const float total = warp_sum4(ss[0], ss[1], ss[2], ss[3], lane);
+            if ((lane & 7) == 0 && base + (lane >> 3) < Tokens)
+                s_ss[warp][base + (lane >> 3)] = total;
         }
-        const float total = warp_sum4(ss[0], ss[1], ss[2], ss[3], lane);
-        if ((lane & 7) == 0 && base + (lane >> 3) < Tokens)
-            s_ss[warp][base + (lane >> 3)] = total;
-    }
-    __syncthreads();
+        __syncthreads();
 
-    uint4 xb[Tokens];
 #pragma unroll
-    for (int u = 0; u < Tokens; ++u) {
-        float sum = 0.f;
+        for (int u = 0; u < Tokens; ++u) {
+            float sum = 0.f;
 #pragma unroll
-        for (int w = 0; w < kFuseWarps; ++w) sum += s_ss[w][u];
-        const float rs = rsqrtf(sum / kHidden + dims::kRmsEps);
-        float v[kFuseValues];
-        if (u < kXvSlots) {
+            for (int w = 0; w < kFuseWarps; ++w) sum += s_ss[w][u];
+            float v[kFuseValues];
+            if (u < kXvSlots) {
 #pragma unroll
-            for (int i = 0; i < kFuseValues; ++i) v[i] = xv[u][i];
-        } else {
-            load_f32x8(x_at(u), v);
+                for (int i = 0; i < kFuseValues; ++i) v[i] = xv[u][i];
+            } else {
+                load_f32x8(x_at(u), v);
+            }
+            xb[u] = normalized_pack(v, h, sum);
+            if (owner) store_vec(xn + static_cast<std::int64_t>(u) * kWidth + k0, xb[u]);
         }
-        std::uint32_t packed[kFuseValues / 2];
-#pragma unroll
-        for (int i = 0; i < kFuseValues; i += 2)
-            packed[i / 2] = pack_bf16x2(v[i] * rs * h[i], v[i + 1] * rs * h[i + 1]);
-        xb[u] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-        if (owner) store_vec(xn + static_cast<std::int64_t>(u) * kWidth + k0, xb[u]);
     }
 
     auto write_partials = [&](int row, const float (&w)[kFuseValues]) {
@@ -380,9 +425,11 @@ template <bool Inject, int Tokens>
 void launch_norm_down(const float* X, const float* hc_norm, const __nv_bfloat16* inject,
                       const std::uint8_t* codes, const __nv_bfloat16* scales, __nv_bfloat16* Xn,
                       float* inj, __nv_bfloat16* r, cudaStream_t stream) {
-    // At larger widths, halve the clusters reading X. With no injection, the largest
-    // tiles spill registers, so keep the smaller tile for those widths.
-    constexpr bool small_tile = Tokens <= 8 || (!Inject && Tokens > 12);
+    if constexpr (kSplitNorm<Tokens>) {
+        CUDA_CHECK(pdl_launch(gr_norm_stream_kernel, dim3(Tokens * kStreams), dim3(kFuseThreads),
+                              0, stream, X, hc_norm, Xn));
+    }
+    constexpr bool small_tile = kSplitNorm<Tokens> || Tokens <= 8 || (!Inject && Tokens > 12);
     constexpr int kRows = Tokens <= 2 ? 4 : small_tile ? 8 : 16;
     static_assert(kDownRows % kRows == 0);
     constexpr int kClusters = kDownRows / kRows;

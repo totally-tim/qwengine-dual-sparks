@@ -617,22 +617,47 @@ void test_gr_norm_down_equivalence() {
     // The final mixer uses the same projection but skips the injection weights.
     std::vector<uint16_t> xn(T * dims::kStreamHidden);
     d_Xn2.copy_to_host(xn.data(), d_Xn2.bytes);
+    // Reinterpret the same seeded weight values as the up matrix. Build the
+    // reference with two independent eight-row launches across the stripe boundary.
+    DeviceBuffer d_up_codes(d_down_codes.bytes);
+    DeviceBuffer d_up_scales(dims::kStreamHidden * sizeof(__nv_bfloat16));
+    DeviceBuffer d_mix(T * dims::kHidden * sizeof(__nv_bfloat16));
+    quantize_bf16_to_fp8_row(static_cast<const __nv_bfloat16*>(d_down_bf16.p), dims::kStreamHidden,
+                             dims::kGrLowRank, static_cast<uint8_t*>(d_up_codes.p),
+                             static_cast<__nv_bfloat16*>(d_up_scales.p), nullptr);
+    const Fp8RowWeight up{static_cast<const uint8_t*>(d_up_codes.p),
+                          static_cast<const __nv_bfloat16*>(d_up_scales.p), dims::kStreamHidden,
+                          dims::kGrLowRank};
+    auto mix = [&](int start, int count) {
+        const auto* r = static_cast<const __nv_bfloat16*>(d_r2.p) + start * dims::kGrLowRank;
+        const auto* x = static_cast<const __nv_bfloat16*>(d_Xn2.p) + start * dims::kStreamHidden;
+        auto* out = static_cast<__nv_bfloat16*>(d_mix.p) + start * dims::kHidden;
+        linear_fp8(r, count, up, linear_gr_mix(out, x), d_ws.p, d_ws.bytes, nullptr, Fp8LinearPath::A16);
+    };
+    mix(0, T / 2);
+    mix(T / 2, T / 2);
+    std::vector<uint16_t> mixed(T * dims::kHidden);
+    d_mix.copy_to_host(mixed.data(), d_mix.bytes);
+
     auto check_rows = [](const DeviceBuffer& buffer, const void* reference, std::size_t bytes) {
         std::vector<uint8_t> got(buffer.bytes);
         buffer.copy_to_host(got.data(), buffer.bytes);
-        require(std::memcmp(got.data(), reference, bytes) == 0, "gr_norm_down changed with width");
+        require(std::memcmp(got.data(), reference, bytes) == 0, "GR read changed with width");
         require(std::all_of(got.begin() + bytes, got.end(), [](uint8_t v) { return v == 0xff; }),
-                "gr_norm_down overwrote tail");
+                "GR read overwrote tail");
     };
     for (int rows = 1; rows <= T; ++rows) {
         for (bool inject : {false, true}) {
             d_Xn2.fill(0xff);
             d_r2.fill(0xff);
+            d_mix.fill(0xff);
             d_inj2.fill(0xff);
             gr_norm_down(static_cast<const float*>(d_X.p), rows, static_cast<const float*>(d_norm.p),
                          inject ? static_cast<const __nv_bfloat16*>(d_inj.p) : nullptr, w.codes, w.scales,
                          static_cast<__nv_bfloat16*>(d_Xn2.p), static_cast<float*>(d_inj2.p),
                          static_cast<__nv_bfloat16*>(d_r2.p), nullptr);
+            mix(0, rows);
+            check_rows(d_mix, mixed.data(), rows * d_mix.bytes / T);
             check_rows(d_Xn2, xn.data(), rows * d_Xn2.bytes / T);
             check_rows(d_r2, h_r2.data(), rows * d_r2.bytes / T);
             check_rows(d_inj2, h_i2.data(), inject ? rows * d_inj2.bytes / T : 0);

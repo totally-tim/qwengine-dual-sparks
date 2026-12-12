@@ -23,11 +23,11 @@ namespace qwengine::kernels {
 void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm,
              const __nv_bfloat16* inject, __nv_bfloat16* Xn, float* inj, cudaStream_t stream);
 
-// Decode/verify GR read front half (1 <= tokens <= kGrNormDownMaxTokens) in one launch: gr_norm
-// (Xn, inj exactly as above) fused with the GR down projection
+// Decode/verify GR read front half (1 <= tokens <= kGrNormDownMaxTokens).
+// Compute Xn and inj as above and project the normalized rows to
 //   r[t][j] = bf16(silu(scale[j] * sum_k down[j][k] * Xn[t][k] / 4)),  j < 256.
 // down = FP8 E4M3 codes [256][8192] plus BF16 row scales. Within each four-CTA cluster,
-// CTA rank s normalizes stream s and reduces its slice of 4, 8 or 16 down rows.
+// CTA rank s reads or computes normalized stream s and reduces its slice of the down rows.
 // Rank 0 combines the four stream partials per row via distributed shared memory.
 // Each token's results are independent of `tokens`. Versus gr_norm + the SiluQuarter linear, only
 // FP32 summation orders differ.

@@ -69,7 +69,7 @@ __device__ __forceinline__ auto simt_lane_preload(const Output& output, const Ro
     constexpr int kGroup         = output_row_group<Output>();
     constexpr int kUnitsPerToken = Rows / kGroup;
     constexpr int kTotalUnits    = Tile * kUnitsPerToken;
-    if constexpr (!PairRows && KSplit == 1 && kGroup == 4 && Rows == 4 && Tile <= 8 &&
+    if constexpr (!PairRows && KSplit == 1 && kGroup == 4 && Rows == 4 && Tile <= 16 &&
                   output_has_stream_mix<Output>()) {
         return nullptr;
     } else if constexpr (!PairRows && requires { typename Output::Preload; } &&
@@ -435,43 +435,42 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 finish_token<PairRows>(output, row_policy, scale, row_begin, token, row_totals);
             }
         }
-    } else if constexpr (!PairRows && kGroup == 4 && kRows == 4 && kTile <= 8 &&
+    } else if constexpr (!PairRows && kGroup == 4 && kRows == 4 && kTile <= 16 &&
                          output_has_stream_mix<Output>()) {
-        // Fast path for OutGrMix C2/C4/C8 (n8192_k256): lane (s * 8 + t) already owns stream s
-        // for token t after warp_sum4. All 4 streams evaluate sigmoid + load 1 Xn in parallel,
-        // then gather via shfl_down to preserve the exact bit-identical 4-term FMA order.
-        float qsum[kTile];
-#pragma unroll
-        for (int q = 0; q < kTile; ++q) {
-            qsum[q] = warp_sum4(raw[4 * q], raw[4 * q + 1], raw[4 * q + 2], raw[4 * q + 3], lane);
-        }
-        const int s           = lane >> 3;
+        // Each group of eight tokens fills a warp. Lane 8*s+t receives the sum
+        // for stream s of token t, then lanes 0..7 combine streams in order.
+        const int stream      = lane >> 3;
         const int local_token = lane & 7;
-        float val             = 0.0F;
+        const int group_row   = row_policy.weight_row(row_begin, 0);
+        const float row_scale = scale(row_policy.weight_row(row_begin, stream));
 #pragma unroll
-        for (int q = 0; q < kTile; ++q) {
-            if (local_token == q) val = qsum[q];
-        }
-        const int group_row = row_policy.weight_row(row_begin, 0);
-        const int token     = token0 + local_token;
-        float sig           = 0.0F;
-        float xval          = 0.0F;
-        if (local_token < kTile && token < live_tokens) {
-            xval = output.load_stream_xn(group_row, token, s);
-            sig  = sigmoid(val * scale(row_policy.weight_row(row_begin, s)));
-        }
-        const float sig1 = __shfl_down_sync(kFullWarpMask, sig, 8);
-        const float x1   = __shfl_down_sync(kFullWarpMask, xval, 8);
-        const float sig2 = __shfl_down_sync(kFullWarpMask, sig, 16);
-        const float x2   = __shfl_down_sync(kFullWarpMask, xval, 16);
-        const float sig3 = __shfl_down_sync(kFullWarpMask, sig, 24);
-        const float x3   = __shfl_down_sync(kFullWarpMask, xval, 24);
-        if (lane < kTile && token0 + lane < live_tokens) {
-            float sum = sig * xval;
-            sum       = fmaf(sig1, x1, sum);
-            sum       = fmaf(sig2, x2, sum);
-            sum       = fmaf(sig3, x3, sum);
-            output.store_mix(group_row, token0 + lane, sum);
+        for (int base = 0; base < kTile; base += 8) {
+            float val = 0.0F;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                if (base + q < kTile) {
+                    const int i = 4 * (base + q);
+                    const float v = warp_sum4(raw[i], raw[i + 1], raw[i + 2], raw[i + 3], lane);
+                    if (local_token == q) val = v;
+                }
+            }
+            const int token  = token0 + base + local_token;
+            const bool valid = base + local_token < kTile && token < live_tokens;
+            const float xval = valid ? output.load_stream_xn(group_row, token, stream) : 0.0F;
+            const float sig  = sigmoid(val * row_scale);
+            const float sig1 = __shfl_down_sync(kFullWarpMask, sig, 8);
+            const float x1   = __shfl_down_sync(kFullWarpMask, xval, 8);
+            const float sig2 = __shfl_down_sync(kFullWarpMask, sig, 16);
+            const float x2   = __shfl_down_sync(kFullWarpMask, xval, 16);
+            const float sig3 = __shfl_down_sync(kFullWarpMask, sig, 24);
+            const float x3   = __shfl_down_sync(kFullWarpMask, xval, 24);
+            if (lane < 8 && valid) {
+                float sum = sig * xval;
+                sum       = fmaf(sig1, x1, sum);
+                sum       = fmaf(sig2, x2, sum);
+                sum       = fmaf(sig3, x3, sum);
+                output.store_mix(group_row, token, sum);
+            }
         }
     } else if constexpr (!PairRows && kGroup == 4 && kRows == 4 && kTile <= 8) {
         // Fast path for OutGrMix C2/C4/C8 (n8192_k256): 6 shuffles per token + 3 gather shuffles
