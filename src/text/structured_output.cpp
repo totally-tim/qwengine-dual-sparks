@@ -2178,17 +2178,6 @@ bool StructuredOutputMatcher::step_bytes(std::vector<Thread>& threads,
     return true;
 }
 
-bool StructuredOutputMatcher::token_closes_thinking(TokenId token_id) const {
-    if (phase_ != Phase::WaitingForThinkClose || vocab_ == nullptr) return false;
-    if (token_id == vocab_->think_close_token_id()) return true;
-    if (!vocab_->tokenizer().is_valid_token(token_id)) return false;
-    const DecodedTokenView tok = vocab_->tokenizer().decoded_token(token_id);
-    if (tok.bytes.empty()) return false;
-    std::string combined = think_close_pending_;
-    combined.append(tok.bytes);
-    return combined.find(kThinkClose) != std::string::npos;
-}
-
 bool StructuredOutputMatcher::advance_token(TokenId token_id) {
     if (!valid()) return false;
     if (phase_ == Phase::Finished) return false;

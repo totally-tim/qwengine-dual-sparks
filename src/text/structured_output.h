@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -268,9 +269,28 @@ public:
     // enum/boolean/null suffix, or RootDone -> EOS), returns up to `max_tokens` forced token IDs.
     [[nodiscard]] std::vector<TokenId> compute_forced_tokens(std::size_t max_tokens = 7) const;
 
-    // Checks whether `token_id` would transition WaitingForThinkClose -> Active (used for
-    // speculative lookahead across the </think> boundary).
-    [[nodiscard]] bool token_closes_thinking(TokenId token_id) const;
+    // Emit target masks along the exact draft prefix that will be verified.
+    // The returned count includes a sampled proposal outside the grammar.
+    // It must reach rejection sampling so that the correction uses (p - q)+.
+    // Truncating before that draw would instead sample an uncorrected bonus from p.
+    template <typename Emit>
+    [[nodiscard]] std::size_t prepare_verification(std::span<const TokenId> drafts,
+                                                   std::size_t forced,
+                                                   const ResolvedSamplingParameters& sampling,
+                                                   Emit emit) const {
+        StructuredOutputMatcher scratch = *this;
+        for (std::size_t col = 0;; ++col) {
+            if (col >= forced && !scratch.is_waiting_for_think_close()) {
+                emit(col, scratch);
+                if (scratch.is_root_done() || scratch.phase() == Phase::Finished) return col;
+            }
+            if (col == drafts.size()) return col;
+            if (!scratch.advance_token(drafts[col])) {
+                if (col < forced) throw std::logic_error("illegal forced schema token");
+                return col + (sampling.temperature > 0 && !sampling.replay_seed ? 1 : 0);
+            }
+        }
+    }
 
     struct Frame {
         enum class Kind : std::uint8_t {

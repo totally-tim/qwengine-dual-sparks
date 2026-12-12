@@ -1073,6 +1073,60 @@ void test_tree_repetition_history() {
     require(d2h<int32_t>(counts.p, history.size()) == history, "tree updated the wrong history");
 }
 
+void test_masked_residual() {
+    // Target after masking is uniform on {10, 20}. The draft is uniform on
+    // {10, 30}. Accept 10, correct the forbidden token 30 to 20 with certainty.
+    constexpr int B = model::kMaxBatchSeqs;
+    constexpr int K = 20;
+    constexpr int T = 3;
+    model::BatchStepInDev in{};
+    std::vector<k::LocalTopKEntry> a(B * T * K, {-100.f, -1}), b = a;
+    std::vector<k::DraftDistribution> q(B * model::kStepMaxTokens);
+    for (int i = 0; i < B; ++i) {
+        const int forced = (i / 2) % 2;
+        const int at = i * T + forced;
+        in.active_slots[i]  = i;
+        in.forced_tokens[i] = -1;
+        in.forced_count[i]  = forced;
+        in.draft_kind[i]    = 1;
+        in.draft_counts[i]  = forced + 1;
+        in.drafts[i * T]    = 9;
+        in.drafts[at]       = i % 2 ? 30 : 10;
+        in.cfgs[i].temperature = 1.f;
+        in.cfgs[i].top_k       = 2;
+        auto& d = q[i * model::kStepMaxTokens + forced];
+        d.n = 2;
+        d.ids[0] = 10;
+        d.ids[1] = 30;
+        d.probs[0] = d.probs[1] = 0.5f;
+        a[at * K] = {2.f, 10};
+        b[at * K] = {2.f, 20};
+        a[(at + 1) * K] = {2.f, 21};
+    }
+    DeviceBuffer da(a.size() * sizeof(a[0])), db(da.bytes), dq(q.size() * sizeof(q[0]));
+    DeviceBuffer input(sizeof(in)), result(sizeof(model::BatchStepOutDev));
+    h2d(da.p, a);
+    h2d(db.p, b);
+    h2d(dq.p, q);
+    const auto* src = static_cast<const model::BatchStepInDev*>(input.p);
+    input.copy_from_host(&in, sizeof(in));
+    model::step_batched_verify_accept(static_cast<const k::LocalTopKEntry*>(da.p),
+                                      static_cast<const k::LocalTopKEntry*>(db.p), B, T, K, src,
+                                      src->cfgs, static_cast<model::BatchStepOutDev*>(result.p),
+                                      static_cast<const k::DraftDistribution*>(dq.p),
+                                      nullptr, 248046, nullptr);
+    const auto out = d2h<model::BatchStepOutDev>(result.p, 1)[0];
+    for (int i = 0; i < B; ++i) {
+        const int forced = in.forced_count[i];
+        const int at = i * T + forced;
+        const bool reject = in.drafts[at] == 30;
+        require(out.licensed[at] == (reject ? 20 : 10), "masked draw biased the correction");
+        require(out.accepted[i] == forced + !reject && out.licensed_count[i] == out.accepted[i] + 1,
+                "masked proposal was committed or valid proposal discarded");
+        if (forced) require(out.licensed[i * T] == 9, "forced prefix changed");
+    }
+}
+
 void test_tree_replay() {
     // Both ranks contribute one equally likely candidate at every position.
     // The target draw must select the same token even if it is absent from
@@ -1124,6 +1178,7 @@ void test_tree_replay() {
 }  // namespace
 
 int main() {
+    test_masked_residual();
     test_tree_repetition_history();
     test_tree_replay();
     test_ple_tree_gpu();

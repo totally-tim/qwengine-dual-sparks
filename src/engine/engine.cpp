@@ -1598,7 +1598,7 @@ double Engine::Impl::execute_step_plan(
             bde.loop          = e.loop;
 
             if (!e.lookup_drafts.empty() && e.forced_token < 0 && !e.has_override_drafts &&
-                !e.has_logit_mask) {
+                e.max_valid_drafts < 0) {
                 const std::size_t pl_n = std::min<std::size_t>(
                     e.lookup_drafts.size(), static_cast<std::size_t>(kernels::kDflashDraftSlots));
                 bde.lookup_count     = static_cast<std::int32_t>(pl_n);
@@ -1609,7 +1609,7 @@ double Engine::Impl::execute_step_plan(
                     bde.lookup_drafts[j] = e.lookup_drafts[j];
                 }
             } else if (batch_lookup_enabled_ && e.forced_token < 0 && !e.has_override_drafts &&
-                       !e.has_logit_mask && e.spec_width > 1 && e.active_slot >= 0 &&
+                       e.max_valid_drafts < 0 && e.spec_width > 1 && e.active_slot >= 0 &&
                        static_cast<std::size_t>(e.active_slot) < slot_tokens_.size()) {
                 auto& ctx_toks = slot_tokens_[static_cast<std::size_t>(e.active_slot)];
                 if (!ctx_toks.empty() && ctx_toks.back() != static_cast<TokenId>(e.last_token)) {
@@ -2327,178 +2327,53 @@ void Engine::Impl::run_batched_rank0() {
                                       ctx_rem > 0 ? ctx_rem - 1 : 0,
                                       static_cast<int>(kernels::kDflashDraftSlots)}));
 
-                if (ctx.matcher.is_waiting_for_think_close()) {
-                    if (!entry.enable_dflash || !rt_->has_dflash() || max_drafts_allowed == 0) {
-                        continue;
-                    }
-                    const auto drafts = batch_runner_->peek_slot_drafts(entry.active_slot);
-                    const int avail =
-                        std::min<int>(static_cast<int>(drafts.size()), max_drafts_allowed);
-                    if (avail <= 0) continue;
+                if (!ctx.matcher.is_waiting_for_think_close() && !ctx.matcher.is_active()) continue;
+                auto drafts = entry.enable_dflash && rt_->has_dflash()
+                                  ? batch_runner_->peek_slot_drafts(entry.active_slot)
+                                  : std::span<const TokenId>{};
+                drafts = drafts.first(std::min(drafts.size(), std::size_t(max_drafts_allowed)));
 
-                    text::StructuredOutputMatcher scratch = ctx.matcher;
-                    int close_idx                         = -1;
-                    for (int j = 0; j < avail; ++j) {
-                        if (scratch.token_closes_thinking(drafts[j])) {
-                            close_idx = j;
-                            break;
-                        }
-                        (void)scratch.advance_token(drafts[j]);
-                    }
-                    if (close_idx < 0) continue;
-
-                    (void)scratch.advance_token(drafts[close_idx]);
-                    if (step_masks.decode_masks.empty()) {
-                        step_masks.local_mask_words = local_words;
-                        step_masks.decode_masks.resize(plan.decode_entries.size());
-                    }
-                    std::uint8_t col_bits = 0u;
-                    std::vector<std::uint8_t> entry_peer_masks;
-                    int valid_drafts = avail;
-                    for (int col = close_idx + 1; col <= avail; ++col) {
-                        col_bits |= static_cast<std::uint8_t>(1u << col);
-                        fill_and_slice_mask(
-                            scratch, step_masks.decode_masks[i][static_cast<std::size_t>(col)],
-                            comm ? &entry_peer_masks : nullptr);
-                        if (col < avail) {
-                            if (scratch.is_root_done() || !scratch.is_token_allowed(drafts[col])) {
-                                valid_drafts = col;
-                                break;
-                            }
-                            (void)scratch.advance_token(drafts[col]);
-                        }
-                    }
-                    entry.has_logit_mask   = true;
-                    entry.max_valid_drafts = valid_drafts;
-                    if (comm != nullptr) {
-                        peer_mask_buf.push_back(col_bits);
-                        peer_mask_buf.insert(peer_mask_buf.end(), entry_peer_masks.begin(),
-                                             entry_peer_masks.end());
-                    }
-                    continue;
+                std::vector<TokenId> forced;
+                if (ctx.matcher.is_active() && !has_filter) {
+                    forced = ctx.matcher.compute_forced_tokens(
+                        static_cast<std::size_t>(std::max(1, max_drafts_allowed)));
                 }
-
-                if (!ctx.matcher.is_active()) continue;
-
-                if (ctx.matcher.is_root_done() && !has_filter) {
-                    const auto eos_forced = ctx.matcher.compute_forced_tokens(1);
-                    if (!eos_forced.empty()) {
-                        entry.forced_token = eos_forced[0];
-                        entry.spec_width   = 1;
-                        continue;
-                    }
-                }
-
-                const auto forced =
-                    has_filter
-                        ? std::vector<TokenId>{}
-                        : ctx.matcher.compute_forced_tokens(
-                              static_cast<std::size_t>(std::max<int>(1, max_drafts_allowed)));
                 if (!forced.empty()) {
-                    if (!rt_->has_dflash() || max_drafts_allowed == 0 || ctx_rem < 8) {
+                    if (ctx.matcher.is_root_done() || !rt_->has_dflash() || max_drafts_allowed == 0 ||
+                        ctx_rem < 8) {
                         entry.forced_token = forced[0];
                         entry.spec_width   = 1;
                         continue;
                     }
-                    const int m = static_cast<int>(
-                        std::min<std::size_t>(forced.size(), static_cast<std::size_t>(max_drafts_allowed)));
-                    const auto drafts = entry.enable_dflash
-                                            ? batch_runner_->peek_slot_drafts(entry.active_slot)
-                                            : std::span<const std::int32_t>{};
-                    const int dflash_avail =
-                        std::min<int>(static_cast<int>(drafts.size()), max_drafts_allowed);
-                    bool dflash_matches = (dflash_avail >= m);
-                    if (dflash_matches) {
-                        for (int j = 0; j < m; ++j) {
-                            if (drafts[j] != forced[static_cast<std::size_t>(j)]) {
-                                dflash_matches = false;
-                                break;
-                            }
-                        }
-                    }
+                    entry.forced_count = static_cast<std::int32_t>(forced.size());
+                    entry.has_override_drafts = true;
+                    entry.override_keep_dflash_dists =
+                        drafts.size() >= forced.size() &&
+                        std::equal(forced.begin(), forced.end(), drafts.begin());
+                    if (!entry.override_keep_dflash_dists) drafts = forced;
+                }
 
-                    text::StructuredOutputMatcher scratch = ctx.matcher;
-                    entry.override_drafts.clear();
-                    entry.override_drafts.reserve(static_cast<std::size_t>(max_drafts_allowed));
-                    for (int j = 0; j < m; ++j) {
-                        entry.override_drafts.push_back(forced[static_cast<std::size_t>(j)]);
-                        (void)scratch.advance_token(forced[static_cast<std::size_t>(j)]);
-                    }
-
+                std::uint8_t col_bits = 0;
+                std::vector<std::uint8_t> entry_peer_masks;
+                auto mask_column = [&](std::size_t col, const text::StructuredOutputMatcher& state) {
                     if (step_masks.decode_masks.empty()) {
                         step_masks.local_mask_words = local_words;
                         step_masks.decode_masks.resize(plan.decode_entries.size());
                     }
-                    std::uint8_t col_bits = 0u;
-                    std::vector<std::uint8_t> entry_peer_masks;
-                    int valid_drafts = m;
-                    if (dflash_matches) {
-                        for (int col = m; col <= dflash_avail; ++col) {
-                            col_bits |= static_cast<std::uint8_t>(1u << col);
-                            fill_and_slice_mask(
-                                scratch, step_masks.decode_masks[i][static_cast<std::size_t>(col)],
-                                comm ? &entry_peer_masks : nullptr);
-                            if (col < dflash_avail) {
-                                if (scratch.is_root_done() ||
-                                    !scratch.is_token_allowed(drafts[col])) {
-                                    valid_drafts = col;
-                                    break;
-                                }
-                                entry.override_drafts.push_back(drafts[col]);
-                                (void)scratch.advance_token(drafts[col]);
-                                valid_drafts = col + 1;
-                            }
-                        }
-                    } else {
-                        col_bits |= static_cast<std::uint8_t>(1u << m);
-                        fill_and_slice_mask(
-                            scratch, step_masks.decode_masks[i][static_cast<std::size_t>(m)],
-                            comm ? &entry_peer_masks : nullptr);
-                    }
-
-                    entry.has_logit_mask             = true;
-                    entry.forced_count               = m;
-                    entry.max_valid_drafts           = valid_drafts;
-                    entry.has_override_drafts        = true;
-                    entry.override_keep_dflash_dists = dflash_matches;
-                    if (comm != nullptr) {
-                        peer_mask_buf.push_back(col_bits);
-                        peer_mask_buf.insert(peer_mask_buf.end(), entry_peer_masks.begin(),
-                                             entry_peer_masks.end());
-                    }
-                    continue;
-                }
-
-                // Active constrained decode with DFlash2 verification across valid draft prefix.
-                const auto drafts = (entry.enable_dflash && rt_->has_dflash())
-                                        ? batch_runner_->peek_slot_drafts(entry.active_slot)
-                                        : std::span<const std::int32_t>{};
-                const int avail =
-                    std::min<int>(static_cast<int>(drafts.size()), max_drafts_allowed);
-                if (step_masks.decode_masks.empty()) {
-                    step_masks.local_mask_words = local_words;
-                    step_masks.decode_masks.resize(plan.decode_entries.size());
-                }
-                text::StructuredOutputMatcher scratch = ctx.matcher;
-                std::uint8_t col_bits                 = 0u;
-                std::vector<std::uint8_t> entry_peer_masks;
-                int valid_drafts = avail;
-                for (int col = 0; col <= avail; ++col) {
                     col_bits |= static_cast<std::uint8_t>(1u << col);
-                    fill_and_slice_mask(
-                        scratch, step_masks.decode_masks[i][static_cast<std::size_t>(col)],
-                        comm ? &entry_peer_masks : nullptr);
-                    if (col < avail) {
-                        if (scratch.is_root_done() || !scratch.is_token_allowed(drafts[col])) {
-                            valid_drafts = col;
-                            break;
-                        }
-                        (void)scratch.advance_token(drafts[col]);
-                    }
+                    fill_and_slice_mask(state, step_masks.decode_masks[i][col],
+                                        comm ? &entry_peer_masks : nullptr);
+                };
+                // Even before </think>, only the inspected chain can be used. An uninspected
+                // tree sibling or lookup could cross into the answer without a mask.
+                const auto count = ctx.matcher.prepare_verification(
+                    drafts, entry.forced_count, entry.sampling, mask_column);
+                entry.max_valid_drafts = static_cast<std::int32_t>(count);
+                if (entry.has_override_drafts) {
+                    entry.override_drafts.assign(drafts.begin(), drafts.begin() + count);
                 }
-                entry.has_logit_mask   = true;
-                entry.max_valid_drafts = valid_drafts;
-                if (comm != nullptr) {
+                entry.has_logit_mask = col_bits != 0;
+                if (entry.has_logit_mask && comm != nullptr) {
                     peer_mask_buf.push_back(col_bits);
                     peer_mask_buf.insert(peer_mask_buf.end(), entry_peer_masks.begin(),
                                          entry_peer_masks.end());
@@ -2509,7 +2384,7 @@ void Engine::Impl::run_batched_rank0() {
                 options.speculative.backend == SpeculativeBackend::Auto) {
                 auto& entry = plan.decode_entries[0];
                 if (entry.enable_dflash && entry.forced_token < 0 && !entry.has_override_drafts &&
-                    !entry.has_logit_mask && entry.token_filter.ids.empty() &&
+                    entry.max_valid_drafts < 0 && entry.token_filter.ids.empty() &&
                     entry.loop.depth <= 1 && entry.spec_width >= kernels::kSpecTreeMaxDepth) {
                     auto& ctx = active_requests.at(entry.request_id);
                     if (!ctx.lookup_ctx.empty() && ctx.lookup_ctx.back() == entry.last_token) {

@@ -597,6 +597,47 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
     std::cout << "  22 complex schemas + differential oracle ok\n";
 }
 
+void test_masked_verification(const std::shared_ptr<const text::VocabIndex>& vocab) {
+    auto schema = text::CompiledSchema::from_json_schema(R"({"type":"integer"})");
+    const auto token = [&](std::string_view s) {
+        const auto ids = vocab->tokenizer().encode(s, text::EncodeOptions{.parse_added_tokens = false});
+        require(ids.size() == 1, "expected a single synthetic token");
+        return ids[0];
+    };
+    const auto rejected = token("a");
+    const auto digit    = token("2");
+    const auto sign     = token("-");
+    const auto close    = vocab->think_close_token_id();
+    auto check = [&](bool thinking, float temperature, bool replay, std::vector<TokenId> drafts,
+                     std::size_t forced, std::size_t expected, std::vector<std::size_t> masks) {
+        text::StructuredOutputMatcher m(vocab, schema, thinking);
+        std::vector<std::size_t> columns;
+        ResolvedSamplingParameters sampling;
+        sampling.temperature = temperature;
+        sampling.replay_seed = replay;
+        const auto count = m.prepare_verification(
+            drafts, forced, sampling, [&](std::size_t col, const auto& state) {
+                columns.push_back(col);
+                require(!state.is_token_allowed(rejected), "rejected draft must stay masked");
+                require(state.is_token_allowed(digit), "allowed correction missing");
+            });
+        require(count == expected, "wrong masked proposal count");
+        require(columns == masks, "wrong target columns");
+        require(m.is_waiting_for_think_close() == thinking, "lookahead changed the live matcher");
+    };
+    // A soft proposer can draw '2' or 'a'. The invalid draw must reach residual
+    // sampling, and no token following it can be verified.
+    check(false, 1, false, {rejected, digit}, 0, 1, {0});
+    check(false, 1, false, {digit, rejected, digit}, 0, 2, {0, 1});
+    check(false, 1, false, {sign, rejected}, 1, 2, {1});
+    check(true, 1, false, {rejected, close, rejected, digit}, 0, 3, {2});
+    check(true, 1, false, {rejected, digit}, 0, 2, {});
+    check(false, 1, false, {digit}, 0, 1, {0, 1});
+    check(false, 1, false, {}, 0, 0, {0});
+    check(false, 0, false, {rejected}, 0, 0, {0});
+    check(false, 1, true, {rejected}, 0, 0, {0});
+}
+
 void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex>& vocab) {
     auto schema = text::CompiledSchema::from_json_schema(R"({
         "type": "object",
@@ -615,13 +656,11 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
         require(m.is_waiting_for_think_close(), "starts in WaitingForThinkClose");
         const auto think_ids = vocab->tokenizer().encode("Let me think: {broken json! \"unclosed");
         for (TokenId id : think_ids) {
-            require(!m.token_closes_thinking(id), "normal think token does not close thinking");
             require(m.advance_token(id), "advance think token");
             require(m.is_waiting_for_think_close(), "still waiting for think close");
         }
         const TokenId think_close = vocab->think_close_token_id();
         require(think_close >= 0, "synthetic tokenizer has </think>");
-        require(m.token_closes_thinking(think_close), "detects </think> token");
         require(m.advance_token(think_close), "advance </think>");
         require(m.is_active(), "became Active right after </think>");
 
@@ -672,15 +711,18 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
         const auto t1 = vocab->tokenizer().encode("</thi", text::EncodeOptions{.parse_added_tokens = false});
         const auto t2 = vocab->tokenizer().encode("nk>", text::EncodeOptions{.parse_added_tokens = false});
         for (TokenId id : t1) {
-            require(!m.token_closes_thinking(id), "partial </thi does not close");
             require(m.advance_token(id), "advance partial");
         }
-        bool closed = false;
+        std::vector<std::size_t> masked;
+        const auto verified = m.prepare_verification(t2, 0, {}, [&](std::size_t col, const auto&) {
+            masked.push_back(col);
+        });
+        require(verified == t2.size() && masked == std::vector<std::size_t>{t2.size()},
+                "split closing tag masks only the answer");
         for (TokenId id : t2) {
-            if (m.token_closes_thinking(id)) closed = true;
             require(m.advance_token(id), "advance remainder");
         }
-        require(closed && m.is_active(), "split </think> transitions to Active");
+        require(m.is_active(), "split </think> transitions to Active");
     }
 
     // 3. CompactBitmask round-trip across all modes.
@@ -1211,6 +1253,7 @@ int main() {
     auto tok   = make_synthetic_tokenizer();
     auto vocab = text::VocabIndex::build(tok, tok->default_stop_token_ids());
     test_22_schemas(vocab);
+    test_masked_verification(vocab);
     test_thinking_and_fast_forward(vocab);
     test_http_request_validation();
     test_tool_call_parser_hardening();
