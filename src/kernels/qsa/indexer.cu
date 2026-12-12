@@ -566,9 +566,12 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_batched_kernel(
     const int group = min(ScoreWarps, static_cast<int>(gridDim.x) - base);
     if (T_per_seq <= 4 && group > 1 && block_tables && max_pages_per_seq > 0) {
         const int tile_end = (tile_first + tiles_per_cta) * kScoreTileBlocks;
+        // Dense sequences returned above. A sparse follower must not rely on
+        // a dense leader to score even a fully shared prefix tile.
+        const int required = max(tile_end, qsa::kTopBlocks + 1);
         bool full = tile_end <= nb_max;
         for (int i = 0; i < group; ++i) {
-            full &= positions[(base + i + 1) * T_per_seq - 1] >= tile_end * qsa::kBlock - 1;
+            full &= positions[(base + i + 1) * T_per_seq - 1] >= required * qsa::kBlock - 1;
             if constexpr (Split) {
                 full &= cut == split_blocks(positions[(base + i) * T_per_seq], max_blocks);
             }

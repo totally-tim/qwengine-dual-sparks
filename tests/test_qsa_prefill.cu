@@ -105,6 +105,98 @@ void cpu_indexer_reference(const std::vector<__nv_bfloat16>& q_idx,
     std::sort(out_sel.begin(), out_sel.end());
 }
 
+template <class T>
+DeviceBuffer to_device(const std::vector<T>& data) {
+    DeviceBuffer buffer(data.size() * sizeof(data[0]));
+    buffer.copy_from_host(data.data(), buffer.bytes);
+    return buffer;
+}
+
+// A group can straddle the dense cutoff even when every member references
+// the same first 2,048 tokens. The fifth sequence exercises TP2 partitioning
+// while the first four sequences continue to select locally on each rank.
+void test_mixed_indexer_prefix() {
+    constexpr int pages = 4097, blocks = pages * 16;
+    constexpr int short_pages = 64, long_base = 4 * short_pages, max_rows = 5 * 4;
+    const auto zero = __float2bfloat16(0.f);
+    std::vector<__nv_bfloat16> q(max_rows * 512, zero);
+    for (int i = 0; i < max_rows; ++i) q[i * 512] = __float2bfloat16(1.f);
+    // Exactly the first 512 blocks win for every row. Poisoning scores with
+    // zero makes an omitted tile lose to the lower-scoring suffix.
+    std::vector<__nv_bfloat16> keys((long_base + pages) * 16 * 128, zero);
+    for (int p = 0; p < long_base + pages; ++p) {
+        const int logical = p < long_base ? p % short_pages : p - long_base;
+        for (int j = 0; j < 16; ++j) {
+            keys[(16 * p + j) * 128] = __float2bfloat16(logical < 32 ? 2.f : 1.f);
+        }
+    }
+    auto dq = to_device(q), dk = to_device(keys);
+    DeviceBuffer ws(indexer_score_workspace_bytes(max_rows, blocks));
+    DeviceBuffer selected(max_rows * 512 * sizeof(int32_t)), counts(max_rows * sizeof(int32_t));
+    DeviceBuffer left(512 * max_rows * sizeof(comm::TopKPair)), right(left.bytes);
+    std::vector<int32_t> ids(max_rows * 512), sizes(max_rows), want(512);
+    std::iota(want.begin(), want.end(), 0);
+
+    auto run = [&](int width, int last, int short_seq, int layout, bool split) {
+        const int batch = split ? 5 : 2;
+        const int rows = batch * width;
+        const int shared_pages = (last + 1 - width) / 64;
+        std::vector<int32_t> tables(batch * pages), positions(rows);
+        for (int b = 0; b < batch; ++b) {
+            const int pos = b == 4 ? 262144 : b == short_seq ? last + 1 - width : 2304;
+            for (int t = 0; t < width; ++t) positions[b * width + t] = pos + t;
+            for (int p = 0; p < (b == 4 ? pages : short_pages); ++p) {
+                // All private, common prefix, or one divergent page in each 16-page tile.
+                const bool share = b < 4 && p < shared_pages &&
+                                   (layout == 1 || (layout == 2 && p % 16 != 7));
+                tables[b * pages + p] = share ? p : b * short_pages + p;
+            }
+        }
+        auto dp = to_device(positions), dt = to_device(tables);
+        const auto* queries = static_cast<const __nv_bfloat16*>(dq.p);
+        const auto* history = static_cast<const __nv_bfloat16*>(dk.p);
+        const auto* pos = static_cast<const int32_t*>(dp.p);
+        const auto* bt = static_cast<const int32_t*>(dt.p);
+        auto* sel = static_cast<int32_t*>(selected.p);
+        auto* cnt = static_cast<int32_t*>(counts.p);
+        ws.fill(0);
+        selected.fill(0xff);
+        counts.fill(0xff);
+        if (!split) {
+            indexer_score_topk_batched(queries, history, pos, bt, pages, batch, width, blocks,
+                                       ws.p, ws.bytes, sel, cnt, nullptr);
+        } else {
+            auto* a = static_cast<comm::TopKPair*>(left.p);
+            auto* b = static_cast<comm::TopKPair*>(right.p);
+            for (int rank = 0; rank < 2; ++rank) {
+                indexer_score_partition(queries, history, nullptr, nullptr, pos, bt, batch, width,
+                                        rank, blocks, ws.p, ws.bytes, sel, cnt, pages,
+                                        rank ? b : a, nullptr);
+            }
+            indexer_merge_partitions(a, b, rows, sel, nullptr);
+        }
+        selected.copy_to_host(ids.data(), selected.bytes);
+        counts.copy_to_host(sizes.data(), counts.bytes);
+        bool ok = true;
+        for (int t = 0; t < rows; ++t) {
+            ok &= sizes[t] == 512 && std::equal(want.begin(), want.end(), ids.begin() + 512 * t);
+        }
+        require(ok, "mixed indexer prefix width=" + std::to_string(width) +
+                        " last=" + std::to_string(last) + " short_seq=" + std::to_string(short_seq) +
+                        " layout=" + std::to_string(layout) + " split=" + std::to_string(split));
+    };
+    for (int width = 1; width <= 4; ++width) {
+        for (int last : {2050, 2051}) {
+            for (int short_seq : {0, 1}) {
+                for (int layout : {0, 1, 2}) {
+                    run(width, last, short_seq, layout, false);
+                    run(width, last, short_seq, layout, true);
+                }
+            }
+        }
+    }
+}
+
 void test_batched_indexer(int width) {
     constexpr int batch = 11;
     constexpr int pages = 384;
@@ -129,11 +221,6 @@ void test_batched_indexer(int width) {
         }
     }
 
-    auto to_device = [](const auto& data) {
-        DeviceBuffer buffer(data.size() * sizeof(data[0]));
-        buffer.copy_from_host(data.data(), buffer.bytes);
-        return buffer;
-    };
     // Rank 0 wins every all-equal tie, including those spanning the split.
     std::fill_n(q.begin(), 512, __float2bfloat16(0.0f));
     auto dq = to_device(q), dk = to_device(keys), dp = to_device(positions), dt = to_device(tables);
@@ -789,6 +876,7 @@ int main(int argc, char** argv) {
 
     std::cout << "[test_qsa_prefill]\n";
     // Indexer correctness tests (dense, sparse, permuted block_table, ties, all-zero, >81920 blocks)
+    test_mixed_indexer_prefix();
     for (int width : {1, 3, 4, 8, 16}) test_batched_indexer(width);
     test_indexer_case("dense_512", 64, 512, 32, false, false, false, 1);
     test_indexer_case("sparse_8k_id", 256, 32768, 544, false, false, false, 2);
