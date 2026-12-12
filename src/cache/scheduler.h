@@ -354,6 +354,8 @@ private:
     std::uint32_t decode_seq_counter_ = 0;
     std::uint64_t admit_clock_ = 0;
     int consecutive_decode_steps_ = 0;
+    bool decode_due_ = false;
+    std::uint64_t deferred_prefill_ = 0;
     bool step_in_flight_ = false;
     StepPlan::Kind in_flight_kind_ = StepPlan::Kind::Idle;
     std::uint64_t in_flight_prefill_req_ = 0;

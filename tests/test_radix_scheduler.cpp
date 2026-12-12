@@ -1434,6 +1434,74 @@ void test_8_packed_short_prefill_batch() {
                  "bit-exact round-trip, vision/long fallback, 0 leaks)\n";
 }
 
+void test_bounded_short_prefill() {
+    KvBlockAllocator kv(2048);
+    ActiveSlotPool active(32);
+    GdnCheckpointPool gdn(256);
+    DFlashTipCache tips(64);
+    RadixTree tree(kv, gdn, &tips, 2048);
+    SchedulerConfig cfg;
+    cfg.prefill_chunk_size = 512;
+    cfg.checkpoint_interval = 2048;
+    cfg.short_prefill_threshold = 512;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    auto submit = [&](int seed, int prompt, int limit) {
+        RequestSpec r;
+        r.prompt_tokens = make_tokens(seed, prompt);
+        r.max_new_tokens = limit;
+        return sched.submit_request(std::move(r));
+    };
+
+    const auto stream = submit(100, 64, 9);
+    const auto first = sched.next_step();
+    require(first.kind == StepPlan::Kind::PrefillChunk && first.prefill.request_id == stream,
+            "start a stream before the short burst");
+    sched.finish_prefill_chunk({stream, 100});
+
+    // Each burst fills one batch and ends on the first token. Arrivals never drain.
+    for (int i = 0; i < 16; ++i) submit(200 + i, 240, 1);
+    for (int i = 0; i < 8; ++i) {
+        const auto batch = sched.next_step();
+        require(batch.kind == StepPlan::Kind::PrefillBatch && batch.prefill_batch.size() == 2,
+                "admit a short burst in one batch");
+        const std::vector<PrefillChunkResult> results{
+            {batch.prefill_batch[0].request_id, 111}, {batch.prefill_batch[1].request_id, 112}};
+        sched.finish_prefill_batch(results);
+        const auto decode = sched.next_step();
+        require(decode.kind == StepPlan::Kind::DecodeBatch && decode.decode_entries.size() == 1 &&
+                    decode.decode_entries[0].request_id == stream,
+                "an uninterrupted stream of short prompts must yield to the active decoder");
+        const std::vector<DecodeStepResult> tokens{{stream, {101}, false}};
+        (void)sched.finish_decode_step(tokens);
+    }
+    require(sched.empty(), "stream and 16 short prompts completed");
+
+    const auto long_id = submit(500, 8192, 1);
+    // The aligned prompt splits at 448: promoting it must not displace the older prompt twice.
+    const auto split = submit(600, 512, 1);
+    const auto short_id = submit(601, 480, 1);
+    for (int i = 0; i < 3; ++i) {
+        const auto quick = sched.next_step();
+        require(quick.kind == StepPlan::Kind::PrefillChunk &&
+                    quick.prefill.request_id == (i < 2 ? split : short_id),
+                "a short arrival can bypass a cold long prompt");
+        sched.finish_prefill_chunk({quick.prefill.request_id,
+                                    quick.prefill.is_final_chunk ? std::optional<TokenId>(111)
+                                                                 : std::nullopt});
+        const auto cold = sched.next_step();
+        require(cold.kind == StepPlan::Kind::PrefillChunk && cold.prefill.request_id == long_id &&
+                    cold.prefill.start_pos == static_cast<std::uint32_t>(i * 512),
+                "one bypass must leave the oldest prefill a turn even without a decoder");
+        sched.finish_prefill_chunk({long_id, std::nullopt});
+    }
+    require(sched.cancel_request(long_id), "cancel long prompt");
+    require(sched.next_step().kind == StepPlan::Kind::Idle && sched.empty(), "drain burst test");
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+            "no resources held after burst cancellation");
+}
+
 void test_admission_without_reclaimable_pages() {
     KvBlockAllocator kv(2);
     ActiveSlotPool active(1);
@@ -2070,6 +2138,7 @@ int main() {
     test_6_cancellation_and_preemption_leak_check();
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
+    test_bounded_short_prefill();
     test_tip_lookup_at_restore();
     test_admission_without_reclaimable_pages();
     test_9_adaptive_mixed_chunking_and_warm_batch();

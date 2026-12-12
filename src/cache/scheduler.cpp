@@ -1511,7 +1511,11 @@ StepPlan Scheduler::next_step() {
     reap_cancelled();
     admit_waiting();
 
-    if (decoding_.empty() && prefilling_.empty()) {
+    if (prefilling_.empty()) {
+        consecutive_decode_steps_ = 0;
+        decode_due_ = false;
+        deferred_prefill_ = 0;
+        if (!decoding_.empty()) return build_decode_step();
         StepPlan idle;
         idle.kind = StepPlan::Kind::Idle;
         idle.step_id = ++step_id_;
@@ -1519,47 +1523,35 @@ StepPlan Scheduler::next_step() {
         return idle;
     }
 
-    if (!decoding_.empty() && prefilling_.empty()) {
-        consecutive_decode_steps_ = 0;
-        return build_decode_step();
+    // Let a short burst (including warm hits) jump the queue once. Even a
+    // continuous supply must leave a turn for the stream and the skipped head.
+    auto next = prefilling_.end();
+    if (deferred_prefill_ != 0) {
+        // A promoted warm tail can itself span several checkpoint boundaries.
+        next = std::find(prefilling_.begin(), prefilling_.end(), deferred_prefill_);
+    }
+    bool fast = false;
+    if (next == prefilling_.end() && (!decode_due_ || decoding_.empty()) &&
+        config_.short_prefill_threshold > 0) {
+        next = std::find_if(prefilling_.begin(), prefilling_.end(), [&](std::uint64_t id) {
+            const auto& req = running_.at(id);
+            return req.prompt_tokens.size() - req.matched_tokens <=
+                   static_cast<std::size_t>(config_.short_prefill_threshold);
+        });
+        fast = next != prefilling_.end();
     }
 
-    // Short-Prompt Fast Admission: run before the decoding_.empty() check so newly arrived short
-    // prompts (or warm prefix hits) preempt an active multi-chunk long cold prefill (e.g. 128K)
-    // on the very next chunk boundary (~0.3 s) even when no request is decoding yet, pack together
-    // into PrefillBatch, and start decoding immediately while the long prefill interleaves 2:1.
-    if (!prefilling_.empty() && config_.short_prefill_threshold > 0) {
-        for (auto it = prefilling_.begin(); it != prefilling_.end(); ++it) {
-            const auto rit = running_.find(*it);
-            if (rit == running_.end()) continue;
-            const RunningRequest& req = rit->second;
-            const std::uint32_t prompt_len = static_cast<std::uint32_t>(req.prompt_tokens.size());
-            const std::uint32_t total_uncached =
-                (prompt_len > req.matched_tokens) ? (prompt_len - req.matched_tokens) : 0u;
-            if (total_uncached <= static_cast<std::uint32_t>(config_.short_prefill_threshold)) {
-                if (it != prefilling_.begin()) {
-                    const std::uint64_t fast_id = *it;
-                    prefilling_.erase(it);
-                    prefilling_.push_front(fast_id);
-                }
-                return build_prefill_step();
-            }
-        }
-    }
-
-    if (decoding_.empty() && !prefilling_.empty()) {
-        consecutive_decode_steps_ = 0;
-        return build_prefill_step();
-    }
-
-    // Both decoding_ and prefilling_ are active: decode-priority interleaving.
-    // Run `decode_priority_ratio` DecodeBatch steps per 1 PrefillChunk step so active decoding
-    // streams never stall even during a 128K cold prefill.
-    if (consecutive_decode_steps_ < config_.decode_priority_ratio) {
+    if (!fast && !decoding_.empty() && consecutive_decode_steps_ < config_.decode_priority_ratio) {
         ++consecutive_decode_steps_;
+        decode_due_ = false;
         return build_decode_step();
     }
     consecutive_decode_steps_ = 0;
+    decode_due_ = fast && !decoding_.empty();
+    deferred_prefill_ = fast && next != prefilling_.begin() ? prefilling_.front() : 0;
+    if (next != prefilling_.end() && next != prefilling_.begin()) {
+        std::rotate(prefilling_.begin(), next, next + 1);
+    }
     return build_prefill_step();
 }
 
