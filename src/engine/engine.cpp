@@ -2251,15 +2251,14 @@ void Engine::Impl::run_batched_rank0() {
 
                 std::uint8_t col_bits = 0;
                 std::vector<std::uint8_t> entry_peer_masks;
-                auto mask_column = [&](std::size_t col, const text::StructuredOutputMatcher& state) {
+                auto mask_column = [&](std::size_t col, const auto&) {
                     col_bits |= static_cast<std::uint8_t>(1u << col);
-                    fill_and_slice_mask(state, column_mask(col),
-                                        comm ? &entry_peer_masks : nullptr);
+                    slice_mask(column_mask(col), comm ? &entry_peer_masks : nullptr);
                 };
                 // Even before </think>, only the inspected chain can be used. An uninspected
                 // tree sibling or lookup could cross into the answer without a mask.
                 const auto count = ctx.matcher.prepare_verification(
-                    drafts, entry.forced_count, entry.sampling, mask_column);
+                    drafts, entry.forced_count, entry.sampling, full_mask_buf, mask_column);
                 entry.max_valid_drafts = static_cast<std::int32_t>(count);
                 if (entry.has_override_drafts) {
                     entry.override_drafts.assign(drafts.begin(), drafts.begin() + count);

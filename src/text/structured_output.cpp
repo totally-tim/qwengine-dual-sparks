@@ -2939,9 +2939,22 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
         return out;
     }
 
-    // Case 2: Single active thread -> greedily collect the longest uniquely forced structural /
-    // literal byte prefix (e.g. '{"first_key":"', ',"next_key":', const/enum prefixes, '}}').
-    if (threads_.size() != 1) return out;
+    // Retokenize from the same boundary as plain decoding after each step.
+    // The byte cap, a split scalar and the tokenizer's word boundaries can all
+    // change the next ID even when the emitted JSON bytes are identical.
+    auto next = next_forced_token();
+    if (!next) return out;
+    StructuredOutputMatcher scratch = *this;
+    while (next && scratch.advance_token(*next)) {
+        out.push_back(*next);
+        if (out.size() == max_tokens || scratch.is_root_done()) break;
+        next = scratch.next_forced_token();
+    }
+    return out;
+}
+
+std::optional<TokenId> StructuredOutputMatcher::next_forced_token() const {
+    if (threads_.size() != 1) return std::nullopt;
 
     constexpr std::size_t kMaxForcedBytes = 64;
     std::string forced_bytes;
@@ -2957,13 +2970,6 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
         cur = std::move(next_threads[0]);
         return true;
     };
-    auto advance_forced_span = [&](std::string_view sv) -> bool {
-        for (char ch : sv) {
-            if (forced_bytes.size() >= kMaxForcedBytes) return false;
-            if (!advance_forced_byte(static_cast<unsigned char>(ch))) return false;
-        }
-        return true;
-    };
     auto try_expect_value = [&](std::uint32_t schema_id) -> bool {
         const auto& node = schema_->node(schema_id);
         switch (node.kind) {
@@ -2977,15 +2983,10 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
         case CompiledSchema::NodeKind::String:
             return advance_forced_byte('"');
         case CompiledSchema::NodeKind::LiteralSet: {
-            if (node.literals.empty()) return false;
-            const std::string& a  = node.literals.front();
-            const std::string& b  = node.literals.back();
-            std::size_t lcp       = 0;
-            const std::size_t lim = std::min(a.size(), b.size());
-            while (lcp < lim && a[lcp] == b[lcp]) ++lcp;
-            if (lcp == 0) return false;
-            const std::size_t take = std::min(lcp, kMaxForcedBytes - forced_bytes.size());
-            return take > 0 && advance_forced_span(std::string_view(a).substr(0, take));
+            const auto& lits = node.literals;
+            if (lits.empty() || lits.front().empty() || lits.back().empty() ||
+                lits.front().front() != lits.back().front()) return false;
+            return advance_forced_byte(static_cast<unsigned char>(lits.front().front()));
         }
         default:
             return false;
@@ -3076,28 +3077,23 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
         }
 
         case Frame::Kind::LiteralBody: {
-            if (f.flag) {
-                const std::string& key = schema_->node(f.schema_id).properties[f.prop_idx].json_key;
-                if (f.count < key.size()) {
-                    const std::size_t rem  = key.size() - f.count;
-                    const std::size_t take = std::min(rem, kMaxForcedBytes - forced_bytes.size());
-                    progressed = take > 0 && advance_forced_span(std::string_view(key).substr(f.count, take));
-                }
-            } else {
-                const auto& lits = schema_->node(f.schema_id).literals;
-                if (f.prop_idx < f.hi_idx && lits[f.prop_idx].size() > f.count) {
-                    const std::string& a  = lits[f.prop_idx];
-                    const std::string& b  = lits[f.hi_idx - 1];
-                    std::size_t lcp       = f.count;
-                    const std::size_t lim = std::min(a.size(), b.size());
-                    while (lcp < lim && a[lcp] == b[lcp]) ++lcp;
-                    if (lcp > f.count) {
-                        const std::size_t take =
-                            std::min(lcp - f.count, kMaxForcedBytes - forced_bytes.size());
-                        progressed = take > 0 && advance_forced_span(std::string_view(a).substr(f.count, take));
-                    }
-                }
-            }
+            // Every literal in the sorted interval shares the prefix of its two
+            // endpoints. Consuming that span changes only the byte position.
+            const auto& node = schema_->node(f.schema_id);
+            if (!f.flag && f.prop_idx >= f.hi_idx) break;
+            const auto& first = f.flag ? node.properties[f.prop_idx].json_key
+                                       : node.literals[f.prop_idx];
+            const bool single = f.flag || f.prop_idx + 1 == f.hi_idx;
+            const auto& last = single ? first : node.literals[f.hi_idx - 1];
+            const auto limit = std::min({first.size(), last.size(),
+                                         f.count + kMaxForcedBytes - forced_bytes.size()});
+            std::size_t end = f.count;
+            while (end < limit && first[end] == last[end]) ++end;
+            if (end == f.count) break;
+            forced_bytes.append(first, f.count, end - f.count);
+            if (single && end == first.size()) cur.stack.pop_back();
+            else cur.stack.back().count = static_cast<std::uint32_t>(end);
+            progressed = true;
             break;
         }
 
@@ -3128,27 +3124,17 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
     while (complete < forced_bytes.size()) {
         const auto lead = static_cast<unsigned char>(forced_bytes[complete]);
         std::uint8_t rem = 0, lo, hi;
-        if (lead >= 0x80 && !utf8_lead_info(lead, rem, lo, hi)) return out;
+        if (lead >= 0x80 && !utf8_lead_info(lead, rem, lo, hi)) return std::nullopt;
         if (complete + rem >= forced_bytes.size()) break;
         complete += rem + 1;
     }
-    if (complete == 0) return out;
+    if (complete == 0) return std::nullopt;
 
     const auto encoded = vocab_->tokenizer().encode(
-        std::string_view(forced_bytes).substr(0, complete), EncodeOptions{.parse_added_tokens = false});
-    if (encoded.empty()) return out;
-
-    // Validate every forced token on a scratch copy of the matcher.
-    StructuredOutputMatcher scratch = *this;
-    out.reserve(std::min(encoded.size(), max_tokens));
-    for (int raw_id : encoded) {
-        if (out.size() >= max_tokens) break;
-        const auto tid = static_cast<TokenId>(raw_id);
-        if (!scratch.advance_token(tid)) break;
-        out.push_back(tid);
-        if (scratch.is_root_done()) break;
-    }
-    return out;
+        std::string_view(forced_bytes).substr(0, complete),
+        EncodeOptions{.parse_added_tokens = false, .max_tokens = 1});
+    if (encoded.empty()) return std::nullopt;
+    return static_cast<TokenId>(encoded.front());
 }
 
 // -----------------------------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 #include "qwengine/types.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -296,17 +297,36 @@ public:
     [[nodiscard]] std::size_t prepare_verification(std::span<const TokenId> drafts,
                                                    std::size_t forced,
                                                    const ResolvedSamplingParameters& sampling,
+                                                   std::span<std::uint32_t> mask,
                                                    Emit emit) const {
+        if (!valid() || mask.size() < vocab_->mask_words()) {
+            throw std::invalid_argument("prepare_verification: invalid vocab or mask size");
+        }
+        const bool residual = sampling.temperature > 0 && !sampling.replay_seed;
         StructuredOutputMatcher scratch = *this;
         for (std::size_t col = 0;; ++col) {
             if (col >= forced && scratch.needs_token_mask()) {
+                // A verified prefix can enter a new fast-forward region. Plain
+                // decode would force its first token, even if whitespace, another
+                // tokenization or a second EOS is also legal in the grammar.
+                const auto next = col > 0 ? scratch.compute_forced_tokens(1) : std::vector<TokenId>{};
+                if (next.empty()) {
+                    scratch.fill_token_mask(mask.data(), mask.size());
+                } else {
+                    std::fill(mask.begin(), mask.end(), 0u);
+                    const auto id = next.front();
+                    mask[id >> 5] = 1u << (id & 31);
+                }
                 emit(col, scratch);
                 if (scratch.is_root_done() || scratch.phase() == Phase::Finished) return col;
+                if (!next.empty() && col < drafts.size() && drafts[col] != next.front()) {
+                    return col + residual;
+                }
             }
             if (col == drafts.size()) return col;
             if (!scratch.advance_token(drafts[col])) {
                 if (col < forced) throw std::logic_error("illegal forced schema token");
-                return col + (sampling.temperature > 0 && !sampling.replay_seed ? 1 : 0);
+                return col + residual;
             }
         }
     }
@@ -381,6 +401,7 @@ public:
 
 private:
     void init_active();
+    [[nodiscard]] std::optional<TokenId> next_forced_token() const;
     [[nodiscard]] bool advance_answer(std::string_view bytes);
     [[nodiscard]] bool test_token_on_threads(TokenId id, std::string_view bytes, bool is_eos) const;
     std::string_view add_literal_candidates(std::string_view remaining,

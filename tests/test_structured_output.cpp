@@ -129,6 +129,14 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(bool merge_close
     add_merge("\"", "\n");
     add_merge("\",", "\n");
 
+    for (int n = 1; n <= 32; n *= 2) {
+        const auto run = std::string(n, 'x');
+        add_merge(run, run);
+    }
+    add_merge("\x9f", "\x98");
+    add_merge("\x9f\x98", "\x80");
+    add_merge("!", "f");
+
     const int eos_im_end   = next_id++;
     const int eos_eot      = next_id++;
     const int tok_think_o  = next_id++;
@@ -867,6 +875,7 @@ void test_masked_verification(const std::shared_ptr<const text::VocabIndex>& voc
     const auto digit    = token("2");
     const auto sign     = token("-");
     const auto close    = vocab->think_close_token_id();
+    std::vector<std::uint32_t> mask(vocab->mask_words());
     auto check = [&](bool thinking, float temperature, bool replay, std::vector<TokenId> drafts,
                      std::size_t forced, std::size_t expected, std::vector<std::size_t> masks) {
         text::StructuredOutputMatcher m(vocab, schema, thinking);
@@ -875,10 +884,10 @@ void test_masked_verification(const std::shared_ptr<const text::VocabIndex>& voc
         sampling.temperature = temperature;
         sampling.replay_seed = replay;
         const auto count = m.prepare_verification(
-            drafts, forced, sampling, [&](std::size_t col, const auto& state) {
+            drafts, forced, sampling, mask, [&](std::size_t col, const auto&) {
                 columns.push_back(col);
-                require(!state.is_token_allowed(rejected), "rejected draft must stay masked");
-                require(state.is_token_allowed(digit), "allowed correction missing");
+                require(!(mask[rejected >> 5] & (1u << (rejected & 31))), "rejected draft must stay masked");
+                require(mask[digit >> 5] & (1u << (digit & 31)), "allowed correction missing");
             });
         require(count == expected, "wrong masked proposal count");
         require(columns == masks, "wrong target columns");
@@ -895,6 +904,71 @@ void test_masked_verification(const std::shared_ptr<const text::VocabIndex>& voc
     check(false, 1, false, {}, 0, 0, {0});
     check(false, 0, false, {rejected}, 0, 0, {0});
     check(false, 1, true, {rejected}, 0, 0, {0});
+}
+
+void test_verified_fast_forward(const std::shared_ptr<const text::VocabIndex>& vocab) {
+    const auto schema = text::CompiledSchema::from_json_schema(R"({
+        "type":"object", "properties":{"name":{"type":"string"}},
+        "required":["name"], "additionalProperties":false
+    })");
+    const auto close = vocab->think_close_token_id();
+    const auto space = vocab->tokenizer().encode(" ").at(0);
+    std::vector<std::uint32_t> mask(vocab->mask_words());
+    for (int mode = 0; mode < 3; ++mode) {
+        ResolvedSamplingParameters sampling;
+        sampling.temperature = mode == 0 ? 0 : 1;
+        sampling.replay_seed = mode == 2;
+        for (auto prefix : {std::vector<TokenId>{close},
+                            vocab->tokenizer().encode(R"({"name":"Ada")"),
+                            vocab->tokenizer().encode(R"({"name":"Ada"})")}) {
+            text::StructuredOutputMatcher m(vocab, schema, prefix.front() == close);
+            const auto forced = m.compute_forced_tokens().size();
+            auto plain = m;
+            for (auto id : prefix) require(plain.advance_token(id), "valid speculative prefix");
+            const auto next = plain.compute_forced_tokens(1);
+            require(next.size() == 1, "prefix must enter a forced state");
+            std::vector<std::uint32_t> expected(mask.size());
+            expected[next[0] >> 5] = 1u << (next[0] & 31);
+            plain.fill_token_mask(mask.data(), mask.size());
+            require(mask != expected, "fixture must allow a noncanonical continuation");
+
+            const auto end = prefix.size();
+            auto check = [&](std::size_t expected_count) {
+                bool seen = false;
+                const auto count = m.prepare_verification(
+                    prefix, forced, sampling, mask, [&](std::size_t col, const auto&) {
+                        if (col == end) {
+                            seen = true;
+                            require(mask == expected, "verified fast-forward must equal plain decode");
+                        }
+                    });
+                require(seen && count == expected_count, "wrong forced column or proposal count");
+            };
+            check(end);  // Bonus after a fully accepted prefix.
+            if (!plain.is_root_done()) {
+                require(plain.is_token_allowed(space), "space must be grammar-valid");
+                prefix.push_back(space);
+                prefix.push_back(next[0]);
+                check(end + (mode == 1));  // Only a soft rejection retains the proposal.
+            }
+        }
+    }
+
+    // A rolling 64-byte cap, a split scalar or a changed word boundary
+    // can retokenize a suffix even though it spells the same literal.
+    for (const auto& value : {std::string(100, 'x'), std::string("😀"), std::string("!foo")}) {
+        const auto schema = text::CompiledSchema::from_json_schema(Json{{"const", value}}.dump());
+        text::StructuredOutputMatcher plain(vocab, schema, false);
+        const auto wide = plain.compute_forced_tokens(7);
+        std::vector<TokenId> expected;
+        while (expected.size() < 7 && !plain.is_root_done()) {
+            const auto next = plain.compute_forced_tokens(1);
+            if (next.empty()) break;
+            expected.push_back(next[0]);
+            require(plain.advance_token(next[0]), "advance one forced literal token");
+        }
+        require(!expected.empty() && wide == expected, "forced token IDs must agree across widths");
+    }
 }
 
 void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex>& vocab) {
@@ -929,7 +1003,8 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
         ResolvedSamplingParameters sampling;
         sampling.temperature = 1;
         std::vector<std::size_t> columns;
-        const auto count = m.prepare_verification(bad, 0, sampling, [&](std::size_t col, const auto& state) {
+        std::vector<std::uint32_t> mask(merged->mask_words());
+        const auto count = m.prepare_verification(bad, 0, sampling, mask, [&](std::size_t col, const auto& state) {
             columns.push_back(col);
             require(!state.is_token_allowed(bad[0]), "invalid crossing has zero target mass");
         });
@@ -937,7 +1012,7 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
                 "sampled invalid crossing must reach residual correction");
         columns.clear();
         const auto end = encode(">");
-        const auto accepted = m.prepare_verification(end, 0, {}, [&](std::size_t col, const auto& state) {
+        const auto accepted = m.prepare_verification(end, 0, {}, mask, [&](std::size_t col, const auto& state) {
             columns.push_back(col);
             require(state.is_waiting_for_think_close() == (col == 0), "crossing before answer");
         });
@@ -1026,6 +1101,7 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
             require(m.advance_token(id), "advance split emoji");
         }
         require(m.is_root_done(), "Unicode literal finished");
+
     }
 
     // 2. Split </think> across non-special text tokens (fallback path).
@@ -1037,7 +1113,8 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
             require(m.advance_token(id), "advance partial");
         }
         std::vector<std::size_t> masked;
-        const auto verified = m.prepare_verification(t2, 0, {}, [&](std::size_t col, const auto&) {
+        std::vector<std::uint32_t> mask(vocab->mask_words());
+        const auto verified = m.prepare_verification(t2, 0, {}, mask, [&](std::size_t col, const auto&) {
             masked.push_back(col);
         });
         require(verified == t2.size() && masked == std::vector<std::size_t>{t2.size()},
@@ -1538,6 +1615,7 @@ void test_real_qwen4_vocab_oracle_and_perf() {
     require(vocab->think_close_token_id() == 248069, "Qwen4 </think> token id == 248069");
     require(fe.thinking_close_compact_tokens().size() <= 4,
             "Qwen4 compact thinking close <= 4 tokens");
+    test_verified_fast_forward(vocab);
     test_compact_thinking_soft_landing_on_frontend(fe);
 #if !defined(__SANITIZE_ADDRESS__)
     require(idx_ms < 500.0, "VocabIndex::build must be fast");
@@ -1661,6 +1739,7 @@ int main() {
     test_constraint_intersections(vocab);
     test_literal_prefix_masks(vocab);
     test_masked_verification(vocab);
+    test_verified_fast_forward(vocab);
     test_thinking_and_fast_forward(vocab);
     test_http_request_validation();
     test_tool_call_parser_hardening();
