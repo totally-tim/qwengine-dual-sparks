@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 import zlib
 
-from bench_tp2 import check_usage, inventory_row, require, server_info
+from bench_tp2 import check_usage, inventory_row, read_stream, require, server_info
 
 
 def parse_object(raw, *, parse_float=float):
@@ -39,6 +39,9 @@ def post(url, path, body):
     req = urllib.request.Request(url + path, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=900) as response:
+        if body.get("stream"):
+            require(response.headers.get_content_type() == "text/event-stream", "expected SSE")
+            return read_stream(response, body["model"])
         return json.load(response)
 
 
@@ -143,6 +146,9 @@ def weather(args, n, index, case, barrier):
         prompt = (f"{label} {n} version {index}. What is the current weather in {city}? "
                   f"Use the weather function with city {city}.")
         options = dict(tools=[city_tool("weather")], tool_choice="auto", limit=100)
+    streaming = n == 6 and index % 2 == 1
+    if streaming:
+        options.update(stream=True, stream_options=dict(include_usage=True))
     barrier.wait(timeout=15)
     message, stats = chat(args, prompt, **options)
     calls = message.get("tool_calls") or []
@@ -153,7 +159,8 @@ def weather(args, n, index, case, barrier):
     fn = calls[0]["function"]
     require(fn["name"] == target and parse_object(fn["arguments"]) == {"city": city},
             f"wrong call in {case} at batch {n}, request {index}")
-    return dict(case=case, concurrency=n, index=index, city=city, function=target, **stats)
+    return dict(case=case, concurrency=n, index=index, city=city, function=target,
+                stream=streaming, **stats)
 
 
 CASES = [

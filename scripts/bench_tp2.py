@@ -66,10 +66,10 @@ def check_usage(usage, timings):
     return prompt, cached, generated, thinking
 
 
-def stream(response, model, start, limit, needle=None, first_text=None):
-    usage = finish = timings = None
-    first_answer = None
-    stamps, chunks = [], []
+def read_stream(response, model, on_text=None):
+    """Check qwengine's SSE sequence and reconstruct the single chat choice."""
+    identity = usage = finish = timings = None
+    content, reasoning, calls = [], [], []
     for line in response:
         line = line.strip()
         if not line or line.startswith(b":"):
@@ -78,9 +78,25 @@ def stream(response, model, start, limit, needle=None, first_text=None):
         if line == b"data: [DONE]":
             break
         event = json.loads(line[6:])
-        require(event["model"] == model, f"unexpected model {event['model']}")
+        require(isinstance(event, dict), "expected a stream object")
+        if "error" in event:
+            error = event["error"]
+            require(isinstance(error, dict), "malformed stream error")
+            raise ValueError(f"server ended stream with {error.get('code')}")
+        require(event.get("model") == model and event.get("object") == "chat.completion.chunk",
+                "wrong stream model or object")
+        if identity is None:
+            identity = event.get("id")
+            require(isinstance(identity, str) and identity and len(event["choices"]) == 1,
+                    "missing stream identity")
+            first = event["choices"][0]
+            require(first["index"] == 0 and first["finish_reason"] is None and
+                    first["delta"] == {"role": "assistant", "content": ""} and
+                    event.get("usage") is None, "missing initial assistant role")
+            continue
+        require(event.get("id") == identity, "reply ID changed during stream")
         if event.get("usage") is not None:
-            require(finish and not event["choices"] and usage is None, "out-of-order usage")
+            require(finish and event["choices"] == [] and usage is None, "out-of-order usage")
             usage = event["usage"]
             timings = event["timings"]
             continue
@@ -88,22 +104,58 @@ def stream(response, model, start, limit, needle=None, first_text=None):
         choice = event["choices"][0]
         require(choice["index"] == 0, "unexpected choice index")
         delta = choice["delta"]
-        text = delta.get("content") or delta.get("reasoning_content")
-        if text:
-            stamps.append(time.perf_counter())
-            chunks.append(text)
-            if delta.get("content") and first_answer is None:
-                first_answer = stamps[-1] - start
-            if len(stamps) == 1 and first_text is not None:
-                first_text.set()
-        if choice["finish_reason"]:
-            finish = choice["finish_reason"]
+        finish = choice["finish_reason"]
+        if finish is not None:
+            require(finish and not delta and (finish == "tool_calls") == bool(calls),
+                    "inconsistent stream finish")
+            continue
+        require(not calls and len(delta) == 1, "unexpected delta after role or calls")
+        if "tool_calls" in delta:
+            calls = delta["tool_calls"]
+            require(isinstance(calls, list) and calls, "empty tool call delta")
+            ids = set()
+            for i, call in enumerate(calls):
+                require(type(call.get("index")) is int and call["index"] == i and
+                        isinstance(call.get("id"), str) and call["id"] and call["id"] not in ids,
+                        "invalid tool call sequence")
+                ids.add(call["id"])
+            continue
+        thinking = "reasoning_content" in delta
+        require(not thinking or not content, "reasoning after answer")
+        text = delta.get("reasoning_content" if thinking else "content")
+        require(isinstance(text, str) and text, "missing text delta")
+        if on_text is not None:
+            on_text(thinking)
+        (reasoning if thinking else content).append(text)
     else:
         raise ValueError("stream ended before [DONE]")
+    require(usage and timings, "missing stream accounting")
+    message = dict(role="assistant", content="".join(content), reasoning_content="".join(reasoning),
+                   tool_calls=calls)
+    return dict(id=identity, model=model, choices=[dict(index=0, finish_reason=finish, message=message)],
+                usage=usage, timings=timings)
+
+
+def stream(response, model, start, limit, needle=None, first_text=None):
+    first_answer = None
+    stamps = []
+
+    def observe(thinking):
+        nonlocal first_answer
+        stamps.append(time.perf_counter())
+        if not thinking and first_answer is None:
+            first_answer = stamps[-1] - start
+        if len(stamps) == 1 and first_text is not None:
+            first_text.set()
+
+    result = read_stream(response, model, observe)
     end = time.perf_counter()
-    require(usage and timings and len(stamps) > 1, "missing usage, timings or text")
-    prompt, cached, n, thinking = check_usage(usage, timings)
-    output = "".join(chunks)
+    choice = result["choices"][0]
+    message, finish = choice["message"], choice["finish_reason"]
+    require(len(stamps) > 1 and not message["tool_calls"], "expected a text stream")
+    timings = result["timings"]
+    prompt, cached, n, thinking = check_usage(result["usage"], timings)
+    output = message["reasoning_content"] + message["content"]
     require(output.strip() and "\x00" not in output, "empty or corrupt output")
     if needle:
         require(finish == "stop" and not thinking and output.strip() == needle and 0 < n <= limit,

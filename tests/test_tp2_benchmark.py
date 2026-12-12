@@ -13,19 +13,29 @@ from unittest.mock import patch
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from bench_tp2 import session_prompts, session_waves, stream
+from bench_tp2 import read_stream, session_prompts, session_waves, stream
 from check_tp2 import color_grid, parse_object, verify_bounds, verify_grid
 
 
+def event(**fields):
+    return dict(model="test", id="reply-1", object="chat.completion.chunk", **fields)
+
+
 def choice(text, finish=None):
-    return dict(model="test", choices=[dict(index=0, finish_reason=finish, delta=dict(content=text))])
+    return event(choices=[dict(index=0, finish_reason=finish,
+                               delta={} if finish else dict(content=text))])
+
+
+def frames(events, done=True):
+    first = event(choices=[dict(index=0, finish_reason=None, delta=dict(role="assistant", content=""))])
+    data = [b"data: " + json.dumps(row).encode() for row in [first, *events]]
+    if done:
+        data.append(b"data: [DONE]")
+    return data
 
 
 def read(events, done=True, needle=None):
-    data = [b"data: " + json.dumps(row).encode() for row in events]
-    if done:
-        data.append(b"data: [DONE]")
-    return stream(data, "test", time.perf_counter(), 16, needle)
+    return stream(frames(events, done), "test", time.perf_counter(), 16, needle)
 
 
 class ServingChecks(unittest.TestCase):
@@ -33,8 +43,8 @@ class ServingChecks(unittest.TestCase):
         usage = dict(prompt_tokens=132000, prompt_tokens_details=dict(cached_tokens=0),
                      completion_tokens=16, completion_tokens_details=dict(reasoning_tokens=0),
                      total_tokens=132016)
-        summary = dict(model="test", choices=[], usage=usage,
-                       timings=dict(predicted_n=16, prompt_n=132000, cache_n=0))
+        summary = event(choices=[], usage=usage,
+                        timings=dict(predicted_n=16, prompt_n=132000, cache_n=0))
         self.rows = [choice("id"), choice("value"), choice("", "length"), summary]
 
     def test_text_and_retrieval(self):
@@ -108,6 +118,42 @@ class ServingChecks(unittest.TestCase):
                 read(rows)
         with self.assertRaises(ValueError):
             read(self.rows, done=False)
+
+    def test_require_one_reply(self):
+        x, y, end, summary = self.rows
+        reasoning = choice("")
+        reasoning["choices"][0]["delta"] = dict(reasoning_content="why")
+        for bad in (dict(y, id="reply-2"), dict(y, object="chat.completion"), reasoning,
+                    {"error": {"code": "incomplete_tool_call"}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                read([x, bad, end, summary])
+        for data in (frames(self.rows)[1:], frames([])[:1] + frames(self.rows)):
+            with self.assertRaises(ValueError):
+                stream(data, "test", time.perf_counter(), 16)
+
+    def test_streamed_tool_calls(self):
+        def chunk(**delta):
+            return event(choices=[dict(index=0, finish_reason=None, delta=delta)])
+
+        calls = [dict(index=i, id=f"call-{i}", type="function",
+                      function=dict(name="weather", arguments=json.dumps(dict(city=city))))
+                 for i, city in enumerate(("Tokyo", "Oslo"))]
+        group = chunk(tool_calls=calls)
+        end = choice("", "tool_calls")
+        summary = self.rows[-1]
+        rows = [chunk(reasoning_content="a"), chunk(reasoning_content="b"), group, end, summary]
+        reply = read_stream(frames(rows), "test")
+        message = reply["choices"][0]["message"]
+        self.assertEqual(message["tool_calls"], calls)
+        self.assertEqual(message["reasoning_content"], "ab")
+        self.assertEqual(message["content"], "")
+        for bad in ([group, self.rows[0], end], [group, group, end], [group, choice("", "stop")],
+                    [chunk(tool_calls=[]), end], [end], [chunk(tool_calls=calls[::-1]), end],
+                    [chunk(tool_calls=[dict(calls[0], id=42)]), end],
+                    [chunk(tool_calls=[dict(calls[0], index=False)]), end],
+                    [chunk(tool_calls=[calls[0], dict(calls[1], id="call-0")]), end]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                read_stream(frames([*bad, summary]), "test")
 
     def test_reject_inconsistent_work(self):
         changes = [
