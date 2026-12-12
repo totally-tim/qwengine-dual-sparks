@@ -38,6 +38,15 @@ std::uintptr_t align_up_addr(std::uintptr_t addr, std::size_t align) {
     return with_mask & ~static_cast<std::uintptr_t>(mask);
 }
 
+// Pageable uploads and fills can outlive their host call. The model uses
+// non-blocking CUDA streams, which do not wait for the default stream.
+void settle_initialization() {
+    const auto err = cudaStreamSynchronize(nullptr);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("device buffer initialization failed", err));
+    }
+}
+
 void free_device(void*& ptr) noexcept {
     if (ptr != nullptr) {
         log_cuda_error("cudaFree", cudaFree(ptr));
@@ -90,6 +99,7 @@ void DeviceBuffer::fill(int byte_value) {
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaMemset failed", err));
     }
+    settle_initialization();
 }
 
 void DeviceBuffer::copy_from_host(const void* source, std::size_t count, std::size_t byte_offset) {
@@ -100,13 +110,7 @@ void DeviceBuffer::copy_from_host(const void* source, std::size_t count, std::si
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaMemcpy host-to-device failed", err));
     }
-    // Pageable H2D copies may return before the device transfer completes. Settle the
-    // default stream before callers submit consumers on non-blocking streams.
-    const cudaError_t settled = cudaStreamSynchronize(nullptr);
-    if (settled != cudaSuccess) {
-        throw std::runtime_error(
-            cuda_error_message("host-to-device copy synchronization failed", settled));
-    }
+    settle_initialization();
 }
 
 void DeviceBuffer::copy_to_host(void* destination, std::size_t count,

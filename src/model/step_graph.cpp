@@ -111,7 +111,7 @@ void StepRunner::set_sampling(const k::SamplingConfig& config, std::span<const i
     } else {
         std::vector<int32_t> counts(dims::kVocab);
         for (auto tok : prompt) counts.at(static_cast<std::size_t>(tok)) = k::kPromptSeen;
-        CUDA_CHECK(cudaMemcpy(token_counts_, counts.data(), counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        dev_.copy_from_host(counts.data(), counts.size() * sizeof(int32_t), dev_layout().counts);
     }
     update_sampling(config);
 }

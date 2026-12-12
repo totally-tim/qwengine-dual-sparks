@@ -35,6 +35,22 @@ void require(bool cond, const char* msg) {
     }
 }
 
+void test_device_fill() {
+    // The model starts consuming initialized buffers on non-blocking streams.
+    DeviceBuffer buffer(32u << 20);
+    PinnedHostBuffer result(sizeof(std::uint32_t));
+    cudaStream_t reader = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&reader, cudaStreamNonBlocking));
+    buffer.fill(0x5a);
+    require(cudaStreamQuery(nullptr) == cudaSuccess, "fill returned with writes pending");
+    const auto* tail = static_cast<const std::uint32_t*>(buffer.p) + buffer.bytes / 4 - 1;
+    CUDA_CHECK(cudaMemcpyAsync(result.data(), tail, sizeof(*tail), cudaMemcpyDeviceToHost, reader));
+    CUDA_CHECK(cudaStreamSynchronize(reader));
+    require(*static_cast<const std::uint32_t*>(result.data()) == 0x5a5a5a5au,
+            "non-blocking reader saw stale bytes");
+    CUDA_CHECK(cudaStreamDestroy(reader));
+}
+
 void test_verify_penalty_order() {
     // The repeated draft drops out of the first row's top-20. Its replacement
     // must enter the verify row from outside that shortlist.
@@ -1038,6 +1054,7 @@ void test_qsa_attention_pair_batched() {
 
 int main() {
     std::cout << "[test_ple_and_kernels]\n";
+    test_device_fill();
     test_ngram_hashing();
     test_verify_penalty_order();
     test_tp2_dense_bf16_registry();
