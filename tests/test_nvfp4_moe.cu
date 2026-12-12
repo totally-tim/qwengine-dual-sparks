@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -888,7 +889,7 @@ void test_nvfp4_moe_decode_wide_and_tp2() {
 void test_nvfp4_moe_prefill_tp2_partial() {
     constexpr int kInter         = 256;
     constexpr int kActiveExperts = 32;
-    constexpr int kMaxT          = 280;
+    constexpr int kMaxT          = 2048;
 
     std::mt19937 rng(909);
     std::uniform_int_distribution<int> nib_dist(0, 15);
@@ -1026,6 +1027,28 @@ void test_nvfp4_moe_prefill_tp2_partial() {
         CUDA_CHECK(cudaStreamSynchronize(main_stream));
         CUDA_CHECK(cudaStreamSynchronize(bg_stream));
 
+        // The split API materializes all 8 expert outputs. It provides
+        // an independent bitwise reference for compact Down + reduction.
+        if (T >= 512) {
+            moe_prefill_routed(static_cast<const __nv_bfloat16*>(d_x.p),
+                               static_cast<const float*>(d_router.p), kRld, T, exp, pre_ws,
+                               main_stream);
+            std::vector<__nv_bfloat16> reference(h_shared.size());
+            const auto compare = [&](const float* shared, const auto& actual) {
+                auto* out = static_cast<__nv_bfloat16*>(d_partial_shared.p);
+                const auto bytes = actual.size() * sizeof(__nv_bfloat16);
+                CUDA_CHECK(cudaMemsetAsync(out, 0xab, bytes, main_stream));
+                moe_prefill_combine(T, shared, nullptr, nullptr, pre_ws, main_stream, nullptr, out);
+                CUDA_CHECK(cudaMemcpyAsync(reference.data(), out, bytes, cudaMemcpyDeviceToHost,
+                                           main_stream));
+                CUDA_CHECK(cudaStreamSynchronize(main_stream));
+                require(std::memcmp(reference.data(), actual.data(), bytes) == 0,
+                        "TP=2 compact Down differs from the full-width reduction");
+            };
+            compare(static_cast<const float*>(d_yshared.p), h_shared);
+            compare(nullptr, h_noshared);
+        }
+
         // Verify boundary tokens against the FP64 CPU oracle.
         std::vector<int> check_tokens;
         for (int cand : {0, 1, 7, 63, 64, 127, 128, 255, 256, T - 1}) {
@@ -1132,6 +1155,10 @@ void test_nvfp4_moe_prefill_tp2_partial() {
 
     run_partial_case(35);
     run_partial_case(280);
+    run_partial_case(512);
+    run_partial_case(1079);
+    run_partial_case(1281);
+    run_partial_case(2048);
 
     CUDA_CHECK(cudaEventDestroy(y_shared_ready));
     CUDA_CHECK(cudaEventDestroy(prep_ev));

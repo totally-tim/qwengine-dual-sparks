@@ -1118,13 +1118,13 @@ constexpr int kFp4ScWBytes = kFp4TN * (kFp4BK / 16);  // 1024 B
 constexpr int kFp4Smem =
     kFp4Stages * (2 * kFp4ABytes + kFp4WBytes + 2 * kFp4ScABytes + kFp4ScWBytes);  // 36864 B (2 CTAs/SM)
 
-template <Mode MODE, int K, int INTER>
+template <Mode MODE, int K, int INTER, int Width = kHidden>
 __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm2Args g) {
     constexpr int KS        = K / kFp4BK;  // 16 (Up) or 4/2 (Down)
     constexpr int NE        = MODE == Mode::Up ? 2 * INTER : kHidden;
     constexpr int CODE_ROW  = K / 2;
     constexpr int SCALE_ROW = K / 16;
-    constexpr int NTILES_N  = NE / kFp4TN;
+    constexpr int NTILES_N  = (MODE == Mode::Up ? NE : Width) / kFp4TN;
 
     const int tile_idx = static_cast<int>(blockIdx.x) / NTILES_N;
     if (tile_idx >= *g.w.tiles_n) return;
@@ -1310,7 +1310,7 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
         } else {
             const int dst_dn = g.w.pair_dst[pb + row];
             *reinterpret_cast<uint4*>(
-                g.out + static_cast<std::size_t>(dst_dn) * kHidden + n0 + vec * 8) = v;
+                g.out + static_cast<std::size_t>(dst_dn) * Width + n0 + vec * 8) = v;
         }
     }
 }
@@ -1654,17 +1654,20 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
 }
 
 // TP=2 partial combine: sum_{k=0..7} wts[t,k] * down[t,k] + y_shared[t] -> BF16 [T][2048].
+template <int Width>
 __global__ void __launch_bounds__(kHidden / 8)
 prefill_combine_partial_bf16_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
                                     const float* __restrict__ y_shared,
-                                    __nv_bfloat16* __restrict__ y_partial_out) {
-    const int t   = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);  // 0..255, owns channels 8*tid..8*tid+7
+                                    __nv_bfloat16* __restrict__ y_partial_out, int T) {
+    const int vec = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t   = vec / (Width / 8);
+    if (t >= T) return;
+    const int tid = vec % (Width / 8);
     const int d0  = tid * 8;
     float acc[8]  = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
-        const uint4 d  = down[(static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 8) + tid];
+        const uint4 d  = down[(static_cast<std::size_t>(t) * kTopK + k) * (Width / 8) + tid];
         const float wk = wts[static_cast<std::size_t>(t) * kTopK + k];
         acc[0] = fmaf(bf_lo(d.x), wk, acc[0]);
         acc[1] = fmaf(bf_hi(d.x), wk, acc[1]);
@@ -1693,10 +1696,40 @@ prefill_combine_partial_bf16_kernel(const uint4* __restrict__ down, const float*
     *reinterpret_cast<uint4*>(y_partial_out + static_cast<std::size_t>(t) * kHidden + d0) = packed;
 }
 
+struct PartialOut {
+    const float* shared;
+    __nv_bfloat16* dst;
+    cudaEvent_t ready;
+};
+
+// The full [T, 8, 2048] intermediate is 64 MiB at T=2048. Finish all
+// experts for one column range before recycling the same buffer, so the
+// eight-way reduction can read it from L2. K tiles and summation order
+// stay unchanged. The shared expert can run through the first Down launch.
+template <int Width>
+void down_partial(Fp4Gemm2Args args, int max_tiles, int T, PartialOut out, cudaStream_t stream) {
+    constexpr int kInter = kMaxInter / 2;
+    static_assert(kHidden % Width == 0 && Width % kFp4TN == 0);
+    constexpr int kThreads = 128;
+    const int blocks        = (T * (Width / 8) + kThreads - 1) / kThreads;
+    for (int col = 0; col < kHidden; col += Width) {
+        wgemm_nvfp4_2term_kernel<Mode::Down, kInter, kInter, Width>
+            <<<(Width / kFp4TN) * max_tiles, 256, kFp4Smem, stream>>>(args);
+        CUDA_CHECK(cudaGetLastError());
+        if (col == 0 && out.ready) CUDA_CHECK(cudaStreamWaitEvent(stream, out.ready, 0));
+        prefill_combine_partial_bf16_kernel<Width><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(args.out), args.w.wts,
+            out.shared ? out.shared + col : nullptr, out.dst + col, T);
+        CUDA_CHECK(cudaGetLastError());
+        args.w_codes  += Width * (kInter / 2);
+        args.w_scales += Width * (kInter / 16);
+    }
+}
+
 template <int INTER>
 void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, int max_tiles,
                               const Nvfp4Experts& experts, const MoePrefillWorkspace& ws,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, PartialOut out) {
     static_assert(INTER == 512 || INTER == 256);
     const MoeBatchMode mode = moe_batch_mode();
     if (tm == 64 && ws.fp4_buf == nullptr) {
@@ -1750,6 +1783,12 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
         Fp4Gemm2Args fg_dn{experts.w2, experts.w2_scale, experts.w2_factor, experts.w2_factor,
                            dchi, dclo, dshi, dslo, da2, ws,
                            reinterpret_cast<std::uint16_t*>(ws.down)};
+        if constexpr (INTER == 256) {
+            if (out.dst) {
+                if (T <= 1280) return down_partial<256>(fg_dn, max_tiles, T, out, stream);
+                return down_partial<128>(fg_dn, max_tiles, T, out, stream);
+            }
+        }
         if (use_fp4_tm64) {
             wgemm_nvfp4_2term_kernel<Mode::Down, INTER, INTER>
                 <<<(kHidden / kFp4TN) * max_tiles, 256, kFp4Smem, stream>>>(fg_dn);
@@ -1853,9 +1892,9 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
     return ws;
 }
 
-void moe_prefill_routed(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
+static void run_experts(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                         std::int32_t T, const Nvfp4Experts& experts, const MoePrefillWorkspace& ws,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, PartialOut out) {
     if (T <= 0) return;
     if (experts.inter_dim != 512 && experts.inter_dim != 256) {
         throw std::invalid_argument("moe_prefill: inter_dim must be 512 or 256");
@@ -1870,10 +1909,16 @@ void moe_prefill_routed(const __nv_bfloat16* x, const float* router_logits, std:
     CUDA_CHECK(cudaGetLastError());
 
     if (experts.inter_dim == 512) {
-        launch_moe_prefill_gemms<512>(x, T, tm, max_tiles, experts, ws, stream);
+        launch_moe_prefill_gemms<512>(x, T, tm, max_tiles, experts, ws, stream, out);
     } else {
-        launch_moe_prefill_gemms<256>(x, T, tm, max_tiles, experts, ws, stream);
+        launch_moe_prefill_gemms<256>(x, T, tm, max_tiles, experts, ws, stream, out);
     }
+}
+
+void moe_prefill_routed(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
+                        std::int32_t T, const Nvfp4Experts& experts, const MoePrefillWorkspace& ws,
+                        cudaStream_t stream) {
+    run_experts(x, router_logits, router_ld, T, experts, ws, stream, {});
 }
 
 void moe_prefill_combine(std::int32_t T, const float* y_shared, const float* inj, float* X,
@@ -1885,8 +1930,8 @@ void moe_prefill_combine(std::int32_t T, const float* y_shared, const float* inj
             throw std::invalid_argument(
                 "moe_prefill: partial_out_bf16 mode requires X == nullptr and next_gr == nullptr");
         }
-        prefill_combine_partial_bf16_kernel<<<T, kHidden / 8, 0, stream>>>(
-            reinterpret_cast<const uint4*>(ws.down), ws.wts, y_shared, y_partial_out);
+        prefill_combine_partial_bf16_kernel<kHidden><<<T, kHidden / 8, 0, stream>>>(
+            reinterpret_cast<const uint4*>(ws.down), ws.wts, y_shared, y_partial_out, T);
     } else {
         if (inj == nullptr || X == nullptr) {
             throw std::invalid_argument(
@@ -1917,6 +1962,11 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
         }
     } else if (inj == nullptr || X == nullptr) {
         throw std::invalid_argument("moe_prefill: inj and X required when y_partial_out is null");
+    }
+    if (T >= 512 && y_partial_out && experts.inter_dim == 256 &&
+        moe_tile_rows(T, ws.fp4_buf != nullptr) == 64) {
+        return run_experts(x, router_logits, router_ld, T, experts, ws, stream,
+                           {y_shared, y_partial_out, y_shared_ready});
     }
     moe_prefill_routed(x, router_logits, router_ld, T, experts, ws, stream);
     if (y_shared_ready != nullptr) {

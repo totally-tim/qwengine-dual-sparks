@@ -107,8 +107,8 @@ struct MoeNextGrNorm {
 
 // When `y_partial_out != nullptr` (requires `X == nullptr` and `next_gr == nullptr`), writes
 // BF16 [T][2048] (`routed_partial + y_shared`) directly to `y_partial_out` for TP=2 AllReduce.
-// If `y_shared_ready != nullptr`, `stream` waits on it right before the final combine/finalize
-// kernel (the only stage that reads `y_shared`), allowing `y_shared` to overlap with routed GEMMs.
+// Wait on `y_shared_ready`, if supplied, just before the first reduction reads `y_shared`.
+// TP=2 prefill can reduce a column range at a time and recycle `ws.down` between ranges.
 // Zero host syncs; CUDA-graph capturable (used for batched decode M = 9..256 as well as prefill).
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,

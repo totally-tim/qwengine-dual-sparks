@@ -785,41 +785,30 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/true, T);
         const auto h             = ctx_.comm->device_handle();
         auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
-        const bool use_striped_moe_combine =
+        const bool signal_stripes =
             use_prefill_moe && (io.pass == Pass::Prefill) && !ctx_.dense_bf16 && !proj_in_hook_ &&
             (T >= 512) && (slot == 128u || slot == 129u);
-        if (use_striped_moe_combine) {
+        if (signal_stripes) {
             const char* ov_env = std::getenv("QWENGINE_PREFILL_OVERLAP_SHARED");
             const bool overlap_shared =
                 (bg_fork_ != nullptr) && (ov_env == nullptr || std::strcmp(ov_env, "0") != 0);
+            const auto shared = overlap_shared ? fork_background(s) : s;
+            dense(mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
+            dense(ws.shared_h, T, w.shared_down,
+                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
+                                         dims::kRouterStride),
+                  shared);
             if (overlap_shared) {
-                const cudaStream_t bg = fork_background(s);
-                dense(mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), bg);
-                dense(ws.shared_h, T, w.shared_down,
-                      k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
-                                             dims::kRouterStride),
-                      bg);
-                check(cudaEventRecord(bg_join_, bg), "shared bg_join record");
+                check(cudaEventRecord(bg_join_, shared), "shared bg_join record");
                 bg_pending_ = false;
-                k::moe_prefill_routed(mix, ws.router, dims::kRouterStride, T, exp,
-                                      ws.moe_prefill, s);
-                check(cudaStreamWaitEvent(s, bg_join_, 0), "shared bg_join wait");
-            } else {
-                dense(mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
-                dense(ws.shared_h, T, w.shared_down,
-                      k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
-                                             dims::kRouterStride),
-                      s);
-                k::moe_prefill_routed(mix, ws.router, dims::kRouterStride, T, exp,
-                                      ws.moe_prefill, s);
             }
+            k::moe_prefill(mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared,
+                           nullptr, nullptr, ws.moe_prefill, s, nullptr, tx_ptr,
+                           overlap_shared ? bg_join_ : nullptr);
             const auto stripe_T    = effective_prefill_stripe_t(T);
             const bool partitioned = partition_residuals(io, l);
             produce_stripes(h, slot, T, stripe_T, partitioned, ctx_.tp_rank, s,
-                            [&](int32_t off, int32_t len) {
-                comm::launch_tp2_moe_combine_bf16_to_tx_stripe(
-                    s, h, slot, ws.moe_prefill.down, ws.moe_prefill.wts, ws.y_shared, off, len);
-            });
+                            [](int32_t, int32_t) {});
             const bool pipe_next = can_pipe_tp2_ar_gr(T, io.pass, slot, next_attn_gr, ablate_mlp);
             tp2_consume_ar_stripes(slot, target_X, T, stripe_T, next_attn_gr, pipe_next, ablate_mlp,
                                    s, partitioned);

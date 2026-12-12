@@ -137,18 +137,6 @@ void launch_tp2_receive_mix(cudaStream_t stream, const DeviceCommHandle& handle,
                             std::uint32_t slot, std::uint32_t byte_offset,
                             const StripeWaitParams& wait);
 
-// Fused TP=2 MoE prefill combine directly into `tx_buf(slot) + token_offset * 2048` (BF16):
-//   tx[t, d] = bf16(sum_{k=0..7} moe_wts[t, k] * float(moe_down[t, k, d]) + y_shared[t, d])
-// Enables producer-side 2-half MoE combine + RDMA overlap across prefill chunks.
-void launch_tp2_moe_combine_bf16_to_tx_stripe(cudaStream_t stream,
-                                              const DeviceCommHandle& handle,
-                                              std::uint32_t slot,
-                                              const __nv_bfloat16* moe_down,
-                                              const float* moe_wts,
-                                              const float* y_shared,
-                                              std::int32_t token_offset,
-                                              std::int32_t T_stripe);
-
 // Fused TP=2 BF16 sum + 4-stream GR residual write + next-layer gr_norm + optional block-64 A8
 // quantization for one prefill stripe `[token_offset, token_offset + T_stripe)`.
 // `inj` and `X` are pre-offset by the caller to stripe start; `next_norm.Xn` and optional

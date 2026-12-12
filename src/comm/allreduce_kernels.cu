@@ -687,58 +687,6 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_reduce_gr_write_kernel(
     }
 }
 
-constexpr int kMoeTopK = 8;
-
-__global__ __launch_bounds__(kBulkThreads) void tp2_moe_combine_bf16_to_tx_kernel(
-    const uint4* __restrict__ moe_down,
-    const float* __restrict__ moe_wts,
-    const float* __restrict__ y_shared,
-    __nv_bfloat16* __restrict__ tx_dst) {
-    const std::size_t t  = static_cast<std::size_t>(blockIdx.x);
-    const int tid        = static_cast<int>(threadIdx.x);
-    const std::size_t d0 = static_cast<std::size_t>(tid) * 8u;
-    float acc[8]         = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-    for (int k = 0; k < kMoeTopK; ++k) {
-        const uint4 d   = ld_cs_u4(moe_down + (t * kMoeTopK + k) * kGrVecsPerRow + tid);
-        const float wk  = moe_wts[t * kMoeTopK + k];
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&d.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&d.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&d.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&d.w));
-        acc[0] = fmaf(f0.x, wk, acc[0]);
-        acc[1] = fmaf(f0.y, wk, acc[1]);
-        acc[2] = fmaf(f1.x, wk, acc[2]);
-        acc[3] = fmaf(f1.y, wk, acc[3]);
-        acc[4] = fmaf(f2.x, wk, acc[4]);
-        acc[5] = fmaf(f2.y, wk, acc[5]);
-        acc[6] = fmaf(f3.x, wk, acc[6]);
-        acc[7] = fmaf(f3.y, wk, acc[7]);
-    }
-    if (y_shared != nullptr) {
-        const auto* yp  = reinterpret_cast<const float4*>(y_shared + t * kGrHidden + d0);
-        const float4 y0 = ld_cs_f4(yp);
-        const float4 y1 = ld_cs_f4(yp + 1);
-        acc[0] += y0.x;
-        acc[1] += y0.y;
-        acc[2] += y0.z;
-        acc[3] += y0.w;
-        acc[4] += y1.x;
-        acc[5] += y1.y;
-        acc[6] += y1.z;
-        acc[7] += y1.w;
-    }
-    const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(acc[0], acc[1]));
-    const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(acc[2], acc[3]));
-    const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(acc[4], acc[5]));
-    const __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(acc[6], acc[7]));
-    *reinterpret_cast<uint4*>(tx_dst + t * kGrHidden + d0) = make_uint4(
-        *reinterpret_cast<const std::uint32_t*>(&b0),
-        *reinterpret_cast<const std::uint32_t*>(&b1),
-        *reinterpret_cast<const std::uint32_t*>(&b2),
-        *reinterpret_cast<const std::uint32_t*>(&b3));
-}
-
 __global__ __launch_bounds__(kBulkThreads) void tp1_bf16_gr_write_kernel(
     const __nv_bfloat16* __restrict__ partial_in,
     const float* __restrict__ inj,
@@ -1474,43 +1422,6 @@ void launch_tp2_receive_mix(cudaStream_t stream, const DeviceCommHandle& handle,
     const auto* rx   = handle.rx_buf_as<const std::uint64_t>(slot);
     auto* tx         = handle.tx_buf_as<std::uint64_t>(slot);
     tp2_copy_rx_u64_cv_kernel<<<bulk_grid_size(count), kBulkThreads, 0, stream>>>(rx + off, tx + off, count);
-}
-
-void launch_tp2_moe_combine_bf16_to_tx_stripe(cudaStream_t stream,
-                                              const DeviceCommHandle& handle,
-                                              std::uint32_t slot,
-                                              const __nv_bfloat16* moe_down,
-                                              const float* moe_wts,
-                                              const float* y_shared,
-                                              std::int32_t token_offset,
-                                              std::int32_t T_stripe) {
-    if (T_stripe <= 0 || handle.world_size <= 1) { return; }
-    if (handle.d_slab_base == nullptr || moe_down == nullptr || moe_wts == nullptr) {
-        throw std::invalid_argument("launch_tp2_moe_combine_bf16_to_tx_stripe: null pointer");
-    }
-    if (!is_valid_slot(slot) || token_offset < 0) {
-        throw std::out_of_range("launch_tp2_moe_combine_bf16_to_tx_stripe: invalid slot/offset");
-    }
-    const std::size_t end_bytes =
-        (static_cast<std::size_t>(token_offset) + static_cast<std::size_t>(T_stripe)) *
-        kGrHidden * sizeof(__nv_bfloat16);
-    if (end_bytes > slot_capacity(slot)) {
-        throw std::invalid_argument(
-            "launch_tp2_moe_combine_bf16_to_tx_stripe: stripe exceeds slot capacity");
-    }
-
-    const auto* down_slice = reinterpret_cast<const uint4*>(
-        moe_down + static_cast<std::size_t>(token_offset) * kMoeTopK * kGrHidden);
-    const float* wts_slice = moe_wts + static_cast<std::size_t>(token_offset) * kMoeTopK;
-    const float* shared_slice =
-        (y_shared != nullptr) ? (y_shared + static_cast<std::size_t>(token_offset) * kGrHidden)
-                              : nullptr;
-    auto* tx_dst = handle.tx_buf_as<__nv_bfloat16>(slot) +
-                   static_cast<std::size_t>(token_offset) * kGrHidden;
-
-    tp2_moe_combine_bf16_to_tx_kernel
-        <<<static_cast<unsigned>(T_stripe), kBulkThreads, 0, stream>>>(
-            down_slice, wts_slice, shared_slice, tx_dst);
 }
 
 void launch_tp2_sum_gr_write_norm_stripe(cudaStream_t stream,
