@@ -3,6 +3,7 @@
 import base64
 import copy
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import struct
@@ -13,7 +14,8 @@ from unittest.mock import patch
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from bench_tp2 import read_stream, session_prompts, session_waves, stream
+from check_spec import prompts, verify
+from bench_tp2 import counters, read_stream, session_prompts, session_waves, stream
 from check_tp2 import color_grid, parse_object, verify_bounds, verify_grid
 
 
@@ -39,6 +41,61 @@ def read(events, done=True, needle=None):
 
 
 class ServingChecks(unittest.TestCase):
+    def test_isolated_counters(self):
+        def read(raw):
+            with patch("bench_tp2.urllib.request.urlopen", return_value=BytesIO(raw)):
+                return counters("http://server", ("requests",))
+        self.assertEqual(read(b"# HELP\nqwengine_requests_total 2\n"), {"requests": 2})
+        for raw in (b"", b"qwengine_requests_total 1\nqwengine_requests_total 2\n",
+                    b"qwengine_requests_total 1.5\n", b"qwengine_requests_total -1\n",
+                    b"qwengine_requests_total NaN\n", b"qwengine_requests_total 1 extra\n"):
+            with self.assertRaises(ValueError):
+                read(raw)
+
+    def test_greedy_parity(self):
+        def sample(spec):
+            rows = []
+            for prompt in prompts(1):
+                req = dict(prompt=78, tokens=512, cached=0, thinking=0, sha256="d" * 64,
+                           elapsed=3.0, timings={})
+                stats = dict(requests=1, computed_prefill_tokens=78, committed_decode_tokens=511,
+                             decode_steps=511, lookup_drafted_tokens=0, lookup_accepted_tokens=0,
+                             mtp_drafted_tokens=0, mtp_accepted_tokens=0)
+                if spec:
+                    stats.update(decode_steps=180, mtp_drafted_tokens=920, mtp_accepted_tokens=331)
+                    req["timings"] = dict(draft_n=920, draft_n_accepted=331)
+                rows.append(dict(input_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                                 request=req, work=stats))
+            return rows
+
+        ref, run = sample(False), sample(True)
+        self.assertEqual(len(set(prompts(1) + prompts(2))), 18)
+        verify(ref, 1)
+        verify(run, 1, ref)
+        with self.assertRaises(ValueError):
+            verify(ref, 2)
+        for actual, expected in ((ref, ref), (run, run), (ref[:-1], None), (run, []), (run, ref[::-1])):
+            with self.assertRaises(ValueError):
+                verify(actual, 1, expected)
+        for key, value in (("sha256", "a" * 64), ("cached", 1), ("tokens", 511),
+                           ("thinking", 1), ("timings", {"draft_n": 920})):
+            bad = copy.deepcopy(run)
+            bad[0]["request"][key] = value
+            with self.assertRaises(ValueError):
+                verify(bad, 1, ref)
+        for key, value in (("requests", 2), ("decode_steps", 181), ("lookup_drafted_tokens", 1),
+                           ("mtp_accepted_tokens", 330), ("committed_decode_tokens", 512)):
+            bad = copy.deepcopy(run)
+            bad[0]["work"][key] = value
+            with self.assertRaises(ValueError):
+                verify(bad, 1, ref)
+        for key, value in (("mtp_drafted_tokens", 10), ("requests", True)):
+            bad = copy.deepcopy(ref)
+            bad[0]["work"][key] = value
+            with self.assertRaises(ValueError):
+                verify(run, 1, bad)
+
+
     def setUp(self):
         usage = dict(prompt_tokens=132000, prompt_tokens_details=dict(cached_tokens=0),
                      completion_tokens=16, completion_tokens_details=dict(reasoning_tokens=0),

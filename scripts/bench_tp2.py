@@ -49,6 +49,22 @@ def server_info(url, model):
     return info
 
 
+def counters(url, names):
+    keys = {f"qwengine_{name}_total": name for name in names}
+    values = {}
+    with urllib.request.urlopen(url + "/metrics", timeout=10) as response:
+        for line in response.read().decode().splitlines():
+            fields = line.split()
+            if not fields or fields[0] not in keys:
+                continue
+            key = keys[fields[0]]
+            require(len(fields) == 2 and fields[1].isascii() and fields[1].isdigit()
+                    and key not in values, f"invalid {key} counter")
+            values[key] = int(fields[1])
+    require(len(values) == len(keys), "missing counters")
+    return values
+
+
 def check_usage(usage, timings):
     prompt = usage["prompt_tokens"]
     cached = usage["prompt_tokens_details"]["cached_tokens"]

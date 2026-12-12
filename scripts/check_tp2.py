@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 import zlib
 
-from bench_tp2 import check_usage, inventory_row, read_stream, require, server_info
+from bench_tp2 import check_usage, counters, inventory_row, read_stream, require, server_info
 
 
 def parse_object(raw, *, parse_float=float):
@@ -310,14 +310,6 @@ def retrieval(args, target):
         yield dict(case="retrieval", warm=warm, recovered=len(found), **stats)
 
 
-def evicted_tokens(url):
-    with urllib.request.urlopen(url + "/metrics", timeout=10) as response:
-        rows = [line.split() for line in response.read().decode().splitlines()
-                if line.startswith("qwengine_evicted_tokens_total ")]
-    require(len(rows) == 1, "missing or ambiguous eviction counter")
-    return int(float(rows[0][1]))
-
-
 def churn(args, info):
     """Make eight prefixes hot, read more than a pool of unrelated text, then restore each."""
     capacity = info["max_total_num_tokens"]
@@ -326,7 +318,7 @@ def churn(args, info):
     sessions = [warehouse(args, 21000, i + 1) for i in range(8)]
     for phase in ("cold", "warm", "restore"):
         if phase == "restore":
-            before = evicted_tokens(args.url)
+            before = counters(args.url, ("evicted_tokens",))["evicted_tokens"]
             processed = 0
             i = 0
             while processed <= capacity:
@@ -337,7 +329,7 @@ def churn(args, info):
                 require(msg["content"].strip() == "7", "incorrect scan result")
                 processed += stats["prompt"]
                 yield dict(case="scan", index=i, **stats)
-            evicted = evicted_tokens(args.url) - before
+            evicted = counters(args.url, ("evicted_tokens",))["evicted_tokens"] - before
             require(evicted >= processed - capacity, "cache pressure did not cause enough evictions")
             yield dict(case="pressure", capacity=capacity, processed=processed, evicted=evicted)
         for i, (query, codes, size) in enumerate(sessions):

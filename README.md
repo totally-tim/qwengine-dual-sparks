@@ -162,6 +162,22 @@ The checks cover tool calls, structured output, images, cold and cached retrieva
 
 The benchmarks emit JSON Lines. Aggregate throughput counts completion tokens across the whole wave and includes time to first token. The session workload makes 54 requests against three reusable contexts. The mixed workload measures token gaps while a 128K prompt is loading. For comparisons, alternate which binary runs first and retain the individual runs.
 
+### Check greedy decoding
+
+The same prompt should produce the same text whether the engine verifies a tree of draft tokens or takes one token per step. Start both ranks with `QWENGINE_SPEC_TREE=off QWENGINE_SPEC_SCHEDULE=32:1` and save a reference.
+
+```bash
+python3 scripts/check_spec.py "${server[@]}" > reference.jsonl
+```
+
+Restart both ranks with their usual DFlash settings and the same weights, tokenizer, and KV format. Run the comparison on the idle pair.
+
+```bash
+python3 scripts/check_spec.py "${server[@]}" --reference reference.jsonl
+```
+
+The check streams nine 512-token answers one request at a time. It compares SHA-256 digests of the answer bytes and checks the server counters for both runs. It fails on cache hits, competing requests, or missing work. Use the same positive `--trial` number on both commands to vary the prompts. This check covers greedy decoding at concurrency one.
+
 ## Endpoints
 
 | Method and path | Purpose |
