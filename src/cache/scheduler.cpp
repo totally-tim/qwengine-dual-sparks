@@ -1163,12 +1163,17 @@ StepPlan Scheduler::build_prefill_step() {
         return b;
     };
 
-    auto is_short_packable = [&](const RunningRequest& req, const ChunkBounds& b) -> bool {
-        return !req.has_vision && req.page_vision_hashes.empty() && req.rope_delta == 0 &&
-               b.remaining > 0u && b.remaining <= kPackedShortPrefillMaxTokens &&
-               (b.is_final || (req.matched_tokens > 0u && config_.short_prefill_threshold > 0 &&
-                                req.prompt_tokens.size() - req.matched_tokens <=
-                                    static_cast<std::size_t>(config_.short_prefill_threshold)));
+    auto is_packable = [&](const RunningRequest& req, const ChunkBounds& b) -> bool {
+        if (req.has_vision || !req.page_vision_hashes.empty() || req.rope_delta != 0 ||
+            b.remaining == 0u) return false;
+        if (b.is_final && b.remaining <= kPackedShortPrefillMaxTokens) return true;
+        // A medium cached continuation can fill half a chunk without taking
+        // short-request priority or forcing a split of a cold prefill.
+        if (req.matched_tokens == 0u || config_.short_prefill_threshold == 0) return false;
+        const auto limit = std::max(std::min(kPackedShortPrefillMaxTokens,
+                                             static_cast<std::uint32_t>(config_.short_prefill_threshold)),
+                                    full_chunk_cap / 2);
+        return req.prompt_tokens.size() - req.matched_tokens <= limit;
     };
 
     auto populate_chunk_plan = [&](RunningRequest& req, const ChunkBounds& b,
@@ -1260,7 +1265,7 @@ StepPlan Scheduler::build_prefill_step() {
         const auto front_it = running_.find(prefilling_.front());
         if (front_it != running_.end()) {
             const ChunkBounds front_b = compute_bounds(front_it->second, full_chunk_cap);
-            if (is_short_packable(front_it->second, front_b)) {
+            if (is_packable(front_it->second, front_b)) {
                 struct BatchCandidate {
                     std::uint64_t req_id = 0;
                     ChunkBounds bounds{};
@@ -1275,7 +1280,7 @@ StepPlan Scheduler::build_prefill_step() {
                     if (cit == running_.end()) continue;
                     if (cit->second.loop.cache_key() != front_loop_key) continue;
                     const ChunkBounds cb = compute_bounds(cit->second, full_chunk_cap);
-                    if (!is_short_packable(cit->second, cb)) continue;
+                    if (!is_packable(cit->second, cb)) continue;
                     if (candidates.size() >= kPackedShortPrefillMaxReqs) break;
                     if (total_tokens + cb.chunk_len > batch_token_cap) {
                         continue;

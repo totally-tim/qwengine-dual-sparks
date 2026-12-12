@@ -1634,6 +1634,53 @@ void test_split_under_pressure() {
     }
 }
 
+void test_pack_medium_tails() {
+    KvBlockAllocator kv(512);
+    ActiveSlotPool active(4);
+    GdnCheckpointPool gdn(64);
+    DFlashTipCache tips(4);
+    RadixTree tree(kv, gdn, &tips, 2048);
+    SchedulerConfig cfg;
+    cfg.max_running = 4;
+    cfg.prefill_chunk_size = cfg.checkpoint_interval = 2048;
+    cfg.short_prefill_threshold = 512;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    const auto prefix = make_tokens(644, 16384);
+    auto tail = [&](std::size_t n) {
+        RequestSpec r;
+        r.prompt_tokens = prefix;
+        const auto tokens = make_tokens(static_cast<std::uint32_t>(n), n);
+        r.prompt_tokens.insert(r.prompt_tokens.end(), tokens.begin(), tokens.end());
+        r.max_new_tokens = 1;
+        return r;
+    };
+    (void)run_single_request_to_completion(sched, tail(5));
+    for (int n : {817, 933, 621}) sched.submit_request(tail(n));
+    const std::size_t lengths[][3] = {{704, 832, 512}, {64, 64, 64}, {49, 37, 45}};
+    for (int pass = 0; pass < 3; ++pass) {
+        const auto plan = sched.next_step();
+        require(plan.kind == StepPlan::Kind::PrefillBatch && plan.prefill_batch.size() == 3,
+                "pack medium warm tails within one chunk without raising their priority");
+        require(StepPlan::deserialize(plan.serialize()) == plan, "packed medium tails round-trip");
+        std::vector<PrefillChunkResult> results;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& row = plan.prefill_batch[i];
+            require(row.tokens.size() == lengths[pass][i] && row.is_final_chunk == (pass == 2),
+                    "retain checkpoint splits on each medium tail");
+            results.push_back({row.request_id, row.is_final_chunk ? std::optional<TokenId>(123)
+                                                                   : std::nullopt});
+        }
+        sched.finish_prefill_batch(results);
+        sched.validate_invariants();
+    }
+    const auto done = sched.take_completed();
+    require(done.size() == 3, "all three warm tails finished");
+    for (const auto& r : done) require(r.matched_prefix_tokens == 16384, "warm tail retained prefix");
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+            "release all warm tails");
+}
+
 void test_serial_branch_boundary() {
     KvBlockAllocator kv(256);
     ActiveSlotPool active(1);
@@ -2551,6 +2598,7 @@ int main() {
     test_8_packed_short_prefill_batch();
     test_bounded_short_prefill();
     test_split_under_pressure();
+    test_pack_medium_tails();
     test_serial_branch_boundary();
     test_shared_branch_boundary();
     test_concurrent_split_prefix();
