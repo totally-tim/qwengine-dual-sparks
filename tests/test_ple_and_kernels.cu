@@ -518,7 +518,7 @@ void test_warp_bitonic_sampling() {
 
 void test_gr_norm_down_equivalence() {
     // Compare fused gr_norm_down against unfused gr_norm + linear_fp8(256, 8192, SiluQuarter).
-    constexpr int T = 4;
+    constexpr int T = kGrNormDownMaxTokens;
     std::mt19937 rng(99);
     std::normal_distribution<float> ndist(0.0f, 0.5f);
 
@@ -588,10 +588,40 @@ void test_gr_norm_down_equivalence() {
         r_ref += a * a;
     }
     double i_err = 0.0;
-    for (std::size_t i = 0; i < h_i1.size(); ++i) i_err = std::max(i_err, std::fabs(double(h_i1[i] - h_i2[i])));
+    for (std::size_t i = 0; i < h_i1.size(); ++i) {
+        const double err = std::fabs(double(h_i1[i] - h_i2[i]));
+        require(std::isfinite(err), "gr_norm_down nonfinite injection");
+        i_err = std::max(i_err, err);
+    }
     const double rel = std::sqrt(r_err / r_ref);
     std::cout << "  gr_norm_down vs unfused rel_rmse=" << rel << " inj_max_err=" << i_err << "\n";
     require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
+
+    // Any captured verify width must produce the same prefix as the 16-row call.
+    // The final mixer uses the same projection but skips the injection weights.
+    std::vector<uint16_t> xn(T * dims::kStreamHidden);
+    d_Xn2.copy_to_host(xn.data(), d_Xn2.bytes);
+    auto check_rows = [](const DeviceBuffer& buffer, const void* reference, std::size_t bytes) {
+        std::vector<uint8_t> got(buffer.bytes);
+        buffer.copy_to_host(got.data(), buffer.bytes);
+        require(std::memcmp(got.data(), reference, bytes) == 0, "gr_norm_down changed with width");
+        require(std::all_of(got.begin() + bytes, got.end(), [](uint8_t v) { return v == 0xff; }),
+                "gr_norm_down overwrote tail");
+    };
+    for (int rows = 1; rows <= T; ++rows) {
+        for (bool inject : {false, true}) {
+            d_Xn2.fill(0xff);
+            d_r2.fill(0xff);
+            d_inj2.fill(0xff);
+            gr_norm_down(static_cast<const float*>(d_X.p), rows, static_cast<const float*>(d_norm.p),
+                         inject ? static_cast<const __nv_bfloat16*>(d_inj.p) : nullptr, w.codes, w.scales,
+                         static_cast<__nv_bfloat16*>(d_Xn2.p), static_cast<float*>(d_inj2.p),
+                         static_cast<__nv_bfloat16*>(d_r2.p), nullptr);
+            check_rows(d_Xn2, xn.data(), rows * d_Xn2.bytes / T);
+            check_rows(d_r2, h_r2.data(), rows * d_r2.bytes / T);
+            check_rows(d_inj2, h_i2.data(), inject ? rows * d_inj2.bytes / T : 0);
+        }
+    }
 }
 
 void test_gdn_record_and_fold_head_batched() {
