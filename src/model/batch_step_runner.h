@@ -157,9 +157,10 @@ public:
     }
 
 private:
-    // (B_bucket, T_bucket, dflash_mode: 0=off,1=full,2=ctx_only, loop_depth, cd_mode: 0=off,1=first,2=prev)
-    using GraphKey     = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
-    using TreeGraphKey = std::pair<int32_t, int32_t>;  // (M_bucket, dflash_en)
+    // (B_bucket, T_bucket, dflash_mode, loop_depth, cd_mode, split_index)
+    // dflash_mode: 0=off,1=full,2=ctx_only. cd_mode: 0=off,1=first,2=prev.
+    using GraphKey     = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t, bool>;
+    using TreeGraphKey = std::tuple<int32_t, bool, bool>;  // (M_bucket, dflash_en, split_index)
 
     struct SplitGraph {
         std::unique_ptr<DecodeGraphExecutable> verify;
@@ -197,13 +198,12 @@ private:
     int32_t draft_slots_for(int32_t B_bucket, int32_t T_bucket) const noexcept;
     int32_t fill_batch_supplement(std::span<const int32_t> active_slots, int32_t* out_ids);
     void clear_slot_supplement(int32_t active_slot);
-    SplitGraph& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket, int32_t dflash_mode,
-                                     int32_t loop_depth, int32_t cd_mode, cudaStream_t s);
+    SplitGraph& get_or_capture_graph(const GraphKey& key, cudaStream_t s);
     void enqueue_verify_step(int32_t B_bucket, int32_t T_bucket, int32_t dflash_mode,
-                             int32_t loop_depth, int32_t cd_mode, cudaStream_t s);
+                             int32_t loop_depth, int32_t cd_mode, bool split_index, cudaStream_t s);
     void enqueue_tail_step(int32_t B_bucket, int32_t T_bucket, int32_t dflash_mode,
                            int32_t loop_depth, cudaStream_t s);
-    void enqueue_tree_step(int32_t M_bucket, bool dflash_en, cudaStream_t s);
+    void enqueue_tree_step(int32_t M_bucket, bool dflash_en, bool split_index, cudaStream_t s);
     void execute_bucket(const std::vector<const BatchDecodeEntry*>& group,
                         const std::vector<SyncedSlotPlan>& slot_plans, int32_t T_bucket,
                         const std::vector<std::size_t>& orig_indices,

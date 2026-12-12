@@ -106,6 +106,7 @@ struct BatchStepIo {
     float loop_cd_omega            = -1.0f;
     int8_t loop_cd_ref_first       = -1;
     const float* loop_cd_omega_dev = nullptr;
+    bool split_index = false;
 };
 
 struct TreeStepIo {
@@ -118,6 +119,7 @@ struct TreeStepIo {
     const int32_t* rope_delta_dev      = nullptr;  // optional device [1]
     const uint8_t* ple_rows            = nullptr;  // host-mapped PLE fallback when PLE not in VRAM
     bool capture_dflash                = false;    // capture 5 target taps for all M nodes
+    bool split_index = false;
 };
 
 struct PackedPrefillSeq {
@@ -284,6 +286,9 @@ private:
     void batched_ple(const BatchStepIo& bio, cudaStream_t s);
     void batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass = 0,
                      const GrWeights* next_mlp_gr = nullptr);
+    void split_index(const QsaLayerState& state, const int32_t* positions, const int32_t* tables,
+                     int32_t pages, int32_t batch, int32_t width, cudaStream_t stream,
+                     const kernels::SpecTreeDesc* tree = nullptr, const __nv_bfloat16* branches = nullptr);
     void batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass = 0,
                      const GrWeights* next_mlp_gr = nullptr);
     void tree_ple(const TreeStepIo& tio, cudaStream_t s);

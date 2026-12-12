@@ -7,6 +7,7 @@
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/fp8_e4m3_row_codec.cuh"
 #include "kernels/qsa/qsa.h"
+#include "comm/comm_protocol.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -101,6 +103,92 @@ void cpu_indexer_reference(const std::vector<__nv_bfloat16>& q_idx,
     out_sel.resize(512);
     for (int i = 0; i < 512; ++i) out_sel[std::size_t(i)] = scores[std::size_t(i)].second;
     std::sort(out_sel.begin(), out_sel.end());
+}
+
+void test_batched_indexer(int width) {
+    constexpr int batch = 11;
+    constexpr int pages = 384;
+    constexpr int blocks = pages * 16;
+    const int rows = batch * width;
+    std::vector<int32_t> tables(batch * pages);
+    std::vector<int32_t> positions(rows);
+    std::vector<__nv_bfloat16> q(rows * 512), keys(blocks * 128);
+    std::mt19937 rng(187);
+    for (auto& x : q) x = __float2bfloat16(static_cast<int>(rng() % 9) - 4);
+    for (auto& x : keys) x = __float2bfloat16(static_cast<int>(rng() % 7) - 3);
+
+    for (int b = 0; b < batch; ++b) {
+        auto table = make_permuted_block_table(pages, b / 4 + 66);
+        // Diverge at a single page in the middle of a tile. The next group
+        // contains a short history and padding. The final group is incomplete.
+        if (b == 2) std::swap(table[61], table[pages - 1]);
+        std::copy(table.begin(), table.end(), tables.begin() + b * pages);
+        for (int t = 0; t < width; ++t) {
+            const int pos = b == 5 ? 1950 : (b == 7 ? 8189 : 14400 - b * 11 - (b == 10 ? 609 : 0));
+            positions[b * width + t] = b == 6 ? -1 : pos + t;
+        }
+    }
+
+    auto to_device = [](const auto& data) {
+        DeviceBuffer buffer(data.size() * sizeof(data[0]));
+        buffer.copy_from_host(data.data(), buffer.bytes);
+        return buffer;
+    };
+    // Rank 0 wins every all-equal tie, including those spanning the split.
+    std::fill_n(q.begin(), 512, __float2bfloat16(0.0f));
+    auto dq = to_device(q), dk = to_device(keys), dp = to_device(positions), dt = to_device(tables);
+    DeviceBuffer ws(indexer_score_workspace_bytes(rows, blocks));
+    DeviceBuffer selected(rows * 512 * sizeof(int32_t));
+    DeviceBuffer counts(rows * sizeof(int32_t));
+    indexer_score_topk_batched(static_cast<const __nv_bfloat16*>(dq.p),
+                               static_cast<const __nv_bfloat16*>(dk.p),
+                               static_cast<const int32_t*>(dp.p), static_cast<const int32_t*>(dt.p),
+                               pages, batch, width, blocks, ws.p, ws.bytes,
+                               static_cast<int32_t*>(selected.p), static_cast<int32_t*>(counts.p), nullptr);
+    std::vector<int32_t> ids(rows * 512), sizes(rows);
+    selected.copy_to_host(ids.data(), selected.bytes);
+    counts.copy_to_host(sizes.data(), counts.bytes);
+    DeviceBuffer left(512 * rows * sizeof(comm::TopKPair)), right(left.bytes);
+    auto score_rank = [&](int rank, size_t bytes) {
+        indexer_score_partition(
+            static_cast<const __nv_bfloat16*>(dq.p), static_cast<const __nv_bfloat16*>(dk.p),
+            nullptr, nullptr, static_cast<const int32_t*>(dp.p), static_cast<const int32_t*>(dt.p),
+            batch, width, rank, blocks, ws.p, bytes, static_cast<int32_t*>(selected.p),
+            static_cast<int32_t*>(counts.p), pages,
+            static_cast<comm::TopKPair*>(rank ? right.p : left.p), nullptr);
+    };
+    auto must_reject = [&](int rank, size_t bytes) {
+        try {
+            score_rank(rank, bytes);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        require(false, "accepted an invalid QSA partition");
+    };
+    must_reject(2, ws.bytes);
+    must_reject(0, ws.bytes - 1);
+    score_rank(0, ws.bytes);
+    score_rank(1, ws.bytes);
+    indexer_merge_partitions(static_cast<const comm::TopKPair*>(left.p),
+                             static_cast<const comm::TopKPair*>(right.p), rows,
+                             static_cast<int32_t*>(selected.p), nullptr);
+    std::vector<int32_t> merged(rows * 512), local_sizes(rows);
+    selected.copy_to_host(merged.data(), selected.bytes);
+    counts.copy_to_host(local_sizes.data(), counts.bytes);
+    for (int b = 0; b < batch; ++b) {
+        const auto start = tables.begin() + b * pages;
+        const std::vector<int32_t> table(start, start + pages);
+        for (int t = b * width; t < (b + 1) * width; ++t) {
+            std::vector<int32_t> want;
+            int32_t count;
+            cpu_indexer_reference(q, keys, positions, &table, blocks, t, want, count);
+            require(local_sizes[t] == count &&
+                        std::equal(want.begin(), want.end(), merged.begin() + t * 512) &&
+                        sizes[t] == count && std::equal(want.begin(), want.end(), ids.begin() + t * 512),
+                    "batched indexer mismatch for width " + std::to_string(width) +
+                        " at row " + std::to_string(t));
+        }
+    }
 }
 
 void test_indexer_case(const char* name, int32_t tokens, int32_t pos0, int32_t num_pages,
@@ -701,6 +789,7 @@ int main(int argc, char** argv) {
 
     std::cout << "[test_qsa_prefill]\n";
     // Indexer correctness tests (dense, sparse, permuted block_table, ties, all-zero, >81920 blocks)
+    for (int width : {1, 3, 4, 8, 16}) test_batched_indexer(width);
     test_indexer_case("dense_512", 64, 512, 32, false, false, false, 1);
     test_indexer_case("sparse_8k_id", 256, 32768, 544, false, false, false, 2);
     test_indexer_case("sparse_8k_bt", 256, 32768, 544, true, false, false, 3);

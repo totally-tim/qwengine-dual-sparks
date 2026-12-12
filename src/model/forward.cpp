@@ -1151,6 +1151,29 @@ void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
     }
 }
 
+void Forward::split_index(const QsaLayerState& state, const int32_t* positions, const int32_t* tables,
+                          int32_t pages, int32_t batch, int32_t width, cudaStream_t stream,
+                          const kernels::SpecTreeDesc* tree, const __nv_bfloat16* branches) {
+    auto& ws = *ctx_.ws;
+    constexpr uint32_t slot = 84;  // After the layer reductions, heads and MTP slots.
+    constexpr auto row_bytes = sizeof(comm::TopKPair) * dims::kIndexerTopBlocks;
+    static_assert(k::kIndexerQueryChunk * row_bytes <= comm::kSmallSlotBytes);
+    const int32_t rows = batch * width;
+    const auto h       = ctx_.comm->device_handle();
+    auto* local        = h.tx_buf_as<comm::TopKPair>(slot);
+    // The local selection has finished reading scores when the exchange starts.
+    if (ws.score_ws_bytes < rows * row_bytes) {
+        throw std::invalid_argument("insufficient QSA index exchange workspace");
+    }
+    auto* peer = static_cast<comm::TopKPair*>(ws.score_ws);
+    k::indexer_score_partition(ws.q_idx, state.block_keys, branches, tree, positions, tables, batch,
+                               width, ctx_.tp_rank, ctx_.state->max_blocks(), ws.score_ws,
+                               ws.score_ws_bytes, ws.selected, ws.counts, pages, local, stream);
+    comm::launch_tp2_exchange_topk(stream, h, slot, local, peer, rows, dims::kIndexerTopBlocks);
+    if (ctx_.tp_rank == 1) std::swap(local, peer);
+    k::indexer_merge_partitions(local, peer, rows, ws.selected, stream);
+}
+
 void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass,
                           const GrWeights* next_mlp_gr) {
     Workspace& ws           = *ctx_.ws;
@@ -1163,15 +1186,22 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
     const int32_t max_blk   = ctx_.state->max_blocks();
     const Pass pass         = bio.is_verify ? Pass::Verify : Pass::Decode;
     const cudaStream_t aux  = fork_aux(pass, M, s);
+    auto select = [&](cudaStream_t stream) {
+        if (bio.split_index) {
+            return split_index(st, bio.positions, bio.block_tables, bio.max_pages_per_seq,
+                               bio.B, bio.T_per_seq, stream);
+        }
+        k::indexer_score_topk_batched(ws.q_idx, st.block_keys, bio.positions, bio.block_tables,
+                                      bio.max_pages_per_seq, bio.B, bio.T_per_seq, max_blk,
+                                      ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, stream);
+    };
     if (aux) {
         dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
         k::indexer_prepare_batched(ws.idx, bio.positions, bio.active_slots, bio.block_tables,
                                    bio.max_pages_per_seq, bio.B, bio.T_per_seq, w.idx_q_norm.data,
                                    w.idx_k_norm.data, rings, st.block_keys, ws.q_idx, aux,
                                    bio.rope_deltas);
-        k::indexer_score_topk_batched(ws.q_idx, st.block_keys, bio.positions, bio.block_tables,
-                                      bio.max_pages_per_seq, bio.B, bio.T_per_seq, max_blk,
-                                      ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, aux);
+        select(aux);
     }
     dense(ws.mix, M, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux) dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), s);
@@ -1185,9 +1215,7 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
                                    bio.max_pages_per_seq, bio.B, bio.T_per_seq, w.idx_q_norm.data,
                                    w.idx_k_norm.data, rings, st.block_keys, ws.q_idx, s,
                                    bio.rope_deltas);
-        k::indexer_score_topk_batched(ws.q_idx, st.block_keys, bio.positions, bio.block_tables,
-                                      bio.max_pages_per_seq, bio.B, bio.T_per_seq, max_blk,
-                                      ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, s);
+        select(s);
     }
     k::qsa_attention_batched(st.kv, ws.q, ws.qkv, bio.positions, ws.selected, ws.counts,
                              bio.block_tables, bio.max_pages_per_seq, bio.B, bio.T_per_seq,
@@ -2079,14 +2107,21 @@ void Forward::tree_qsa(int32_t l, const TreeStepIo& tio, cudaStream_t s) {
     const int32_t tp        = ctx_.tp_size;
     const int32_t max_blk   = ctx_.state->max_blocks();
     const cudaStream_t aux  = fork_aux(Pass::Verify, M, s);
+    auto select = [&](cudaStream_t stream) {
+        if (tio.split_index) {
+            return split_index(st, tio.positions, tio.block_table, ctx_.state->max_pages_per_seq(),
+                               1, M, stream, tio.tree, ws.qsa_tree.idx_blk[cache]);
+        }
+        k::indexer_score_topk_tree(ws.q_idx, st.block_keys, ws.qsa_tree.idx_blk[cache],
+                                   tio.positions, tio.tree, M, max_blk, ws.score_ws,
+                                   ws.score_ws_bytes, ws.selected, ws.counts, stream, tio.block_table);
+    };
     if (aux) {
         dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
         k::indexer_prepare_tree(ws.idx, tio.tree, M, w.idx_q_norm.data, w.idx_k_norm.data, rings,
                                 ws.qsa_tree.idx_raw[cache], ws.qsa_tree.idx_blk[cache], ws.q_idx,
                                 aux, tio.rope_delta_dev);
-        k::indexer_score_topk_tree(ws.q_idx, st.block_keys, ws.qsa_tree.idx_blk[cache],
-                                   tio.positions, tio.tree, M, max_blk, ws.score_ws,
-                                   ws.score_ws_bytes, ws.selected, ws.counts, aux, tio.block_table);
+        select(aux);
     }
     dense(ws.mix, M, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux) dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), s);
@@ -2098,9 +2133,7 @@ void Forward::tree_qsa(int32_t l, const TreeStepIo& tio, cudaStream_t s) {
         k::indexer_prepare_tree(ws.idx, tio.tree, M, w.idx_q_norm.data, w.idx_k_norm.data, rings,
                                 ws.qsa_tree.idx_raw[cache], ws.qsa_tree.idx_blk[cache], ws.q_idx, s,
                                 tio.rope_delta_dev);
-        k::indexer_score_topk_tree(ws.q_idx, st.block_keys, ws.qsa_tree.idx_blk[cache],
-                                   tio.positions, tio.tree, M, max_blk, ws.score_ws,
-                                   ws.score_ws_bytes, ws.selected, ws.counts, s, tio.block_table);
+        select(s);
     }
     k::qsa_attention_tree(st.kv, ws.qsa_tree.kv[cache], ws.q, ws.qkv, tio.positions, tio.tree,
                           ws.selected, ws.counts, M, ws.attn_ws, ws.attn_ws_bytes, ws.attn, s,

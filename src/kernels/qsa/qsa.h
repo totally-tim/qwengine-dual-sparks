@@ -27,6 +27,8 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace qwengine::comm { struct TopKPair; }
+
 namespace qwengine::kernels {
 
 // ---------------------------------------------------------------------------------------------
@@ -189,6 +191,20 @@ void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const __nv_bfloat16*
                                 int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
                                 int32_t max_blocks, void* workspace, size_t workspace_bytes,
                                 int32_t* selected, int32_t* counts, cudaStream_t stream);
+
+// A TP2 decode step can split the logical block range instead of scoring
+// every key twice. Each rank sends one [batch * width, 512] array of pairs.
+// Rows too short to split use local results and send sentinel IDs. Merge
+// takes the two arrays in rank order and leaves those rows untouched.
+inline constexpr int kIndexerQueryChunk = 256;
+void indexer_score_partition(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
+                             const __nv_bfloat16* tree_blocks, const SpecTreeDesc* tree,
+                             const int32_t* positions, const int32_t* tables, int32_t batch,
+                             int32_t width, int32_t rank, int32_t max_blocks, void* workspace,
+                             size_t workspace_bytes, int32_t* selected, int32_t* counts,
+                             int32_t pages, comm::TopKPair* pairs, cudaStream_t stream);
+void indexer_merge_partitions(const comm::TopKPair* first, const comm::TopKPair* second,
+                              int32_t rows, int32_t* selected, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.
