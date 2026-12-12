@@ -428,6 +428,36 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
         require(!accepts_json_text(vocab, s, R"(01)"), "s10 rejects leading zero");
     }
 
+    {
+        auto precise = text::CompiledSchema::from_json_schema(R"({
+            "type":"integer", "minimum":9007199254740993, "exclusiveMaximum":9007199254740995
+        })");
+        require(!accepts_json_text(vocab, precise, "9007199254740992"),
+                "do not round a 64-bit minimum down to double");
+        require(accepts_json_text(vocab, precise, "9007199254740993", true, "exact_min"),
+                "exact 64-bit minimum");
+        require(accepts_json_text(vocab, precise, "9007199254740994"), "value below exclusive max");
+        require(!accepts_json_text(vocab, precise, "9007199254740995"), "exact exclusive max");
+
+        auto endpoints = text::CompiledSchema::from_json_schema(R"({
+            "type":"integer", "minimum":-9223372036854775808, "maximum":9223372036854775807
+        })");
+        require(accepts_json_text(vocab, endpoints, "-9223372036854775808", true, "int64_min"),
+                "int64 minimum");
+        require(accepts_json_text(vocab, endpoints, "9223372036854775807", true, "int64_max"),
+                "int64 maximum");
+        require(!accepts_json_text(vocab, endpoints, "9223372036854775808"), "over int64 max");
+
+        auto fractional = text::CompiledSchema::from_json_schema(R"({
+            "type":"integer", "minimum":-9, "exclusiveMinimum":-2.8,
+            "maximum":1.1, "exclusiveMaximum":5
+        })");
+        require(accepts_json_text(vocab, fractional, "-2") && accepts_json_text(vocab, fractional, "1"),
+                "round fractional integer bounds inward");
+        require(!accepts_json_text(vocab, fractional, "-3") && !accepts_json_text(vocab, fractional, "2"),
+                "keep the tighter bounds");
+    }
+
     // 11. Number (float, scientific, non-negative guard)
     {
         auto s = text::CompiledSchema::from_json_schema(R"({
@@ -582,6 +612,41 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
                 "s19 maxProperties=2 rejects 3");
     }
 
+    // An optional key must leave room for every required key still to come.
+    for (bool additional : {false, true}) {
+        auto schema = Json::parse(R"({
+            "type":"object", "maxProperties":3,
+            "properties":{"a":{}, "b":{}, "c":{}, "d":{}}, "required":["b","d"]
+        })");
+        schema["additionalProperties"] = additional;
+        const auto s = text::CompiledSchema::from_json_schema(schema.dump());
+        require(accepts_json_text(vocab, s, R"({"a":1,"b":2,"d":4})", true, "early_optional"),
+                "optional before the first required key fits");
+        require(accepts_json_text(vocab, s, R"({"b":2,"c":3,"d":4})", true, "late_optional"),
+                "optional between required keys fits");
+        text::StructuredOutputMatcher m(vocab, s, false);
+        for (auto id : vocab->tokenizer().encode(R"({"a":1,"b":2,")")) {
+            require(m.advance_token(id), "valid object prefix");
+        }
+        assert_mask_matches_bruteforce(m, *vocab, "last_slot");
+        auto allows = [&](std::string_view key) {
+            return m.is_token_allowed(vocab->tokenizer().encode(key).at(0));
+        };
+        require(!allows("c") && allows("d"),
+                "last property slot is reserved for the required key");
+
+        schema["maxProperties"] = 2;
+        const auto tight = text::CompiledSchema::from_json_schema(schema.dump());
+        m = text::StructuredOutputMatcher(vocab, tight, false);
+        for (auto id : vocab->tokenizer().encode(R"({")")) {
+            require(m.advance_token(id), "tight object prefix");
+        }
+        require(!allows("a") && allows("b"),
+                "skip optional keys when all slots are required");
+        require(accepts_json_text(vocab, tight, R"({"b":2,"d":4})", true, "required_only"),
+                "required keys fit exactly");
+    }
+
     // 20. Mixed-type enum
     {
         auto s = text::CompiledSchema::from_json_schema(R"({
@@ -733,6 +798,29 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
         require(m.phase() == text::StructuredOutputMatcher::Phase::Finished, "Finished after EOS");
     }
 
+    // The byte LCP of Unicode alternatives, the 64-byte cap, and a previous
+    // byte-level token can each cut through a code point.
+    {
+        const auto choice = text::CompiledSchema::from_json_schema(R"({"enum":["café","cafè"]})");
+        text::StructuredOutputMatcher m(vocab, choice, false);
+        const auto forced = m.compute_forced_tokens(7);
+        require(vocab->tokenizer().decode(forced) == "\"caf", "force only the complete common prefix");
+        for (auto id : forced) require(m.advance_token(id), "advance common prefix");
+        assert_mask_matches_bruteforce(m, *vocab, "accent_choice");
+
+        const std::string label = std::string(61, 'x') + "😀";
+        const auto literal = text::CompiledSchema::from_json_schema(Json{{"const",label}}.dump());
+        m = text::StructuredOutputMatcher(vocab, literal, false);
+        const auto ids = vocab->tokenizer().encode(Json(label).dump());
+        for (auto id : ids) {
+            const auto one = m.compute_forced_tokens(1);
+            require(one.empty() || one.front() == id, "force the correct literal token");
+            if (one.empty()) assert_mask_matches_bruteforce(m, *vocab, "split_emoji");
+            require(m.advance_token(id), "advance split emoji");
+        }
+        require(m.is_root_done(), "Unicode literal finished");
+    }
+
     // 2. Split </think> across non-special text tokens (fallback path).
     {
         text::StructuredOutputMatcher m(vocab, schema, /*starts_in_reasoning=*/true);
@@ -853,6 +941,10 @@ void test_http_request_validation() {
                "invalid_json_schema", "minLength > maxLength");
     expect_400(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"integer","minimum":10,"maximum":5}}}})",
                "invalid_json_schema", "minimum > maximum");
+    expect_400(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"integer","exclusiveMinimum":9223372036854775807}}}})",
+               "invalid_json_schema", "exclusive integer minimum above int64 range");
+    expect_400(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"integer","exclusiveMaximum":-9223372036854775808}}}})",
+               "invalid_json_schema", "exclusive integer maximum below int64 range");
     expect_400(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"enum":[]}}}})",
                "invalid_json_schema", "empty enum");
     expect_400(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"thinking_budget":0})",

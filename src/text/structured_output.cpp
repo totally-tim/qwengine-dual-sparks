@@ -524,6 +524,29 @@ double parse_finite_number(const OrderedJson& v, const char* name) {
     return d;
 }
 
+// A double loses integer precision above 2^53. Keep integer JSON literals
+// exact and apply exclusive offsets in a wider type before narrowing.
+std::int64_t integer_bound(const OrderedJson& v, const char* name, bool lower, bool exclusive) {
+    __int128 bound;
+    if (v.is_number_unsigned()) {
+        bound = v.get<std::uint64_t>();
+    } else if (v.is_number_integer()) {
+        bound = v.get<std::int64_t>();
+    } else {
+        const double value = std::clamp(parse_finite_number(v, name), -0x1p64, 0x1p64);
+        const double rounded = lower ? std::ceil(value) : std::floor(value);
+        bound = static_cast<__int128>(rounded);
+        exclusive = exclusive && rounded == value;
+    }
+    if (exclusive) bound += lower ? 1 : -1;
+    constexpr __int128 lo = std::numeric_limits<std::int64_t>::min();
+    constexpr __int128 hi = std::numeric_limits<std::int64_t>::max();
+    if ((lower && bound > hi) || (!lower && bound < lo)) {
+        throw std::invalid_argument("JSON schema integer bounds contain no int64 value");
+    }
+    return static_cast<std::int64_t>(std::clamp(bound, lo, hi));
+}
+
 class SchemaCompiler {
 public:
     explicit SchemaCompiler(const OrderedJson& root) : root_(root) {
@@ -859,6 +882,26 @@ private:
     }
 
     std::uint32_t compile_number(const OrderedJson& schema, bool is_integer) {
+        const std::uint32_t id = alloc_node();
+        auto& node = nodes_[id];
+        if (is_integer) {
+            node.kind = CompiledSchema::NodeKind::Integer;
+            auto tighten = [&](const char* key, bool lower, bool exclusive) {
+                if (!schema.contains(key)) return;
+                const auto bound = integer_bound(schema.at(key), key, lower, exclusive);
+                auto& end = lower ? node.min_int : node.max_int;
+                if (!end || (lower ? bound > *end : bound < *end)) end = bound;
+            };
+            tighten("minimum", true, false);
+            tighten("maximum", false, false);
+            tighten("exclusiveMinimum", true, true);
+            tighten("exclusiveMaximum", false, true);
+            if (node.min_int && node.max_int && *node.min_int > *node.max_int) {
+                throw std::invalid_argument("JSON schema integer bounds contain no integers");
+            }
+            return id;
+        }
+
         std::optional<double> min_d, max_d;
         bool excl_min = false, excl_max = false;
         if (schema.contains("minimum")) min_d = parse_finite_number(schema.at("minimum"), "minimum");
@@ -883,34 +926,8 @@ private:
             }
         }
 
-        const std::uint32_t id = alloc_node();
-        if (is_integer) {
-            nodes_[id].kind = CompiledSchema::NodeKind::Integer;
-            if (min_d) {
-                double lo = excl_min ? (std::floor(*min_d) + 1.0) : std::ceil(*min_d);
-                if (lo > static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
-                    throw std::invalid_argument("JSON schema integer minimum exceeds int64");
-                }
-                if (lo >= static_cast<double>(std::numeric_limits<std::int64_t>::min())) {
-                    nodes_[id].min_int = static_cast<std::int64_t>(lo);
-                }
-            }
-            if (max_d) {
-                double hi = excl_max ? (std::ceil(*max_d) - 1.0) : std::floor(*max_d);
-                if (hi < static_cast<double>(std::numeric_limits<std::int64_t>::min())) {
-                    throw std::invalid_argument("JSON schema integer maximum below int64");
-                }
-                if (hi <= static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
-                    nodes_[id].max_int = static_cast<std::int64_t>(hi);
-                }
-            }
-            if (nodes_[id].min_int && nodes_[id].max_int && *nodes_[id].min_int > *nodes_[id].max_int) {
-                throw std::invalid_argument("JSON schema integer bounds contain no integers");
-            }
-        } else {
-            nodes_[id].kind              = CompiledSchema::NodeKind::Number;
-            nodes_[id].disallow_negative = min_d && (*min_d >= 0.0);
-        }
+        node.kind              = CompiledSchema::NodeKind::Number;
+        node.disallow_negative = min_d && (*min_d >= 0.0);
         return id;
     }
 
@@ -1124,11 +1141,9 @@ bool thread_can_accept_eos(const Thread& th, const CompiledSchema& schema) noexc
     return false;
 }
 
-// Compute allowed declared property index upper bound [prop_idx .. max_pick] and whether
-// closing '}' or additionalProperties are allowed at ObjectStart / ObjectAfterComma / ObjectAfterValue.
 struct ObjectChoices {
-    std::uint32_t first_req      = 0;
-    std::uint32_t max_pick       = 0;  // exclusive; eligible declared props are [prop_idx, max_pick)
+    std::uint32_t min_pick       = 0;
+    std::uint32_t max_pick       = 0;  // exclusive; eligible declared props are [min_pick, max_pick)
     bool can_close               = false;
     bool can_take_additional     = false;
     bool can_emit_any_prop       = false;
@@ -1138,20 +1153,22 @@ ObjectChoices object_choices(const CompiledSchema::Node& obj, std::uint32_t prop
                              std::uint32_t emitted) noexcept {
     ObjectChoices c;
     const auto n = static_cast<std::uint32_t>(obj.properties.size());
-    c.first_req  = n;
-    for (std::uint32_t i = prop_idx; i < n; ++i) {
-        if (obj.properties[i].required) {
-            c.first_req = i;
-            break;
-        }
-    }
+    c.min_pick   = prop_idx;
+    auto first_req = prop_idx;
+    while (first_req < n && !obj.properties[first_req].required) ++first_req;
     const bool at_max = obj.max_properties.has_value() && emitted >= *obj.max_properties;
-    c.can_close       = (c.first_req == n) && (emitted >= obj.min_properties);
+    c.can_close       = (first_req == n) && (emitted >= obj.min_properties);
     if (at_max) {
         c.max_pick            = prop_idx;
         c.can_take_additional = false;
         c.can_emit_any_prop   = false;
         return c;
+    }
+    if (obj.max_properties && first_req > prop_idx && first_req < n) {
+        // Skipping ahead is irreversible. Reserve enough slots to finish the object.
+        const auto required = std::count_if(obj.properties.begin() + first_req, obj.properties.end(),
+                                            [](const auto& p) { return p.required; });
+        if (*obj.max_properties - emitted == required) c.min_pick = first_req;
     }
     const std::uint32_t still_needed =
         (emitted < obj.min_properties) ? (obj.min_properties - emitted) : 0u;
@@ -1160,21 +1177,21 @@ ObjectChoices object_choices(const CompiledSchema::Node& obj, std::uint32_t prop
             c.max_pick = prop_idx;
         } else {
             const std::uint32_t max_by_min = (still_needed > 0) ? (n - still_needed) : (n - 1u);
-            const std::uint32_t max_incl   = std::min(c.first_req, max_by_min);
+            const std::uint32_t max_incl   = std::min(first_req, max_by_min);
             c.max_pick                     = std::min(n, max_incl + 1u);
         }
         c.can_take_additional = false;
     } else {
         // Must emit required declared properties before entering additionalProperties.
-        if (c.first_req < n) {
-            c.max_pick            = c.first_req + 1u;
+        if (first_req < n) {
+            c.max_pick            = first_req + 1u;
             c.can_take_additional = false;
         } else {
             c.max_pick            = n;
             c.can_take_additional = true;
         }
     }
-    c.can_emit_any_prop = (c.max_pick > prop_idx) || c.can_take_additional;
+    c.can_emit_any_prop = (c.max_pick > c.min_pick) || c.can_take_additional;
     return c;
 }
 
@@ -1573,8 +1590,7 @@ void step_object_key_open(const Thread& th, const CompiledSchema& schema, std::v
     const auto& obj  = schema.node(f.schema_id);
     const auto ch    = object_choices(obj, f.prop_idx, f.count);
 
-    // 1. Eligible declared properties in [f.prop_idx .. ch.max_pick)
-    for (std::uint32_t k = f.prop_idx; k < ch.max_pick; ++k) {
+    for (std::uint32_t k = ch.min_pick; k < ch.max_pick; ++k) {
         Thread nt        = th;
         Frame& parent    = nt.stack.back();
         parent.kind      = Frame::Kind::ObjectAfterKey;
@@ -1593,7 +1609,7 @@ void step_object_key_open(const Thread& th, const CompiledSchema& schema, std::v
         push_unique_thread(out, std::move(nt));
     }
 
-    // 2. Additional property (any JSON string not colliding with declared properties)
+    // Additional property (any JSON string not colliding with declared properties)
     if (ch.can_take_additional) {
         Thread nt            = th;
         Frame& parent        = nt.stack.back();
@@ -2816,7 +2832,7 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
             if (ch.can_close && !ch.can_emit_any_prop) {
                 progressed = advance_forced_byte('}');
             } else if (!ch.can_close && !ch.can_take_additional &&
-                       ch.max_pick == f.prop_idx + 1u && f.prop_idx < obj.properties.size()) {
+                       ch.max_pick == ch.min_pick + 1u) {
                 progressed = advance_forced_byte('"');
             }
             break;
@@ -2840,8 +2856,7 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
         case Frame::Kind::ObjectAfterComma: {
             const auto& obj = schema_->node(f.schema_id);
             const auto ch   = object_choices(obj, f.prop_idx, f.count);
-            if (!ch.can_take_additional && ch.max_pick == f.prop_idx + 1u &&
-                f.prop_idx < obj.properties.size()) {
+            if (!ch.can_take_additional && ch.max_pick == ch.min_pick + 1u) {
                 progressed = advance_forced_byte('"');
             }
             break;
@@ -2927,10 +2942,21 @@ StructuredOutputMatcher::compute_forced_tokens(std::size_t max_tokens) const {
         if (!progressed) break;
     }
 
-    if (forced_bytes.empty()) return out;
+    // A byte-level token may end inside a scalar. Leave its continuation to
+    // the mask. A shared literal prefix or the byte cap can also cut the
+    // final scalar short, so only re-encode complete UTF-8.
+    std::size_t complete = 0;
+    while (complete < forced_bytes.size()) {
+        const auto lead = static_cast<unsigned char>(forced_bytes[complete]);
+        std::uint8_t rem = 0, lo, hi;
+        if (lead >= 0x80 && !utf8_lead_info(lead, rem, lo, hi)) return out;
+        if (complete + rem >= forced_bytes.size()) break;
+        complete += rem + 1;
+    }
+    if (complete == 0) return out;
 
-    const std::vector<int> encoded =
-        vocab_->tokenizer().encode(forced_bytes, EncodeOptions{.parse_added_tokens = false});
+    const auto encoded = vocab_->tokenizer().encode(
+        std::string_view(forced_bytes).substr(0, complete), EncodeOptions{.parse_added_tokens = false});
     if (encoded.empty()) return out;
 
     // Validate every forced token on a scratch copy of the matcher.
