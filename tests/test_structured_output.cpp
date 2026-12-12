@@ -708,6 +708,52 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
                 "required keys fit exactly");
     }
 
+    {
+        nlohmann::ordered_json fields = nlohmann::ordered_json::object();
+        for (int i = 0; i < 160; ++i) {
+            fields["field_" + std::to_string(i)] = {{"const", i}};
+        }
+        fields["zone_final"] = {{"const", 160}};
+        nlohmann::ordered_json schema = {{"type","object"}, {"properties", fields},
+                                        {"required", {"zone_final"}}, {"maxProperties", 2},
+                                        {"additionalProperties", false}};
+        auto wide = text::CompiledSchema::from_json_schema(schema.dump());
+        require(accepts_json_text(vocab, wide, R"({"zone_final":160})", true, "late_required"),
+                "retain the final property beyond the thread limit");
+        require(accepts_json_text(vocab, wide, R"({"field_159":159,"zone_final":160})"),
+                "late optional field before the required one");
+        require(!accepts_json_text(vocab, wide, R"({"field_159":159})"), "missing required property");
+        schema["maxProperties"] = 1;
+        wide = text::CompiledSchema::from_json_schema(schema.dump());
+        require(accepts_json_text(vocab, wide, R"({"zone_final":160})"), "last slot is reserved");
+        require(!accepts_json_text(vocab, wide, R"({"field_159":159,"zone_final":160})"),
+                "late optional field cannot consume the last slot");
+
+        schema.erase("required");
+        schema["maxProperties"] = 2;
+        schema["additionalProperties"] = {{"type","boolean"}};
+        wide = text::CompiledSchema::from_json_schema(schema.dump());
+        require(accepts_json_text(vocab, wide, R"({"field_159":159,"field_159_x":true})",
+                                  true, "wide_key"), "declared and additional keys sharing a prefix");
+        require(accepts_json_text(vocab, wide, R"({"field_159_x":true})"), "retain additional keys");
+        require(!accepts_json_text(vocab, wide, R"({"field_159":true})"), "declared key has priority");
+        require(!accepts_json_text(vocab, wide, R"({"\u0066ield_159":true})"), "escaped collision");
+        require(!accepts_json_text(vocab, wide, R"({"field_159_x":159})"), "additional key schema");
+        require(!accepts_json_text(vocab, wide, R"({"field_159":159,"field_159_x":true,"x":false})"),
+                "additional keys still respect maxProperties");
+
+        const auto gaps = text::CompiledSchema::from_json_schema(R"({
+            "type":"object", "properties":{"ab":{"const":1},"xc":{"const":2},
+            "ad":{"const":3},"a":{"const":4}}, "required":["a"], "additionalProperties":false
+        })");
+        require(accepts_json_text(vocab, gaps, R"({"ad":3,"a":4})", true, "gapped_keys"),
+                "a complete key may share a prefix with an earlier one");
+        require(!accepts_json_text(vocab, gaps, R"({"ac":2,"a":4})"),
+                "discarded middle keys cannot re-enter on a matching suffix");
+        require(accepts_json_text(vocab, gaps, R"({"ab":1,"xc":2,"a":4})"),
+                "middle keys remain available after an earlier property");
+    }
+
     // 20. Mixed-type enum
     {
         auto s = text::CompiledSchema::from_json_schema(R"({

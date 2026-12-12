@@ -1592,27 +1592,77 @@ void step_expect_value_node(const Thread& th, std::uint32_t node_id, unsigned ch
     }
 }
 
+// Eligible properties stay in declaration order. The first matching key
+// carries the consumed prefix so unrelated keys between matches stay excluded.
+template <typename Visit>
+void matching_keys(const Frame& f, const CompiledSchema::Node& obj, Visit visit) {
+    const auto prefix = std::string_view(obj.properties[f.prop_idx].json_key).substr(0, f.count);
+    for (auto k = f.prop_idx; k < f.hi_idx; ++k) {
+        const std::string_view key = obj.properties[k].json_key;
+        if (key.starts_with(prefix)) visit(k, key.substr(f.count));
+    }
+}
+
+void resolve_declared_key(Thread& th, const CompiledSchema::Node& obj) {
+    Frame& key = th.stack.back();
+    if (key.prop_idx + 1 != key.hi_idx) return;
+    Frame& parent = th.stack[th.stack.size() - 2];
+    const auto& prop = obj.properties[key.prop_idx];
+    parent.prop_idx = key.prop_idx + 1;
+    parent.aux_schema_id = prop.schema_id;
+    if (key.count == prop.json_key.size()) {
+        th.stack.pop_back();
+    } else {
+        key.kind = Frame::Kind::LiteralBody;
+        key.flag = true;
+        key.hi_idx = 0;
+    }
+}
+
+void step_key_choice(const Thread& th, unsigned char b, const CompiledSchema& schema,
+                     std::vector<Thread>& out) {
+    const Frame& f = th.stack.back();
+    const auto& obj = schema.node(f.schema_id);
+    auto lo = f.hi_idx;
+    auto hi = f.prop_idx;
+    matching_keys(f, obj, [&](std::uint32_t k, std::string_view tail) {
+        if (!tail.empty() && static_cast<unsigned char>(tail.front()) == b) {
+            lo = std::min(lo, k);
+            hi = k + 1;
+        }
+    });
+    if (lo >= hi) return;
+    Thread nt = th;
+    auto& key = nt.stack.back();
+    key.prop_idx = lo;
+    key.hi_idx = hi;
+    ++key.count;
+    resolve_declared_key(nt, obj);
+    push_unique_thread(out, std::move(nt));
+}
+
 void step_object_key_open(const Thread& th, const CompiledSchema& schema, std::vector<Thread>& out) {
     const Frame& f   = th.stack.back();
     const auto& obj  = schema.node(f.schema_id);
     const auto ch    = object_choices(obj, f.prop_idx, f.count);
 
-    for (std::uint32_t k = ch.min_pick; k < ch.max_pick; ++k) {
+    // One choice frame per object prevents wide schemas from exhausting
+    // the active-thread limit before the selected key has been read.
+    if (ch.min_pick < ch.max_pick) {
         Thread nt        = th;
         Frame& parent    = nt.stack.back();
         parent.kind      = Frame::Kind::ObjectAfterKey;
-        parent.prop_idx  = k + 1;
-        parent.aux_schema_id = obj.properties[k].schema_id;
         parent.count     = f.count + 1;
         parent.ws_count  = 0;
 
-        Frame key_f{};
-        key_f.kind      = Frame::Kind::LiteralBody;
-        key_f.schema_id = f.schema_id;
-        key_f.prop_idx  = k;
-        key_f.count     = 1;  // consumed opening '"'
-        key_f.flag      = true;
-        nt.stack.push_back(key_f);
+        Frame key{};
+        key.kind      = Frame::Kind::ObjectKeyChoice;
+        key.schema_id = f.schema_id;
+        key.prop_idx  = ch.min_pick;
+        key.hi_idx    = ch.max_pick;
+        key.count     = 1;  // consumed opening '"'
+        nt.stack.push_back(key);
+        resolve_declared_key(nt, obj);
         push_unique_thread(out, std::move(nt));
     }
 
@@ -1850,6 +1900,7 @@ void step_byte_thread(const Thread& th, unsigned char b, const CompiledSchema& s
         return;
 
     case Frame::Kind::ObjectKeyChoice:
+        step_key_choice(th, b, schema, out);
         return;
     }
 }
@@ -2681,8 +2732,15 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
             break;
         }
 
-        case Frame::Kind::ObjectKeyChoice:
+        case Frame::Kind::ObjectKeyChoice: {
+            std::string_view covered;
+            matching_keys(f, schema_->node(f.schema_id), [&](auto, std::string_view tail) {
+                if (covered.empty() || !tail.starts_with(covered)) {
+                    covered = add_literal_candidates(tail, candidates);
+                }
+            });
             break;
+        }
         }
     }
 

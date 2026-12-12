@@ -354,17 +354,17 @@ public:
 
         Kind kind                     = Kind::RootDone;
         std::uint32_t schema_id       = 0;
-        std::uint32_t aux_schema_id   = 0;  // Object: active value schema; ObjectKeyChoice: max_pick
-        std::uint32_t count           = 0;  // Object: emitted props; Array: emitted items; String: cp_count; Literal: byte_pos
-        std::uint32_t prop_idx        = 0;  // Object: next property index; Literal: lo
-        std::uint32_t hi_idx          = 0;  // Literal: hi; ObjectKeyChoice: byte_pos
+        std::uint32_t aux_schema_id   = 0;  // Object: active value schema
+        std::uint32_t count           = 0;  // Object: emitted props; Array: emitted items; String: cp_count; Literal or key choice: byte_pos
+        std::uint32_t prop_idx        = 0;  // Object: next property; Literal or key choice: lo
+        std::uint32_t hi_idx          = 0;  // Literal or key choice: hi
         std::uint8_t ws_count         = 0;
         std::uint8_t sub_state        = 0;  // StringMode or NumState
         std::uint8_t hex_rem          = 0;  // remaining \uXXXX hex digits (1..4)
         std::uint8_t utf8_rem         = 0;  // remaining UTF-8 continuation bytes (0..3)
         std::uint8_t utf8_min         = 0x80;
         std::uint8_t utf8_max         = 0xBF;
-        bool flag                     = false;  // RootDone: finished_prev_token; StringBody: is_object_key; ObjectKeyChoice: allow_additional
+        bool flag                     = false;  // RootDone: finished_prev_token; StringBody or LiteralBody: object key
 
         [[nodiscard]] bool operator==(const Frame&) const noexcept = default;
     };
