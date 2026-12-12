@@ -1020,6 +1020,51 @@ void test_dflash_select_and_verify_gpu() {
     std::cout << "[PASS] test_dflash_select_and_verify_gpu (greedy + sampled + runner-up verify + tap gather)\n";
 }
 
+void test_small_sibling_mass() {
+    // The first proposal falls outside the target. For seed 389 the second
+    // acceptance draw (.69133) lies between the thresholds from subtracting
+    // the first probability (.69083) and summing the remaining mass (.69225).
+    model::TreeStepInDev in{};
+    in.forced_token = -1;
+    in.cfg.temperature = 1.0f;
+    in.cfg.top_k = 2;
+    in.cfg.seed = 389;
+    in.tree = k::spec_tree_truncate(make_bushy_16_tree(0, 57), 3);
+    in.tree.tokens[1] = 20;
+    in.tree.tokens[2] = 11;
+    in.tree.dist_slot[0] = 0;
+    k::DraftDistribution q{};
+    q.n = 16;
+    for (int j = 0; j < q.n; ++j) {
+        q.ids[j] = j == 1 ? 11 : 20 + j;
+        q.probs[j] = 2.517501116e-6f;
+    }
+    q.probs[0] = .9998995066f;
+    q.probs[1] = 6.545503857e-5f;
+
+    constexpr int K = 20;
+    std::vector<k::LocalTopKEntry> a(3 * K, {-100.0f, -1}), b = a;
+    for (int i = 0; i < 3; ++i) {
+        a[i * K] = {0.20067070f, 10};  // log(11/9) gives target (.55, .45)
+        b[i * K] = {0.0f, 11};
+    }
+    DeviceBuffer da(a.size() * sizeof(a[0])), db(da.bytes), dq(sizeof(q));
+    DeviceBuffer input(sizeof(in)), result(sizeof(model::TreeStepOutDev));
+    h2d(da.p, a);
+    h2d(db.p, b);
+    dq.copy_from_host(&q, sizeof(q));
+    input.copy_from_host(&in, sizeof(in));
+    model::step_tree_verify_accept(static_cast<const k::LocalTopKEntry*>(da.p),
+                                   static_cast<const k::LocalTopKEntry*>(db.p), K,
+                                   static_cast<const model::TreeStepInDev*>(input.p),
+                                   nullptr, static_cast<model::TreeStepOutDev*>(result.p),
+                                   static_cast<const k::DraftDistribution*>(dq.p),
+                                   nullptr, 248046, nullptr);
+    const auto out = d2h<model::TreeStepOutDev>(result.p, 1)[0];
+    require(out.accepted == 1 && out.commit.path[1] == 2 && out.licensed[0] == 11,
+            "sibling verification lost the selector's residual mass");
+}
+
 void test_tree_repetition_history() {
     // Serve slot 1 with a prompt hit, a previously generated token, and a fresh alternative.
     // Go through prep so the test covers both the lookup and the subsequent count update.
@@ -1071,6 +1116,37 @@ void test_tree_repetition_history() {
     require(out.licensed_count == 1 && out.licensed[0] == 13, "wrong penalized tree draw");
     history[dims::kVocab + 13] = 1;
     require(d2h<int32_t>(counts.p, history.size()) == history, "tree updated the wrong history");
+}
+
+void test_underflowed_tail() {
+    // Nineteen FP32 copies of 1/19 sum to 0.99999982. The last candidate
+    // underflows to zero and must remain unreachable at the highest RNG draw.
+    constexpr int K = 20;
+    std::vector<k::LocalTopKEntry> a(K, {-100.0f, -1}), b = a;
+    for (int i = 0; i < 10; ++i) {
+        a[i] = {0.0f, i};
+        b[i] = {i == 9 ? -1000.0f : 0.0f, i + 10};
+    }
+    k::SamplingConfig cfg{};
+    cfg.temperature = 1.0f;
+    cfg.seed = 0x12f84e2d04300944ULL;
+    const std::uint64_t pos = 57;
+    require(k::sampling_uniform(cfg.seed, pos, k::kSamplePurposePrefill, 0) == 1.0f - 0x1p-24f,
+            "fixture must exercise the top RNG bin");
+    DeviceBuffer da(a.size() * sizeof(a[0])), db(da.bytes), dc(sizeof(cfg)), dp(sizeof(pos));
+    DeviceBuffer out(sizeof(int32_t)), prob(sizeof(float));
+    h2d(da.p, a);
+    h2d(db.p, b);
+    dc.copy_from_host(&cfg, sizeof(cfg));
+    dp.copy_from_host(&pos, sizeof(pos));
+    k::head_sample_from_merged_topk(
+        static_cast<const k::LocalTopKEntry*>(da.p), static_cast<const k::LocalTopKEntry*>(db.p),
+        1, K, static_cast<const k::SamplingConfig*>(dc.p), cfg.seed,
+        static_cast<const std::uint64_t*>(dp.p), static_cast<int32_t*>(out.p),
+        static_cast<float*>(prob.p), nullptr);
+    const auto picked = d2h<int32_t>(out.p, 1)[0];
+    require(picked >= 0 && picked < 19 && d2h<float>(prob.p, 1)[0] > 0.0f,
+            "inverse CDF picked a zero-weight tail token");
 }
 
 void test_masked_residual() {
@@ -1220,11 +1296,13 @@ int main() {
     test_tree_replay();
     test_ple_tree_gpu();
     test_gdn_tree_gpu();
+    test_underflowed_tail();
     test_qsa_tree_regime(k::QsaKvFormat::K8V8, 61, "K8V8_p0=61_page_cross");
     test_qsa_tree_regime(k::QsaKvFormat::K8V8, 2046, "K8V8_p0=2046_dense_to_sparse");
     test_qsa_tree_regime(k::QsaKvFormat::K8V8, 2600, "K8V8_p0=2600_sparse");
     test_qsa_tree_regime(k::QsaKvFormat::BF16, 2046, "BF16_p0=2046_dense_to_sparse");
     test_head_topk_tree_gpu();
+    test_small_sibling_mass();
     test_dflash_select_and_verify_gpu();
     std::cout << "ALL test_spec_tree_gpu GPU TESTS PASSED\n";
     return 0;

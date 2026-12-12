@@ -269,6 +269,9 @@ __device__ inline int sampling_support(const SamplingConfig& cfg, const float* c
     for (int j = 0; j < support; ++j) { ssum += prob[j]; }
     const float inv = 1.0f / ssum;
     for (int j = 0; j < support; ++j) { prob[j] *= inv; }
+    // With top_p=1 and min_p=0 the suffix can underflow to zero. A rounded
+    // CDF that ends below one must fall back to a positive-weight candidate.
+    while (support > 1 && prob[support - 1] == 0.0f) --support;
     return support;
 }
 

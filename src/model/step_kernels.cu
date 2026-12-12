@@ -1444,12 +1444,8 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
           // Copy node cur's base DraftDistribution for without-replacement updates.
           const int ds = static_cast<int>(in->tree.dist_slot[cur]);
           kernels::DraftDistribution q_rem{};
-          float q_rem_mass = 0.0f;
           if (node_dists != nullptr && ds >= 0 && ds < kernels::kSpecTreeMaxNodes) {
             q_rem = node_dists[ds];
-            for (int k = 0; k < q_rem.n && k < kernels::kDraftSupport; ++k) {
-              q_rem_mass += q_rem.probs[k];
-            }
           }
 
           int hit_ch = -1;
@@ -1472,7 +1468,15 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
             // Proposal probability q^{(m)}(d_tok).
             int q_hit_k = -1;
             float q_d   = 1.0f;
-            bool use_q  = (!is_pm && q_rem.n > 0 && q_rem_mass > 1e-12f);
+            // Match the selector's FP32 sum. Subtracting a dominant sibling
+            // from the rounded total loses precision in a small remaining tail.
+            float q_rem_mass = 0.0f;
+            if (!is_pm) {
+              for (int k = 0; k < q_rem.n && k < kernels::kDraftSupport; ++k) {
+                q_rem_mass += q_rem.probs[k];
+              }
+            }
+            bool use_q = q_rem_mass > 1e-12f;
             if (use_q) {
               for (int k = 0; k < q_rem.n && k < kernels::kDraftSupport; ++k) {
                 if (q_rem.ids[k] == d_tok) {
@@ -1520,7 +1524,6 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
                 z += diff;
               }
               // Remove drawn token from q_rem for next without-replacement sibling.
-              q_rem_mass -= q_rem.probs[q_hit_k];
               q_rem.probs[q_hit_k] = 0.0f;
             }
             if (z > 1e-12f) {
