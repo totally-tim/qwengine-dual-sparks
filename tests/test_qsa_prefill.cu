@@ -117,27 +117,18 @@ void test_indexer_case(const char* name, int32_t tokens, int32_t pos0, int32_t n
     if (all_zero) {
         for (auto& v : h_q) v = __float2bfloat16(0.0f);
         for (auto& v : h_k) v = __float2bfloat16(0.0f);
+    } else if (inject_ties) {
+        // Exactly 200 strictly higher scores, then 1,300 tied blocks. Keep
+        // all four query heads identical so noise cannot break the tie.
+        std::fill(h_q.begin(), h_q.end(), __float2bfloat16(1.0f));
+        std::fill(h_k.begin(), h_k.end(), __float2bfloat16(0.0f));
+        for (int32_t b = 0; b < std::min(total_blocks, 1500); ++b) {
+            std::fill_n(h_k.data() + static_cast<std::size_t>(b) * 128, 128,
+                        __float2bfloat16(b < 200 ? 2.0f : 1.0f));
+        }
     } else {
         for (auto& v : h_q) v = __float2bfloat16(nd(rng));
         for (auto& v : h_k) v = __float2bfloat16(nd(rng));
-        if (inject_ties) {
-            // Make blocks 100..1500 identical to force massive score ties around the cutoff.
-            for (int32_t b = 100; b < std::min(total_blocks, 1500); ++b) {
-                std::memcpy(&h_k[static_cast<std::size_t>(b) * 128], &h_k[100 * 128],
-                            128 * sizeof(__nv_bfloat16));
-            }
-            // Inject distinct strong spikes for 200 blocks so top-512 straddles the tied group.
-            for (int32_t t = 0; t < std::min(tokens, 8); ++t) {
-                for (int32_t d = 0; d < 128; ++d) {
-                    h_q[(static_cast<std::size_t>(t) * 4) * 128 + d] = __float2bfloat16(1.0f);
-                }
-            }
-            for (int32_t b = 0; b < std::min(total_blocks, 200); ++b) {
-                for (int32_t d = 0; d < 128; ++d) {
-                    h_k[static_cast<std::size_t>(b) * 128 + d] = __float2bfloat16(2.0f);
-                }
-            }
-        }
     }
 
     std::vector<int32_t> h_pos(static_cast<std::size_t>(tokens));
@@ -718,6 +709,12 @@ int main(int argc, char** argv) {
     test_indexer_case("sparse_360k_over_bitmap", 32, 360000, 5664, true, false, false, 6);
     test_indexer_case("sparse_360k_fused", 128, 360000, 5664, true, false, false, 8);
     test_indexer_case("sparse_360k_zeros", 16, 360000, 5664, true, true, false, 7);
+
+    // A single CTA per row. Cross the sample-count boundary mid-launch
+    // and verify lower-id tie breaks through a permuted page table.
+    test_indexer_case("sample_crossover", 12, 262139, 4097, true, false, true, 9);
+    test_indexer_case("million_ties", 4, 1048572, 16384, true, false, true, 10);
+    test_indexer_case("million_zero", 4, 1048572, 16384, false, true, false, 11);
 
     // Attention K8V8 correctness tests (dense, sparse, pair & quad paths, odd T, kv_heads=1/2)
     test_attention_case("dense_kvh1", 1, 17, 512, 32, true, 1.0f, 10);

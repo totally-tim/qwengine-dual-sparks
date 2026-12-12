@@ -670,10 +670,7 @@ struct SelectShared {
     int emit_count;
     std::uint32_t cand_key[kCandidates];  // warp w fills [w*256, w*256 + warp_count[w])
     int cand_id[kCandidates];
-    union {
-        std::uint32_t sample[kSelectThreads];
-        std::int32_t out_ids[qsa::kTopBlocks];
-    };
+    std::int32_t out_ids[qsa::kTopBlocks];
     int warp_count[kSelectWarps + 1];
     int warp_gt[kSelectWarps];
     int warp_eq[kSelectWarps];
@@ -781,40 +778,74 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
     auto global_key            = [&](int i) -> std::uint32_t { return ordered_score_bits(row[i]); };
     const unsigned lower_lanes = (1u << lane) - 1u;
 
-    // ---- Threshold from samples (every score is a candidate when they all fit).
+    // Sample a cutoff, never winners. Keep every greater score and a prefix
+    // of equal scores by block id. If 512 fit, the global winners must be
+    // present. An undershoot or a warp overflow uses the full radix pass.
     std::uint32_t threshold = 0;
-    if (nb > kCandidates) {
-        sh.sample[thread] =
+    int last_equal          = nb;
+    if (nb >= 65536) {
+        // At long context, eight extra samples can mean thousands of extra
+        // candidates. Target 2.5 * 512 and stratify with deterministic jitter
+        // to avoid sampling the same phase of a periodic sequence.
+        constexpr int per_thread = 4;
+        constexpr int samples    = kSelectThreads * per_thread;
+        std::uint32_t keys[per_thread];
+#pragma unroll
+        for (int j = 0; j < per_thread; ++j) {
+            const unsigned int stratum = thread + j * kSelectThreads;
+            const unsigned int jitter  = (stratum * 2654435769u) >> 24;
+            const unsigned int t       = (stratum << 8) | jitter;
+            const int index            = static_cast<int>((std::uint64_t(t) * nb) / (samples * 256u));
+            keys[j]                    = global_key(index);
+        }
+        constexpr int target = 5 * qsa::kTopBlocks / 2;
+        const int rank       = 1 + (target * samples - 1) / nb;
+        const auto result    = radix_select<kSelectThreads, false>(
+            rank,
+            [&](auto&& fn) {
+#pragma unroll
+                for (int j = 0; j < per_thread; ++j) fn(keys[j], true);
+            },
+            sh);
+        threshold = result.prefix;
+        if (result.want < result.bucket) {
+            last_equal = static_cast<int>(std::int64_t(nb) * result.want / result.bucket);
+        }
+    } else if (nb > kCandidates) {
+        const auto sample =
             global_key(static_cast<int>((static_cast<std::int64_t>(thread) * nb) / kSelectThreads));
-        __syncthreads();
         const int rank = min(
             kSelectThreads,
             static_cast<int>((2LL * qsa::kTopBlocks * kSelectThreads + nb - 1) / nb) + 8);
-        threshold =
-            radix_select<kSelectThreads, false>(rank, [&](auto&& fn) { fn(sh.sample[thread], true); }, sh)
-                .prefix;
+        threshold = radix_select<kSelectThreads, false>(
+                        rank, [&](auto&& fn) { fn(sample, true); }, sh)
+                        .prefix;
     }
 
     // ---- Compact the candidates (key >= threshold) into per-warp segments: no shared atomics.
     int warp_found    = 0;
     const int vectors = (nb + 3) / 4;
-    for (int base = warp * 32; base < vectors; base += kSelectThreads * kSelectBatch) {
+    // Keep each 128-byte load contiguous, but spread nearby high scores
+    // over all warps so a single dense span rarely overflows a segment.
+    const int vec = (lane / 8) * (8 * kSelectWarps) + warp * 8 + (lane % 8);
+    for (int base = 0; base < vectors; base += kSelectThreads * kSelectBatch) {
         float4 v[kSelectBatch];
 #pragma unroll
         for (int j = 0; j < kSelectBatch; ++j) {
-            const int vi = base + j * kSelectThreads + lane;
+            const int vi = base + j * kSelectThreads + vec;
             v[j]         = vi < vectors ? load_vec<float4>(row + 4 * vi)
                                         : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 #pragma unroll
         for (int j = 0; j < kSelectBatch; ++j) {
-            const int vi     = base + j * kSelectThreads + lane;
+            const int vi     = base + j * kSelectThreads + vec;
             const float e[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int i            = 4 * vi + k;
                 const std::uint32_t kv = ordered_score_bits(e[k]);
-                const bool take        = i < nb && kv >= threshold;
+                const bool take =
+                    i < nb && (kv > threshold || (kv == threshold && i <= last_equal));
                 const unsigned bits    = __ballot_sync(kFullWarpMask, take);
                 const int slot         = warp_found + __popc(bits & lower_lanes);
                 if (take && slot < kWarpCandidates) {
