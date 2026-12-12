@@ -141,6 +141,53 @@ double bench_us(Fn&& fn, int warmup = 5, int iters = 20) {
 // 1. GR tests
 // =================================================================================================
 
+void test_gr_down_a16() {
+    // A row's result must be independent of the other tokens. Force A16 past the
+    // narrow dispatch limit to get the regular tiled GEMM as a bitwise oracle.
+    constexpr int ref_tokens = 257;
+    constexpr int rows       = dims::kGrLowRank;
+    constexpr int width      = dims::kStreamHidden;
+    std::mt19937 rng(517);
+    auto x      = rand_bf16(ref_tokens * width, rng, -1.0f, 1.0f);
+    auto codes  = rand_e4m3(rows * width, rng);
+    auto scales = rand_bf16(rows, rng, 0.0001f, 0.02f);
+    for (int i = 0; i < 127; ++i) {
+        codes[i]       = static_cast<uint8_t>(i);
+        codes[128 + i] = static_cast<uint8_t>(i | 128);
+    }
+
+    DeviceBuffer dx(x.size() * sizeof(__nv_bfloat16)), dw(codes.size());
+    DeviceBuffer ds(scales.size() * sizeof(__nv_bfloat16));
+    DeviceBuffer dy(ref_tokens * rows * sizeof(__nv_bfloat16));
+    dx.copy_from_host(x.data(), dx.bytes);
+    dw.copy_from_host(codes.data(), dw.bytes);
+    ds.copy_from_host(scales.data(), ds.bytes);
+    const Fp8RowWeight w{static_cast<const uint8_t*>(dw.p),
+                         static_cast<const __nv_bfloat16*>(ds.p), rows, width};
+    auto run = [&](int tokens) {
+        dy.fill(0xff);
+        // End the input at the allocation boundary so memcheck sees any unmasked tail load.
+        const auto* input =
+            static_cast<const __nv_bfloat16*>(dx.p) + (ref_tokens - tokens) * width;
+        linear_fp8(input, tokens, w,
+                   linear_silu_quarter(static_cast<__nv_bfloat16*>(dy.p)), nullptr, 0, nullptr,
+                   Fp8LinearPath::A16);
+        std::vector<uint16_t> result(ref_tokens * rows);
+        dy.copy_to_host(result.data(), dy.bytes);
+        return result;
+    };
+    const auto ref = run(ref_tokens);
+    for (auto v : ref) require((v & 0x7f80u) != 0x7f80u, "non-finite GR A16 reference");
+    for (int tokens : {17, 24, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128, 192, 255, 256}) {
+        const auto got = run(tokens);
+        const auto end = got.begin() + tokens * rows;
+        require(std::equal(got.begin(), end, ref.end() - tokens * rows),
+                "GR A16 projection mismatch");
+        require(std::all_of(end, got.end(), [](uint16_t v) { return v == 0xffffu; }),
+                "GR A16 projection overwrote tail");
+    }
+}
+
 void test_gr_norm_quant_case(int32_t T, bool with_inject) {
     std::mt19937 rng(101 + T + (with_inject ? 17 : 0));
     const auto h_X   = rand_f32(std::size_t(T) * dims::kStreamHidden, rng, -2.0f, 2.0f);
@@ -1269,6 +1316,9 @@ int main(int argc, char** argv) {
 
     std::cout << "Running GR/GDN/PLE fusion tests...\n";
     test_fast_divmod_cpu();
+
+    test_gr_down_a16();
+    std::cout << "  gr_down_a16 bit-exact and tail guard ok\n";
 
     test_gr_norm_quant_case(301, true);
     test_gr_norm_quant_case(512, true);
