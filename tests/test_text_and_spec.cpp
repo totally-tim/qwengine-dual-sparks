@@ -388,6 +388,56 @@ void test_qwen4_frontend_if_present() {
         const auto result = required.take_tool_calls();
         require(result.size() == 1 && result.front().name == "get_wind", "structured terminal call");
     }
+    // One verified round may include the closing marker and the first allowed
+    // token of a required call. The next header choice must see that token.
+    in_tool.options.reasoning_effort = ReasoningEffort::High;
+    auto tool_prompt = fe.prepare(in_tool);
+    auto crossing = fe.make_output_session(tool_prompt, {}, {.require_tool_call = true}, {});
+    const auto wind = fe.tokenize_text("<tool_call>\n<function=get_wind>\n");
+    auto close_and_start = fe.tokenize_text("Consider both functions.</think>");
+    close_and_start.push_back(wind.at(0));
+    (void)crossing.preview_model(close_and_start, 128, FinishReason::OutputLimit);
+    (void)crossing.commit_preview();
+    const auto next_header = crossing.next_token_filter();
+    require(!next_header.exclude && next_header.ids == std::vector<TokenId>{wind.at(1)},
+            "consume the first required tool token after a reasoning draft");
+    (void)crossing.preview_model(std::span(wind).subspan(1), 128, FinishReason::OutputLimit);
+    (void)crossing.commit_preview();
+    require(crossing.next_token_filter().ids.empty(), "commit the rest of the required header");
+    auto partly = fe.make_output_session(tool_prompt, {}, {.require_tool_call = true}, {});
+    const auto first_part = fe.tokenize_text("Consider both functions.</thi");
+    const auto last_part = fe.tokenize_text("nk>");
+    require(!partly.tool_header_start(first_part), "incomplete reasoning marker");
+    (void)partly.preview_model(first_part, 128, FinishReason::OutputLimit);
+    (void)partly.commit_preview();
+    require(partly.tool_header_start(last_part) == last_part.size(),
+            "a tool boundary may cross a draft block");
+    require(partly.next_token_filter().exclude, "inspecting drafts cannot advance the output state");
+    (void)partly.preview_model(last_part, 128, FinishReason::OutputLimit);
+    (void)partly.commit_preview();
+    std::size_t common = 0;
+    while (common < wind.size() && partly.tool_header_filter(common).ids.size() == 1) {
+        require(partly.tool_header_filter(common).ids.front() == wind.at(common), "common tool prefix");
+        ++common;
+    }
+    const auto alternatives = partly.tool_header_filter(common);
+    require(common > 0 && alternatives.ids.size() == 2 &&
+                std::find(alternatives.ids.begin(), alternatives.ids.end(), wind.at(common)) !=
+                    alternatives.ids.end(),
+            "sample the first different token from both declared tool names");
+    (void)partly.preview_model(std::span(wind).first(common + 1), 128, FinishReason::OutputLimit);
+    (void)partly.commit_preview();
+    const auto remaining = wind.size() - common - 1;
+    require(partly.tool_header_filter(remaining).ids.empty(), "header releases exactly at the end");
+    std::vector<TokenId> block(wind.begin() + common + 1, wind.end());
+    const auto end = fe.tokenize_text("</function>\n</tool_call><|im_end|>");
+    block.insert(block.end(), end.begin(), end.end());
+    (void)partly.preview_model(block, 128, FinishReason::OutputLimit);
+    (void)partly.commit_preview();
+    const auto chosen = partly.take_tool_calls();
+    require(chosen.size() == 1 && chosen.front().name == "get_wind",
+            "header and unrestricted suffix committed in one block");
+
     PromptInput history;
     history.messages.push_back({ChatRole::User, "First turn"});
     ChatMessage answer{ChatRole::Assistant, "First answer"};

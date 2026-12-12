@@ -344,7 +344,16 @@ public:
     bool parse_tools      = false;
     std::vector<std::vector<TokenId>> tool_headers;
     std::size_t header_position = 0;
-    std::optional<TokenId> preview_header_token;
+    std::vector<TokenId> preview_header_tokens;
+
+    std::string_view visible_bytes(const DecodedTokenView& token, bool reasoning) const {
+        if (preserve_special || !token.special ||
+            preserve_structural_special(token.bytes, reasoning, parse_tools)) {
+            return token.bytes;
+        }
+        return {};
+    }
+
     DecoderState state;
     DecoderState preview_state;
     SemanticThinkingState semantic;
@@ -393,15 +402,37 @@ OutputSession::OutputSession(
           std::move(tokenizer), std::move(policy), output, starts_in_reasoning, thinking,
           std::move(thinking_control_tokens), std::move(tool_call_output))) {}
 
-TokenFilter OutputSession::next_token_filter() const {
+TokenFilter OutputSession::tool_header_filter(std::size_t advance) const {
     if (!impl_ || impl_->tool_headers.empty()) return {};
-    if (impl_->state.in_reasoning) return {impl_->policy.token_ids, true};
+    const auto pos = impl_->header_position + advance;
     TokenFilter filter;
-    for (const auto& header : impl_->tool_headers)
-        filter.ids.push_back(header.at(impl_->header_position));
+    for (const auto& header : impl_->tool_headers) {
+        if (pos >= header.size()) return {};
+        filter.ids.push_back(header.at(pos));
+    }
     std::sort(filter.ids.begin(), filter.ids.end());
     filter.ids.erase(std::unique(filter.ids.begin(), filter.ids.end()), filter.ids.end());
     return filter;
+}
+
+TokenFilter OutputSession::next_token_filter() const {
+    if (!impl_ || impl_->tool_headers.empty()) return {};
+    if (impl_->state.in_reasoning) return {impl_->policy.token_ids, true};
+    return tool_header_filter(0);
+}
+
+std::optional<std::size_t> OutputSession::tool_header_start(std::span<const TokenId> drafts) const {
+    if (!impl_ || impl_->tool_headers.empty()) return std::nullopt;
+    if (!impl_->state.in_reasoning) return 0;
+    auto scratch = impl_->state;
+    PublishedOutput ignored;
+    for (std::size_t i = 0; i < drafts.size(); ++i) {
+        const auto token = impl_->tokenizer->decoded_token(drafts[i]);
+        feed_token_bytes(scratch, impl_->visible_bytes(token, true), {}, ignored,
+                         static_cast<std::uint32_t>(i + 1), nullptr);
+        if (!scratch.in_reasoning) return i + 1;
+    }
+    return std::nullopt;
 }
 
 OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
@@ -424,10 +455,7 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
         throw std::invalid_argument("generated-token budget has an invalid limit reason");
     }
 
-    if (!impl_->tool_headers.empty() && !impl_->state.in_reasoning) {
-        if (tokens.size() != 1) throw std::logic_error("tool header requires a single target token");
-        impl_->preview_header_token = tokens.front();
-    }
+    impl_->preview_header_tokens.clear();
     impl_->preview_state            = impl_->state;
     impl_->preview_semantic         = impl_->semantic;
     impl_->preview_output.clear();
@@ -469,11 +497,10 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
         }
 
         StopMatch match;
-        const bool keep_bytes =
-            impl_->preserve_special || !decoded.special ||
-            preserve_structural_special(decoded.bytes, impl_->preview_state.in_reasoning,
-                                        impl_->parse_tools);
-        const std::string_view bytes = keep_bytes ? decoded.bytes : std::string_view{};
+        if (!impl_->tool_headers.empty() && !impl_->preview_state.in_reasoning) {
+            impl_->preview_header_tokens.push_back(token);
+        }
+        const auto bytes = impl_->visible_bytes(decoded, impl_->preview_state.in_reasoning);
         feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
                          &match);
 
@@ -550,12 +577,7 @@ OutputDecision OutputSession::preview_control(std::span<const TokenId> tokens,
         const DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
         feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
-        const bool keep_bytes =
-            impl_->preserve_special || !decoded.special ||
-            preserve_structural_special(decoded.bytes, impl_->preview_state.in_reasoning,
-                                        impl_->parse_tools);
-        const std::string_view presentation_bytes =
-            keep_bytes ? decoded.bytes : std::string_view{};
+        const auto presentation_bytes = impl_->visible_bytes(decoded, impl_->preview_state.in_reasoning);
         feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                          impl_->preview_output, static_cast<std::uint32_t>(index + 1), nullptr);
     }
@@ -608,14 +630,14 @@ OutputDecision OutputSession::preview_terminal(FinishReason reason) {
 
 PublishedOutput OutputSession::commit_preview() {
     if (impl_ == nullptr || !impl_->preview_ready) { std::terminate(); }
-    if (impl_->preview_header_token) {
-        const auto token = *impl_->preview_header_token;
+    for (const auto token : impl_->preview_header_tokens) {
+        if (impl_->tool_headers.empty()) break;
         const auto pos = impl_->header_position++;
         std::erase_if(impl_->tool_headers, [=](const auto& header) { return header.at(pos) != token; });
         if (impl_->tool_headers.empty()) throw std::logic_error("sample violated required tool header");
         if (impl_->tool_headers.front().size() == impl_->header_position) impl_->tool_headers.clear();
-        impl_->preview_header_token.reset();
     }
+    impl_->preview_header_tokens.clear();
     using std::swap;
     swap(impl_->state, impl_->preview_state);
     swap(impl_->semantic, impl_->preview_semantic);

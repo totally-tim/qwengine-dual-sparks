@@ -2243,10 +2243,8 @@ void Engine::Impl::run_batched_rank0() {
             };
             StepMasks step_masks;
             std::vector<std::uint8_t> peer_mask_buf;
-            auto fill_and_slice_mask = [&](const text::StructuredOutputMatcher& m,
-                                           std::vector<std::uint32_t>& local_out,
-                                           std::vector<std::uint8_t>* peer_out) {
-                m.fill_token_mask(full_mask_buf.data(), full_mask_buf.size());
+            auto slice_mask = [&](std::vector<std::uint32_t>& local_out,
+                                  std::vector<std::uint8_t>* peer_out) {
                 local_out.resize(local_words);
                 std::memcpy(local_out.data(), full_mask_buf.data(),
                             local_words * sizeof(std::uint32_t));
@@ -2255,6 +2253,12 @@ void Engine::Impl::run_batched_rank0() {
                                                                        local_vocab, local_vocab);
                     append_compact_mask(*peer_out, cm);
                 }
+            };
+            auto fill_and_slice_mask = [&](const text::StructuredOutputMatcher& m,
+                                           std::vector<std::uint32_t>& local_out,
+                                           std::vector<std::uint8_t>* peer_out) {
+                m.fill_token_mask(full_mask_buf.data(), full_mask_buf.size());
+                slice_mask(local_out, peer_out);
             };
 
             if (plan.kind == cache::StepPlan::Kind::PrefillChunk && plan.prefill.is_final_chunk) {
@@ -2306,11 +2310,13 @@ void Engine::Impl::run_batched_rank0() {
                     entry.spec_width = 1;
                     continue;
                 }
-                const bool has_filter = !entry.token_filter.ids.empty();
-                if (has_filter) entry.spec_width = 1;
                 const auto& ctx = active_requests.at(entry.request_id);
-                if (!ctx.matcher.valid()) continue;
-                batch_runner_->finish_pending_tail();
+                const bool has_filter = entry.token_filter.exclude || !entry.token_filter.ids.empty();
+                const bool use_tool_chain =
+                    has_filter && !ctx.matcher.valid() && entry.enable_dflash && rt_->has_dflash() &&
+                    entry.spec_width > 1 && entry.pos + model::kStepMaxTokens <= capacity;
+                if (has_filter && !use_tool_chain) entry.spec_width = 1;
+                if (!ctx.matcher.valid() && !use_tool_chain) continue;
 
                 const std::uint32_t rem =
                     ctx.effective_max_tokens > ctx.generated.size()
@@ -2327,11 +2333,64 @@ void Engine::Impl::run_batched_rank0() {
                                       ctx_rem > 0 ? ctx_rem - 1 : 0,
                                       static_cast<int>(kernels::kDflashDraftSlots)}));
 
-                if (!ctx.matcher.is_waiting_for_think_close() && !ctx.matcher.is_active()) continue;
+                if (use_tool_chain && !entry.token_filter.exclude) {
+                    // Verify only the common part of the allowed headers in one
+                    // forward. Resolve the first branch with the target logits.
+                    while (entry.token_filter.ids.size() == 1 &&
+                           entry.override_drafts.size() < std::size_t(max_drafts_allowed)) {
+                        entry.override_drafts.push_back(entry.token_filter.ids.front());
+                        entry.token_filter = ctx.session.tool_header_filter(entry.override_drafts.size());
+                    }
+                    if (entry.override_drafts.empty()) {
+                        entry.spec_width = 1;
+                    } else {
+                        entry.has_override_drafts = true;
+                        entry.forced_count = static_cast<std::int32_t>(entry.override_drafts.size());
+                        entry.max_valid_drafts = entry.forced_count;
+                    }
+                    continue;
+                }
+
+                batch_runner_->finish_pending_tail();
                 auto drafts = entry.enable_dflash && rt_->has_dflash()
                                   ? batch_runner_->peek_slot_drafts(entry.active_slot)
                                   : std::span<const TokenId>{};
                 drafts = drafts.first(std::min(drafts.size(), std::size_t(max_drafts_allowed)));
+
+                auto column_mask = [&](std::size_t col) -> std::vector<std::uint32_t>& {
+                    if (step_masks.decode_masks.empty()) {
+                        step_masks.local_mask_words = local_words;
+                        step_masks.decode_masks.resize(plan.decode_entries.size());
+                    }
+                    return step_masks.decode_masks[i][col];
+                };
+                if (use_tool_chain) {
+                    // The exclusion list applies to the whole block. A stop id
+                    // that also begins a header needs a new, unfiltered step.
+                    const auto header = ctx.session.tool_header_filter(0);
+                    const auto& stops = entry.token_filter.ids;
+                    if (std::any_of(header.ids.begin(), header.ids.end(), [&](TokenId id) {
+                            return std::find(stops.begin(), stops.end(), id) != stops.end();
+                        })) {
+                        entry.spec_width = 1;
+                        continue;
+                    }
+                    // Stop the inspected chain after </think>. Keep the closing
+                    // proposal in the rejection sampler and constrain its bonus.
+                    const auto col = ctx.session.tool_header_start(drafts);
+                    entry.max_valid_drafts = static_cast<std::int32_t>(col.value_or(drafts.size()));
+                    if (col) {
+                        entry.has_logit_mask = true;
+                        std::fill(full_mask_buf.begin(), full_mask_buf.end(), 0u);
+                        for (const auto id : header.ids) {
+                            full_mask_buf[static_cast<std::size_t>(id) >> 5] |= 1u << (id & 31);
+                        }
+                        if (comm) peer_mask_buf.push_back(static_cast<std::uint8_t>(1u << *col));
+                        slice_mask(column_mask(*col), comm ? &peer_mask_buf : nullptr);
+                    }
+                    continue;
+                }
+                if (!ctx.matcher.is_waiting_for_think_close() && !ctx.matcher.is_active()) continue;
 
                 std::vector<TokenId> forced;
                 if (ctx.matcher.is_active() && !has_filter) {
@@ -2356,12 +2415,8 @@ void Engine::Impl::run_batched_rank0() {
                 std::uint8_t col_bits = 0;
                 std::vector<std::uint8_t> entry_peer_masks;
                 auto mask_column = [&](std::size_t col, const text::StructuredOutputMatcher& state) {
-                    if (step_masks.decode_masks.empty()) {
-                        step_masks.local_mask_words = local_words;
-                        step_masks.decode_masks.resize(plan.decode_entries.size());
-                    }
                     col_bits |= static_cast<std::uint8_t>(1u << col);
-                    fill_and_slice_mask(state, step_masks.decode_masks[i][col],
+                    fill_and_slice_mask(state, column_mask(col),
                                         comm ? &entry_peer_masks : nullptr);
                 };
                 // Even before </think>, only the inspected chain can be used. An uninspected
