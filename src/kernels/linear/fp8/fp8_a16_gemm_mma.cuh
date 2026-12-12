@@ -109,6 +109,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
     const int token_tile  = static_cast<int>(Schedule::kRowFast ? blockIdx.y : blockIdx.x);
     const int row_begin   = row_tile * kStoredRows;
     const int token_begin = token_tile * BN;
+    if (skip_head_tile<Geometry, kStoredRows>(output, row_begin, token_begin,
+                                            min(BN, tokens - token_begin))) return;
 
     float accumulators[MT][NT][4] = {};
 

@@ -64,6 +64,7 @@ struct OutBf16 {
 struct OutF32 {
     float* data;
     std::int32_t ld;
+    const HeadTiles* head_tiles = nullptr;
 
     __device__ __forceinline__ void store(std::int32_t row, std::int32_t token, float v) const {
         data[static_cast<std::int64_t>(token) * ld + row] = v;
@@ -75,6 +76,28 @@ struct OutF32 {
         store_vec(d + 4, make_float4(v[4], v[5], v[6], v[7]));
     }
 };
+
+// Only TP2 vocabulary CTAs use the compact mask. The step input
+// is complete before the first layer, so its tile bits can gate weight loads
+// before the final mixer's PDL wait. Still write every output, including padding.
+template <class Geometry, int Rows, class Output>
+__device__ __forceinline__ bool skip_head_tile(const Output& out, int start, int col, int count) {
+    if constexpr (Geometry::kOutputRows == dims::kVocab / 2 && std::is_same_v<Output, OutF32>) {
+        static_assert(Rows > 0 && (Rows & (Rows - 1)) == 0 && Rows <= 128);
+        constexpr int tiles = (Rows + HeadTiles::kRows - 1) / HeadTiles::kRows;
+        if (!out.head_tiles) return false;
+        const int tile = start / HeadTiles::kRows;
+        const auto bits = static_cast<unsigned>(pdl_load_settled(out.head_tiles->bits + tile / 32));
+        if ((bits >> (tile % 32)) & ((1u << tiles) - 1u)) return false;
+        pdl_trigger();
+        pdl_wait();
+        for (int i = threadIdx.x; i < Rows * count; i += blockDim.x) {
+            out.store(start + i % Rows, col + i / Rows, 0.0f);
+        }
+        return true;
+    }
+    return false;
+}
 
 // X[t][s][row] += inj[t][s] * v for the four residual streams (X FP32 [T][4][rows]).
 // Preload: the row's four X values and the token's inj, fetched before a kernel's main loop.
@@ -436,7 +459,7 @@ struct EpilogueTraits<LinearEpilogue::StoreF32> {
     using Output                  = OutF32;
     static constexpr bool kPair   = false;
     static Output make(const LinearEpilogueParams& p, std::int32_t rows) {
-        return {static_cast<float*>(p.out), rows};
+        return {static_cast<float*>(p.out), rows, p.head_tiles};
     }
 };
 template <>

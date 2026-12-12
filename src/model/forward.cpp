@@ -466,9 +466,12 @@ void Forward::final_mixer(const MixerWeights& w, const float* X, int32_t rows,
     dense(ws.r, rows, w.up, k::linear_gr_mix(mix_out, ws.Xn), s);
 }
 
-void Forward::lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s) {
+void Forward::lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s,
+                      const k::HeadTiles* tiles) {
     if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("lm_head: too many rows");
-    dense(mix, rows, ctx_.weights->lm_head(), k::linear_store_f32(logits), s);
+    auto ep = k::linear_store_f32(logits);
+    ep.head_tiles = tiles;
+    dense(mix, rows, ctx_.weights->lm_head(), ep, s);
 }
 
 void Forward::draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s) {
@@ -1343,7 +1346,7 @@ void Forward::batched_step(const BatchStepIo& bio, cudaStream_t s) {
         }
     }
     final_mixer(ctx_.weights->mixer(), ws.X, M, ws.mix, s);
-    lm_head(ws.mix, M, ws.logits, s);
+    lm_head(ws.mix, M, ws.logits, s, bio.head_tiles);
 }
 
 std::span<const std::byte> Forward::prefill_result(const StepIo& io,

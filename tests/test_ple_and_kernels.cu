@@ -150,6 +150,56 @@ void test_replay_sample() {
     }
 }
 
+void test_masked_head_tiles() {
+    constexpr int n = dims::kVocab / 2, k = dims::kHidden, max_rows = 64;
+    using BF = __nv_bfloat16;
+    constexpr int words = n / 32;
+    std::vector<std::uint32_t> masks(3 * words, 0);
+    for (int id : {0, 511, 1023, 1024, n / 2, n - 1}) {
+        masks[(id % 3) * words + id / 32] |= 1u << (id % 32);
+    }
+
+    DeviceBuffer weights(n * k), scales(n * sizeof(BF)), x(max_rows * k * sizeof(BF));
+    weights.fill(0x38);  // E4M3 1
+    std::vector<BF> host(n);
+    for (int i = 0; i < n; ++i) host[i] = __float2bfloat16(static_cast<float>(1 + i % 53) / k);
+    scales.copy_from_host(host.data(), scales.bytes);
+    host.assign(max_rows * k, __float2bfloat16(1.0f));
+    x.copy_from_host(host.data(), x.bytes);
+    const Fp8RowWeight w{static_cast<const std::uint8_t*>(weights.p), static_cast<const BF*>(scales.p), n, k};
+    DeviceBuffer tiles(sizeof(HeadTiles)), logits(n * max_rows * sizeof(float));
+    const auto bytes = linear_fp8_workspace_bytes(n, k, max_rows);
+    DeviceBuffer workspace(std::max<std::size_t>(bytes, 256));
+
+    for (int rows : {1, 4, 17, max_rows}) {
+        auto ep = linear_store_f32(static_cast<float*>(logits.p));
+        ep.head_tiles = static_cast<const HeadTiles*>(tiles.p);
+        for (int count : {3, 0, -1}) {
+            HeadTiles live;
+            live.select(count < 0 ? nullptr : masks.data(), std::max(count, 0));
+            tiles.copy_from_host(&live, sizeof(live));
+            logits.fill(0xff);
+            linear_fp8(static_cast<const BF*>(x.p), rows, w, ep, workspace.p, workspace.bytes,
+                       nullptr, Fp8LinearPath::A16);
+            std::vector<float> output(rows * n);
+            logits.copy_to_host(output.data(), output.size() * sizeof(float));
+            for (int id = 0; id < n; ++id) {
+                bool needed = count < 0;
+                const int tile = rows == 64 ? 128 : 32;
+                for (int j = 0; j < count; ++j) {
+                    for (int w = 0; w < tile / 32; ++w) {
+                        needed |= masks[j * words + id / tile * (tile / 32) + w] != 0;
+                    }
+                }
+                const float expected = needed ? static_cast<float>(1 + id % 53) : 0.0f;
+                for (int t = 0; t < rows; ++t) {
+                    require(output[t * n + id] == expected, "wrong masked TP2 vocabulary tile");
+                }
+            }
+        }
+    }
+}
+
 void test_head_local_topk_vectorized_and_split() {
     // Exhaustive bit-exact verification of head_local_topk & head_local_topk_batched across
     // T={1, 8, 24}, V_local=124160, both single-CTA and multi-CTA split_ws, with:
@@ -1078,6 +1128,7 @@ int main() {
     test_tp2_dense_bf16_registry();
     test_filtered_penalty_logits();
     test_replay_sample();
+    test_masked_head_tiles();
     test_head_local_topk_vectorized_and_split();
     test_ple_dequant();
     test_ple_gather_dequant_device();

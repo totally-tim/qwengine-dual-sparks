@@ -136,6 +136,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         token_tile = linear_block - row_block * kTokenTiles;
     }
     const int token0 = kTokenTiles == 1 ? 0 : token_tile * kTile;
+    if (skip_head_tile<Geometry, kStoredRowsPerCta>(output, row_block * kStoredRowsPerCta,
+                                                   token0, min(kTile, live_tokens - token0))) return;
 
     constexpr int kCount = kRows * kTile;
     constexpr bool kUseSum4 = (kCount % 4) == 0;

@@ -73,6 +73,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
         }
     };
     const int live_columns = MaskedColumns ? columns : ActiveTokens;
+    if (skip_head_tile<Geometry, kRowsPerCta>(output, row0, 0, live_columns)) return;
 
     const auto stage_activation = [&](int stage, int group_k0) {
         auto& x_shared = shared.staging.activations[stage];

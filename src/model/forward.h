@@ -12,6 +12,7 @@
 #include "comm/rdma_transport.h"
 #include "kernels/common/spec_tree.h"
 #include "kernels/head/head.h"
+#include "kernels/head/head_tiles.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
 #include "kernels/ple/ple.h"
@@ -88,6 +89,7 @@ struct StepIo {
 };
 
 struct BatchStepIo {
+    const kernels::HeadTiles* head_tiles = nullptr;
     const int32_t* prior_gdn_counts = nullptr;
     int32_t B                      = 0;        // bucketed batch size (1..32)
     int32_t T_per_seq              = 1;        // tokens per sequence (1, 4, or 8)
@@ -195,7 +197,8 @@ public:
         const StepIo& io, cudaStream_t s, const std::function<void(int32_t)>& after_layer = {});
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
                      cudaStream_t s);
-    void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
+    void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s,
+                 const kernels::HeadTiles* tiles = nullptr);
     void draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);

@@ -46,6 +46,8 @@
 // Graphs. Kernels never allocate or synchronize and are capturable. `tokens` is a host scalar
 // baked into the launch: decode/verify graphs are captured once per width, prefill is eager.
 
+#include "kernels/head/head_tiles.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -89,6 +91,7 @@ struct LinearEpilogueParams {
     const float* gate_logit = nullptr;     // SharedScale: logit of token t at gate_logit[t * gate_stride]
     std::int32_t gate_stride = 0;
     const __nv_bfloat16* xn = nullptr;     // GrMix: BF16 [T][4 * n / 4] = [T][10240]
+    const HeadTiles* head_tiles = nullptr;  // Optional TP2 sampler mask for StoreF32.
 };
 
 inline LinearEpilogueParams linear_store_bf16(__nv_bfloat16* out) {

@@ -997,6 +997,9 @@ __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
     dst->drafts[i]       = src->drafts[i];
     dst->mask_row_idx[i] = src->mask_row_idx[i];
   }
+  for (int i = tid; i < kernels::HeadTiles::kWords; i += static_cast<int>(blockDim.x)) {
+    dst->head_tiles.bits[i] = src->head_tiles.bits[i];
+  }
   if (tid < B) {
     dst->active_slots[tid]  = src->active_slots[tid];
     dst->pos0[tid]          = src->pos0[tid];

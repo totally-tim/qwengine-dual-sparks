@@ -185,8 +185,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const int warp     = static_cast<int>(threadIdx.x) / kWarpSize;
     const int row_warp = warp % Schedule::kRowWarps;
     const int k_slice  = warp / Schedule::kRowWarps;
-    const int row_begin =
-        static_cast<int>(blockIdx.x) * kStoredRowsPerCta + row_warp * kStoredRowsPerWarp;
+    const int row_block = static_cast<int>(blockIdx.x) * kStoredRowsPerCta;
+    if (skip_head_tile<Geometry, kStoredRowsPerCta>(output, row_block, 0, 1)) return;
+    const int row_begin = row_block + row_warp * kStoredRowsPerWarp;
     const __nv_bfloat16* const activations = pdl_coherent(x);
     const std::uint64_t evict_pol =
         Schedule::kCodeCache == Fp8CodeCache::EvictFirst ? l2::policy<l2::Evict::first>() : 0ull;

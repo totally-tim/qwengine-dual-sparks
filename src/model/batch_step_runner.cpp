@@ -1039,6 +1039,7 @@ void BatchStepRunner::enqueue_verify_step(int32_t B_bucket, int32_t T_bucket, in
     bio.ple_history_dev   = st.ple_history_dev();
     bio.rope_deltas       = in_dev_->rope_deltas;
     bio.ple_rows          = rt_.ple_in_vram() ? nullptr : rt_.ple_staging_device();
+    bio.head_tiles        = rt_.tp_size() == 2 ? &in_dev_->head_tiles : nullptr;
     bio.is_verify         = (T_bucket > 1);
     bio.capture_dflash    = (dflash_mode != 0) && rt_.has_dflash();
     bio.loop_depth        = loop_depth;
@@ -1505,6 +1506,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
     std::array<int32_t, kMaxBatchSeqs> supp_slots{};
     int32_t n_supp_slots = 0;
 
+    bool unrestricted = false;
     int32_t num_masked_rows = 0;
     auto* mask_stage_u32    = static_cast<uint32_t*>(logit_masks_stage_->data());
 
@@ -1560,10 +1562,10 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
             in_host_->drafts[b * T_bucket + (T_bucket - 1)] = 0;
         }
         for (int32_t col = 0; col < T_bucket; ++col) {
-            const uint32_t* cmask =
-                (e.forced_token < 0 && col >= forced_cnt && col <= avail_drafts)
-                    ? e.column_masks[std::size_t(col)]
-                    : nullptr;
+            // The verifier skips forced prefixes and never reads past the bonus row.
+            const bool scored = e.forced_token < 0 && col >= forced_cnt && col <= avail_drafts;
+            const auto* cmask = scored ? e.column_masks[std::size_t(col)] : nullptr;
+            unrestricted |= scored && !cmask;
             if (cmask != nullptr) {
                 std::memcpy(mask_stage_u32 + std::size_t(num_masked_rows) * local_mask_words_,
                             cmask, local_mask_words_ * sizeof(uint32_t));
@@ -1599,6 +1601,8 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
                                : 0;
 
     cudaStream_t s = rt_.stream();
+    in_host_->head_tiles.select(!unrestricted && rt_.tp_size() == 2 ? mask_stage_u32 : nullptr,
+                                num_masked_rows);
     if (num_masked_rows > 0) {
         CUDA_CHECK(cudaMemcpyAsync(
             logit_masks_dev_.p, logit_masks_stage_->data(),
