@@ -694,10 +694,8 @@ __global__ void batch_prep_kernel(const BatchStepInDev* __restrict__ in, int32_t
 
   if (tid == 0) {
     kernels::SamplingConfig cfg = in->cfgs[b];
-    const bool use_penalties =
-        (cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f);
     cfg.token_counts =
-        (slot >= 0 && use_penalties && slot_token_counts != nullptr)
+        (slot >= 0 && cfg.uses_token_counts() && slot_token_counts != nullptr)
             ? (slot_token_counts + static_cast<std::size_t>(slot) * dims::kVocab)
             : nullptr;
     seq_cfgs_out[b] = cfg;
@@ -1333,9 +1331,8 @@ __global__ void tree_prep_kernel(const TreeStepInDev* __restrict__ in,
   const int slot = in->tree.active_slot;
   if (tid == 0) {
     kernels::SamplingConfig cfg = in->cfg;
-    const bool pen = (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f);
     cfg.token_counts =
-        (slot >= 0 && pen && slot_token_counts != nullptr)
+        (slot >= 0 && cfg.uses_token_counts() && slot_token_counts != nullptr)
             ? (slot_token_counts + static_cast<std::size_t>(slot) * dims::kVocab)
             : nullptr;
     *seq_cfg_out = cfg;

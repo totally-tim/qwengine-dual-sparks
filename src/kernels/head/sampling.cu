@@ -36,7 +36,7 @@ __launch_bounds__(kSamplerBlock) __global__
     const int tile           = static_cast<int>(blockIdx.x);
     const SamplingConfig cfg = *cfg_ptr;
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties     = cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties     = cfg.uses_token_counts();
     const int cap            = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
     const std::int64_t base  = static_cast<std::int64_t>(col) * physical_rows;
     const int tile_len       = (token_domain + num_tiles - 1) / num_tiles;

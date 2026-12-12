@@ -1020,6 +1020,59 @@ void test_dflash_select_and_verify_gpu() {
     std::cout << "[PASS] test_dflash_select_and_verify_gpu (greedy + sampled + runner-up verify + tap gather)\n";
 }
 
+void test_tree_repetition_history() {
+    // Serve slot 1 with a prompt hit, a previously generated token, and a fresh alternative.
+    // Go through prep so the test covers both the lookup and the subsequent count update.
+    constexpr int vocab = 512, K = 20;
+    std::vector<int32_t> history(2 * dims::kVocab);
+    history[dims::kVocab + 11] = k::kPromptSeen;
+    history[dims::kVocab + 12] = 1;
+    DeviceBuffer counts(history.size() * sizeof(int32_t));
+    h2d(counts.p, history);
+    auto* pool = static_cast<int32_t*>(counts.p);
+
+    model::TreeStepInDev in{};
+    in.forced_token = -1;
+    in.tree = k::spec_tree_truncate(make_bushy_16_tree(1, 57), 1);
+    DeviceBuffer input(sizeof(in)), config(sizeof(in.cfg));
+    auto* args = static_cast<model::TreeStepInDev*>(input.p);
+    auto* cfg = static_cast<k::SamplingConfig*>(config.p);
+    auto prep = [&](int32_t* storage, int32_t* expected) {
+        input.copy_from_host(&in, sizeof(in));
+        model::step_tree_prep(args, storage, nullptr, 0, cfg, nullptr, nullptr);
+        require(d2h<k::SamplingConfig>(cfg, 1)[0].token_counts == expected,
+                "tree prep attached the wrong repetition history");
+    };
+    prep(pool, nullptr);
+    in.cfg.repetition_penalty = 2.0f;
+    prep(nullptr, nullptr);
+    in.tree.active_slot = -1;
+    prep(pool, nullptr);
+    in.tree.active_slot = 1;
+    prep(pool, pool + dims::kVocab);
+
+    std::vector<float> logits(vocab, -10.0f);
+    logits[11] = 6.5f;
+    logits[12] = 6.4f;
+    logits[13] = 6.2f;
+    DeviceBuffer scores(vocab * sizeof(float)), local(K * sizeof(k::LocalTopKEntry)), peer(local.bytes);
+    h2d(scores.p, logits);
+    h2d(peer.p, std::vector<k::LocalTopKEntry>(K, {-100.0f, -1}));
+    auto* top = static_cast<k::LocalTopKEntry*>(local.p);
+    k::head_local_topk_tree(static_cast<const float*>(scores.p), 1, vocab, 0, K, cfg,
+                            &args->tree, top, nullptr);
+    require(d2h<k::LocalTopKEntry>(top, 1)[0].token_id == 13,
+            "repetition penalty ignored prompt or generated history");
+    DeviceBuffer result(sizeof(model::TreeStepOutDev));
+    model::step_tree_verify_accept(top, static_cast<const k::LocalTopKEntry*>(peer.p), K, args,
+                                   cfg, static_cast<model::TreeStepOutDev*>(result.p),
+                                   nullptr, nullptr, 248046, nullptr);
+    const auto out = d2h<model::TreeStepOutDev>(result.p, 1)[0];
+    require(out.licensed_count == 1 && out.licensed[0] == 13, "wrong penalized tree draw");
+    history[dims::kVocab + 13] = 1;
+    require(d2h<int32_t>(counts.p, history.size()) == history, "tree updated the wrong history");
+}
+
 void test_tree_replay() {
     // Both ranks contribute one equally likely candidate at every position.
     // The target draw must select the same token even if it is absent from
@@ -1071,6 +1124,7 @@ void test_tree_replay() {
 }  // namespace
 
 int main() {
+    test_tree_repetition_history();
     test_tree_replay();
     test_ple_tree_gpu();
     test_gdn_tree_gpu();

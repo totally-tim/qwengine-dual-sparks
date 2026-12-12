@@ -80,6 +80,10 @@ struct SamplingConfig {
     // (so outputs stay exact). Defaults (1, 1) keep the unshaped proposal.
     float draft_temp_scale[8]  = {1, 1, 1, 1, 1, 1, 1, 1};
     float draft_cut[8]         = {1, 1, 1, 1, 1, 1, 1, 1};
+
+    __host__ __device__ bool uses_token_counts() const noexcept {
+        return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
+    }
 };
 
 // Workspace for sample() over at most `max_columns` (<= 16) columns.

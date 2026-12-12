@@ -63,7 +63,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     if (col > extent) { return; }
     const SamplingConfig cfg = *config;
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties     = cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties     = cfg.uses_token_counts();
     if (greedy && !penalties) { return; }
     if (tile == 0 && threadIdx.x == 0) {
         workspace.group_done[col] = 0;
@@ -141,7 +141,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     if (col > extent) { return; }
     const SamplingConfig cfg = *config;
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties     = cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool penalties     = cfg.uses_token_counts();
 
     if (greedy && !penalties) {
         if (tid == 0 && col == 0) {

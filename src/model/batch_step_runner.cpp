@@ -157,10 +157,6 @@ BatchDevLayout build_dev_layout(int32_t max_running, int32_t max_pages_per_seq) 
     return l;
 }
 
-bool has_penalties(const k::SamplingConfig& cfg) noexcept {
-    return cfg.repetition_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
-}
-
 int32_t cd_mode_for(const ResolvedLoopParameters& p) noexcept {
     if (p.depth < 2 || p.cd_omega == 0.0f) return 0;
     return (p.cd_ref_first || p.depth == 2) ? 1 : 2;
@@ -689,7 +685,7 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
         throw std::out_of_range("BatchStepRunner::draft_after_prefill: active_slot out of range");
     }
     cudaStream_t stream     = s ? s : rt_.stream();
-    const bool use_pen      = has_penalties(sampling);
+    const bool use_pen      = sampling.uses_token_counts();
     auto* d_init            = static_cast<DraftInitScratch*>(draft_init_dev_);
     DraftInitScratch h_init{};
     h_init.anchor           = first_token;
@@ -794,7 +790,7 @@ void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem
         if (it.active_slot < 0 || it.active_slot >= max_running_) {
             throw std::out_of_range("BatchStepRunner::draft_after_prefill_batch: slot out of range");
         }
-        const bool use_pen        = has_penalties(it.sampling);
+        const bool use_pen        = it.sampling.uses_token_counts();
         h_batch.active_slots[i]   = it.active_slot;
         h_batch.anchor[i]         = it.first_token;
         h_batch.pos0[i]           = it.prompt_len;
@@ -1203,7 +1199,7 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
     finish_pending_tail();
     const int32_t slot = e.active_slot;
     cudaStream_t s     = rt_.stream();
-    if (has_penalties(e.sampling)) {
+    if (e.sampling.uses_token_counts()) {
         slot_counts_dirty_[std::size_t(slot)] = true;
     }
 
@@ -1496,7 +1492,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         in_host_->seq_steps[b]     = e.seq_step != 0 ? e.seq_step : rt_.next_seq();
         in_host_->rope_deltas[b]   = e.rope_delta;
         in_host_->cfgs[b]          = e.sampling;
-        if (has_penalties(e.sampling)) {
+        if (e.sampling.uses_token_counts()) {
             slot_counts_dirty_[std::size_t(slot)] = true;
         }
         if (run_draft && e.enable_dflash) {

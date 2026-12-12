@@ -69,7 +69,7 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
     const SamplingConfig* cfg_ptr = (cfgs == nullptr) ? nullptr : (Batched ? (cfgs + t) : cfgs);
     const float pres              = cfg_ptr != nullptr ? cfg_ptr->presence_penalty : 0.0f;
     const float freq              = cfg_ptr != nullptr ? cfg_ptr->frequency_penalty : 0.0f;
-    const bool penalties          = cfg_ptr && (cfg_ptr->repetition_penalty != 1.0f || pres != 0.0f || freq != 0.0f);
+    const bool penalties          = cfg_ptr && cfg_ptr->uses_token_counts();
 
     const std::uint32_t* counts_u32 = nullptr;
     const std::int32_t* counts_i32  = nullptr;
