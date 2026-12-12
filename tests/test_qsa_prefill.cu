@@ -449,21 +449,24 @@ void test_attention_case(const char* name, int32_t kv_heads, int32_t tokens, int
 
     d_q.copy_from_host(h_q.data(), d_q.bytes);
     d_qkv.copy_from_host(h_qkv.data(), d_qkv.bytes);
-    d_pos.copy_from_host(h_pos.data(), d_pos.bytes);
     d_sel.copy_from_host(h_sel.data(), d_sel.bytes);
     d_cnt.copy_from_host(h_cnt.data(), d_cnt.bytes);
     d_out.fill(0);
 
-    qsa_attention(cache, static_cast<const __nv_bfloat16*>(d_q.p),
-                  static_cast<const __nv_bfloat16*>(d_qkv.p),
-                  static_cast<const int32_t*>(d_pos.p), static_cast<const int32_t*>(d_sel.p),
-                  static_cast<const int32_t*>(d_cnt.p), tokens, d_ws.p, d_ws.bytes,
-                  static_cast<__nv_bfloat16*>(d_out.p), nullptr,
-                  use_bt ? static_cast<const int32_t*>(d_bt.p) : nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    std::vector<__nv_bfloat16> got_out(static_cast<std::size_t>(tokens) * out_ld);
-    d_out.copy_to_host(got_out.data(), d_out.bytes);
+    auto attend = [&] {
+        d_pos.copy_from_host(h_pos.data(), d_pos.bytes);
+        qsa_attention(cache, static_cast<const __nv_bfloat16*>(d_q.p),
+                      static_cast<const __nv_bfloat16*>(d_qkv.p),
+                      static_cast<const int32_t*>(d_pos.p), static_cast<const int32_t*>(d_sel.p),
+                      static_cast<const int32_t*>(d_cnt.p), tokens, d_ws.p, d_ws.bytes,
+                      static_cast<__nv_bfloat16*>(d_out.p), nullptr,
+                      use_bt ? static_cast<const int32_t*>(d_bt.p) : nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> got_out(static_cast<std::size_t>(tokens) * out_ld);
+        d_out.copy_to_host(got_out.data(), d_out.bytes);
+        return got_out;
+    };
+    const auto got_out = attend();
 
     std::vector<int32_t> check_toks = {0, std::min(1, tokens - 1), std::min(2, tokens - 1),
                                        std::min(3, tokens - 1), tokens - 1};
@@ -494,6 +497,19 @@ void test_attention_case(const char* name, int32_t kv_heads, int32_t tokens, int
     const double rel_rmse = std::sqrt(err_sq / std::max(ref_sq, 1e-12));
     require(std::isfinite(rel_rmse) && rel_rmse < 0.025,
             std::string(name) + ": rel_rmse=" + std::to_string(rel_rmse));
+    if (tokens >= 2 && pos0 >= 2051) {
+        // With full four-key blocks, moving either query to a later block
+        // boundary leaves the key list unchanged. Compare the warp merge of
+        // co-located queries with the general merge for separated positions.
+        const int boundary = ((pos0 + tokens + 3) & ~3) - 1;
+        require(boundary + 4 < cap_toks, "attention test needs one spare block");
+        std::fill(h_pos.begin(), h_pos.end(), boundary);
+        const auto together = attend();
+        for (int t = 1; t < tokens; t += 2) h_pos[t] += 4;
+        const auto separate = attend();
+        require(std::memcmp(together.data(), separate.data(), d_out.bytes) == 0,
+                std::string(name) + ": paired sparse merge changed the output");
+    }
     std::cout << std::fixed << std::setprecision(5) << "  [PASS] attention " << name
               << " (kvh=" << kv_heads << ", T=" << tokens << ", pos0=" << pos0 << ", bt=" << use_bt
               << ", ov=" << overlap << ") rel_rmse=" << rel_rmse << " max_abs=" << max_abs << "\n";
@@ -705,6 +721,8 @@ int main(int argc, char** argv) {
 
     // Attention K8V8 correctness tests (dense, sparse, pair & quad paths, odd T, kv_heads=1/2)
     test_attention_case("dense_kvh1", 1, 17, 512, 32, true, 1.0f, 10);
+    test_attention_case("cross_dense_limit", 1, 65, 2050, 40, true, 0.50f, 19);
+    test_attention_case("same_blocks_kvh2", 2, 67, 8192, 160, true, 1.0f, 20);
     test_attention_case("sparse_kvh1_ov0", 1, 16, 8192, 160, true, 0.0f, 11);
     test_attention_case("sparse_kvh1_ov80", 1, 65, 32768, 544, true, 0.80f, 12);
     test_attention_case("sparse_kvh2_ov80", 2, 19, 8192, 160, true, 0.80f, 13);

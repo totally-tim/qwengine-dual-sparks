@@ -1112,8 +1112,8 @@ struct PairK8V8SharedLayout {
     static constexpr int l            = alpha + kPairRows * 4;
     static constexpr int qscale       = l + kPairRows * 4;
     static constexpr int u_cur        = qscale + kPairRows * 4;
-    static constexpr int state        = u_cur + 4;                        // [i0, i1, n0, n1]
-    static constexpr int bytes        = ((state + 16) + 15) & ~15;        // 42464 B (64) / 21584 B (32)
+    static constexpr int state        = u_cur + 4;                        // two chunk validity flags
+    static constexpr int bytes        = ((state + 8) + 15) & ~15;
 };
 static_assert(16 * kStride * 2 <= kPairK8V8ShortChunkKeys * kStride * 2, "sq fits in sk");
 static_assert(16 * kOStride * 4 <= kPairK8V8ShortChunkKeys * kStride * 2, "so fits in sk");
@@ -1195,11 +1195,10 @@ __device__ __forceinline__ void merge_chunk_phys(
     bool both_dense, int dense_base, int dense_total, int p0, int p1, bool has_t1,
     const KeyList& list0, const KeyList& list1, const std::int32_t* __restrict__ sel0,
     const std::int32_t* __restrict__ sel1, const std::int32_t* __restrict__ block_table,
-    int* sphys_dst, int* smask_dst, int* sstate, int buf_idx, int thread) {
+    int* sphys_dst, int* smask_dst, int2& cursor, int* valid, int thread) {
     if (both_dense) {
         if (thread == 0) {
-            sstate[2 + buf_idx] =
-                dense_base < dense_total ? min(ChunkKeys, dense_total - dense_base) : 0;
+            *valid = dense_base < dense_total;
         }
         if (dense_base < dense_total && thread < ChunkKeys) {
             const int pos = dense_base + thread;
@@ -1213,70 +1212,67 @@ __device__ __forceinline__ void merge_chunk_phys(
         }
         return;
     }
-    if (thread != 0) return;
-    int i0 = sstate[0];
-    int i1 = sstate[1];
-    auto pos0 = [&](int i) {
-        if (!list0.dense && i < list0.selected_keys) {
-            return __ldg(&sel0[i >> 2]) * qsa::kBlock + (i & 3);
-        }
-        return list0.position(sel0, i);
-    };
-    auto pos1 = [&](int i) {
-        if (!list1.dense && i < list1.selected_keys) {
-            return __ldg(&sel1[i >> 2]) * qsa::kBlock + (i & 3);
-        }
-        return list1.position(sel1, i);
-    };
-    int n = 0;
-    while (n + qsa::kBlock <= ChunkKeys &&
-           ((!list0.dense && i0 < list0.selected_keys) ||
-            (has_t1 && !list1.dense && i1 < list1.selected_keys))) {
-        const int k0    = i0 < list0.keys ? pos0(i0) : INT_MAX;
-        const int k1    = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-        const bool blk0 = !list0.dense && i0 < list0.selected_keys && ((i0 & 3) == 0);
-        const bool blk1 = has_t1 && !list1.dense && i1 < list1.selected_keys && ((i1 & 3) == 0);
-        if (k0 < k1 && blk0 && (k0 + 3 < k1)) {
-            const int pp0 = resolve_kv_phys_pos(k0, block_table);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sphys_dst[n + j] = pp0 + j;
-                smask_dst[n + j] = 1;
-            }
-            i0 += 4;
-            n += 4;
-        } else if (k1 < k0 && blk1 && (k1 + 3 < k0)) {
-            const int pp1 = resolve_kv_phys_pos(k1, block_table);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sphys_dst[n + j] = pp1 + j;
-                smask_dst[n + j] = 2;
-            }
-            i1 += 4;
-            n += 4;
-        } else if (k0 == k1 && blk0 && blk1) {
-            const int pp0 = resolve_kv_phys_pos(k0, block_table);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sphys_dst[n + j] = pp0 + j;
-                smask_dst[n + j] = 3;
-            }
-            i0 += 4;
-            i1 += 4;
-            n += 4;
+    if (thread >= 32) return;
+    // For adjacent queries, only the last block of the union can be partial.
+    // Merge two 16-block runs in one warp. Each lane holds the first position
+    // of a block, with the input-list index in the otherwise unused low bit.
+    int& i0 = cursor.x;
+    int& i1 = cursor.y;
+    if (p0 < 0 || p1 < 0 || abs(p0 - p1) <= 1) {
+        constexpr unsigned all = 0xffffffffu;
+        constexpr int blocks   = ChunkKeys / qsa::kBlock;
+        static_assert(qsa::kBlock == 4 && blocks <= 16);
+        const int offset0 = i0 + thread * 4;
+        const int offset1 = i1 + (31 - thread) * 4;
+        int key = INT_MAX;
+        if (thread < 16) {
+            if (offset0 < list0.keys) key = list0.position(sel0, offset0);
         } else {
-            const int km = k0 < k1 ? k0 : k1;
-            int mk       = 0;
-            if (k0 == km) { mk |= 1; ++i0; }
-            if (k1 == km) { mk |= 2; ++i1; }
-            sphys_dst[n] = resolve_kv_phys_pos(km, block_table);
-            smask_dst[n] = mk;
-            ++n;
+            if (offset1 < list1.keys) key = list1.position(sel1, offset1) | 1;
         }
+#pragma unroll
+        for (int step = 16; step != 0; step >>= 1) {
+            const int other = __shfl_xor_sync(all, key, step);
+            key = (thread & step) ? max(key, other) : min(key, other);
+        }
+        const int prev     = __shfl_up_sync(all, key, 1);
+        const int next     = __shfl_down_sync(all, key, 1);
+        const int pos      = key & ~1;
+        const bool last    = key != INT_MAX && (thread == 31 || (next & ~1) != pos);
+        const auto ends    = __ballot_sync(all, last);
+        const int rank     = __popc(ends & ((1u << thread) - 1u));
+        const bool consume = key != INT_MAX && rank < blocks;
+        const int take0    = __popc(__ballot_sync(all, consume && !(key & 1)));
+        const int take1    = __popc(__ballot_sync(all, consume && (key & 1)));
+        i0 += take0 * 4;
+        i1 += take1 * 4;
+        if (thread == 0) *valid = ends != 0;
+        if (last && consume) {
+            const int which = thread && (prev & ~1) == pos ? 3 : 1 << (key & 1);
+            const int base  = resolve_kv_phys_pos(pos, block_table);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int mask = which & ((pos + j <= p0 ? 1 : 0) | (pos + j <= p1 ? 2 : 0));
+                sphys_dst[4 * rank + j] = mask ? base + j : -1;
+                smask_dst[4 * rank + j] = mask;
+            }
+        }
+        if (thread >= __popc(ends) && thread < blocks) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sphys_dst[4 * thread + j] = -1;
+                smask_dst[4 * thread + j] = 0;
+            }
+        }
+        return;
     }
+
+    // Non-adjacent positions can have partial blocks in the middle.
+    if (thread != 0) return;
+    int n = 0;
     while (n < ChunkKeys) {
-        const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-        const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
+        const int k0 = i0 < list0.keys ? list0.position(sel0, i0) : INT_MAX;
+        const int k1 = (has_t1 && i1 < list1.keys) ? list1.position(sel1, i1) : INT_MAX;
         if (k0 == INT_MAX && k1 == INT_MAX) break;
         const int km = k0 < k1 ? k0 : k1;
         int mk       = 0;
@@ -1290,9 +1286,7 @@ __device__ __forceinline__ void merge_chunk_phys(
         sphys_dst[j] = -1;
         smask_dst[j] = 0;
     }
-    sstate[0]           = i0;
-    sstate[1]           = i1;
-    sstate[2 + buf_idx] = n;
+    *valid = n != 0;
 }
 
 template <int KvHeads, int ChunkKeys>
@@ -1320,7 +1314,7 @@ __device__ __forceinline__ void qsa_attention_pair_k8v8_body(
     float* sl         = reinterpret_cast<float*>(smem + Layout::l);
     float* sqscale    = reinterpret_cast<float*>(smem + Layout::qscale);
     float* su_cur     = reinterpret_cast<float*>(smem + Layout::u_cur);
-    int* sstate       = reinterpret_cast<int*>(smem + Layout::state);
+    int* svalid       = reinterpret_cast<int*>(smem + Layout::state);
 
     const int thread = static_cast<int>(threadIdx.x);
     const int warp   = thread >> 5;
@@ -1375,15 +1369,10 @@ __device__ __forceinline__ void qsa_attention_pair_k8v8_body(
             skv[row * kStride + lane + 32 * r] = E::from_float(values[r] * inv_qsc);
         }
     }
-    if (thread == 0) {
-        *su_cur   = 1.0f;
-        sstate[0] = 0;
-        sstate[1] = 0;
-        sstate[2] = 0;
-        sstate[3] = 0;
-    }
+    if (thread == 0) *su_cur = 1.0f;
+    int2 cursor{};
     merge_chunk_phys<ChunkKeys>(both_dense, 0, dense_total, p0, p1, has_t1, list0, list1, sel0,
-                                sel1, block_table, sphys_base, smask_base, sstate, 0, thread);
+                                sel1, block_table, sphys_base, smask_base, cursor, svalid, thread);
     __syncthreads();
 
     float o[8][4]  = {};
@@ -1393,7 +1382,7 @@ __device__ __forceinline__ void qsa_attention_pair_k8v8_body(
     float l_run    = 0.0f;
     float u_run    = 1.0f;
 
-    if (sstate[2] > 0) {
+    if (svalid[0] != 0) {
         int4 kv_codes[ChunkKeys * (kD / 16) / kThreads];
         // Issue K[0] loads before loading qa[16][4] from SMEM to hide K[0] latency.
         fetch_k8v8_scales_phys<true, KvHeads, ChunkKeys>(cache, kv_head, sphys_base, sksc_base,
@@ -1548,12 +1537,12 @@ __device__ __forceinline__ void qsa_attention_pair_k8v8_body(
             float* sksc_next   = sksc_base + next * ChunkKeys;
             merge_chunk_phys<ChunkKeys>(both_dense, dense_next, dense_total, p0, p1, has_t1, list0,
                                         list1, sel0, sel1, block_table, sphys_next, smask_next,
-                                        sstate, next, thread);
+                                        cursor, svalid + next, thread);
             dense_next += ChunkKeys;
             __syncthreads();
 
             // 5. Issue K[next] loads before PV MMA to hide K DRAM latency behind PV compute.
-            const bool has_next = sstate[2 + next] > 0;
+            const bool has_next = svalid[next] != 0;
             if (has_next) {
                 fetch_k8v8_scales_phys<true, KvHeads, ChunkKeys>(cache, kv_head, sphys_next,
                                                                  sksc_next, thread);
