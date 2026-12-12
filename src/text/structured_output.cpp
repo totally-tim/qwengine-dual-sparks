@@ -1378,16 +1378,16 @@ void step_literal_byte(const Thread& th, unsigned char b, const CompiledSchema& 
         }
     }
 
-    // 2. Narrow [lo, hi) to literals matching `b` at index `pos`.
-    std::uint32_t new_lo = hi;
-    std::uint32_t new_hi = lo;
-    for (std::uint32_t i = lo; i < hi; ++i) {
-        if (pos < lits[i].size() && static_cast<unsigned char>(lits[i][pos]) == b) {
-            if (new_lo == hi) new_lo = i;
-            new_hi = i + 1;
-        }
-    }
-    if (new_lo < new_hi) {
+    // A sorted range with a common prefix is also sorted by the next
+    // unsigned byte. A complete shorter literal precedes every extension.
+    const auto [first, last] = std::ranges::equal_range(
+        lits.begin() + lo, lits.begin() + hi, static_cast<int>(b), {},
+        [pos](const std::string& lit) {
+            return pos == lit.size() ? -1 : static_cast<unsigned char>(lit[pos]);
+        });
+    if (first != last) {
+        const auto new_lo = static_cast<std::uint32_t>(first - lits.begin());
+        const auto new_hi = static_cast<std::uint32_t>(last - lits.begin());
         Thread nt            = th;
         Frame& nf            = nt.stack.back();
         nf.prop_idx          = new_lo;
@@ -2296,10 +2296,10 @@ bool StructuredOutputMatcher::is_token_allowed(TokenId token_id) const {
     return test_token_on_threads(token_id, tok.bytes, false);
 }
 
-void StructuredOutputMatcher::add_literal_candidates(std::string_view remaining,
-                                                     std::vector<TokenId>& out) const {
+std::string_view StructuredOutputMatcher::add_literal_candidates(
+    std::string_view remaining, std::vector<TokenId>& out) const {
     const auto sorted = vocab_->sorted_tokens();
-    if (sorted.empty() || remaining.empty()) return;
+    if (sorted.empty() || remaining.empty()) return {};
 
     // 1. Tokens whose bytes are a proper prefix of `remaining` (lengths 1 .. remaining.size() - 1).
     for (std::size_t len = 1; len < remaining.size(); ++len) {
@@ -2313,6 +2313,8 @@ void StructuredOutputMatcher::add_literal_candidates(std::string_view remaining,
             out.push_back(it->id);
             ++it;
         }
+        // A longer match must share every byte of this prefix.
+        if (it == sorted.end() || !it->bytes.starts_with(pref)) return pref;
     }
 
     // 2. Tokens whose bytes start with `remaining` (complete the literal + optional suffix).
@@ -2325,6 +2327,7 @@ void StructuredOutputMatcher::add_literal_candidates(std::string_view remaining,
         out.push_back(it->id);
         ++it;
     }
+    return remaining;
 }
 
 std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
@@ -2645,10 +2648,18 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
                     th.stack.size() >= 2) {
                     add_structural_for_frame(th.stack[th.stack.size() - 2]);
                 }
-                for (std::uint32_t i = f.prop_idx; i < f.hi_idx; ++i) {
-                    if (f.count < lits[i].size()) {
-                        add_literal_candidates(std::string_view(lits[i]).substr(f.count), candidates);
-                    }
+                // A covered prefix yields the same candidate tokens for every
+                // longer literal in its sorted run. Token validation still
+                // considers the full set of alternatives.
+                auto lit = lits.begin() + f.prop_idx;
+                const auto end = lits.begin() + f.hi_idx;
+                if (lit != end && lit->size() == f.count) ++lit;
+                while (lit != end) {
+                    const auto tail = std::string_view(*lit).substr(f.count);
+                    const auto covered = add_literal_candidates(tail, candidates);
+                    lit = std::partition_point(lit + 1, end, [&](const std::string& value) {
+                        return std::string_view(value).substr(f.count).starts_with(covered);
+                    });
                 }
             }
             break;

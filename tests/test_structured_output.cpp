@@ -690,6 +690,23 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
     std::cout << "  22 complex schemas + differential oracle ok\n";
 }
 
+void test_literal_prefix_masks(const std::shared_ptr<const text::VocabIndex>& vocab) {
+    auto schema = text::CompiledSchema::from_json_schema(R"({
+        "type":"array", "items":{"enum":[123,12,1,1234,100,10000,-1,-10,"age/a","age/b",
+            "age","age0","agenda","café","cafè","🎲","🎳","a\nb","a\tb"]}
+    })");
+    // A number can end at a delimiter or continue into another literal.
+    require(accepts_json_text(vocab, schema, "[1,12,123,1234,100,10000,-1,-10]", true, "number_run"),
+            "numeric enum alternatives remain reachable");
+    require(!accepts_json_text(vocab, schema, "[12345]"), "reject non-member numeric extension");
+    require(accepts_json_text(vocab, schema, R"(["age","agenda","age/a","age/b","age0"])",
+                              true, "word_run"), "shared and diverging token prefixes");
+    require(!accepts_json_text(vocab, schema, R"(["age/c"])"), "reject non-member suffix");
+    require(accepts_json_text(vocab, schema, R"(["café","cafè","🎲","🎳","a\nb","a\tb"])",
+                              true, "byte_run"), "unsigned UTF-8 bytes and JSON escapes");
+    require(!accepts_json_text(vocab, schema, R"(["🎴"])"), "reject adjacent Unicode scalar");
+}
+
 void test_masked_verification(const std::shared_ptr<const text::VocabIndex>& vocab) {
     auto schema = text::CompiledSchema::from_json_schema(R"({"type":"integer"})");
     const auto token = [&](std::string_view s) {
@@ -1451,6 +1468,7 @@ int main() {
     auto tok   = make_synthetic_tokenizer();
     auto vocab = text::VocabIndex::build(tok, tok->default_stop_token_ids());
     test_22_schemas(vocab);
+    test_literal_prefix_masks(vocab);
     test_masked_verification(vocab);
     test_thinking_and_fast_forward(vocab);
     test_http_request_validation();

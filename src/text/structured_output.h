@@ -374,7 +374,8 @@ private:
     void init_active();
     [[nodiscard]] bool step_bytes(std::vector<Thread>& threads, std::string_view bytes) const;
     [[nodiscard]] bool test_token_on_threads(TokenId id, std::string_view bytes, bool is_eos) const;
-    void add_literal_candidates(std::string_view remaining, std::vector<TokenId>& out) const;
+    std::string_view add_literal_candidates(std::string_view remaining,
+                                            std::vector<TokenId>& out) const;
 
     std::shared_ptr<const VocabIndex> vocab_;
     std::shared_ptr<const CompiledSchema> schema_;
