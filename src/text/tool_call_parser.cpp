@@ -4,8 +4,11 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace qwengine::text {
@@ -24,6 +27,8 @@ constexpr std::string_view kFunctionOpen  = "<function=";
 constexpr std::string_view kFunctionClose = "</function>";
 constexpr std::string_view kParamOpen     = "<parameter=";
 constexpr std::string_view kParamClose    = "</parameter>";
+
+constexpr std::array kFrameMarkers{kToolOpen, kToolClose, kFunctionClose};
 
 struct RawParameter {
     std::string_view name;
@@ -140,32 +145,41 @@ bool compile_direct_types(const Json& type_definition, TypeSet& types) {
     return types.bits != 0;
 }
 
-bool compile_schema_types(const Json& schema, TypeSet& types, const Json& root, int depth = 0) {
-    if (!schema.is_object() || depth > 16) { return false; }
+constexpr int kMaxSchemaDepth = 16;
+using UnionTypes = std::unordered_map<const Json*, std::array<TypeSet, kMaxSchemaDepth + 1>>;
 
-    if (const auto ref = schema.find("$ref"); ref != schema.end() && ref->is_string()) {
-        const std::string_view ptr = ref->get_ref<const std::string&>();
-        if (ptr.starts_with("#/")) {
-            const Json* cur = &root;
-            std::size_t pos = 2;
-            while (cur != nullptr && pos <= ptr.size()) {
-                const std::size_t slash = ptr.find('/', pos);
-                const std::string seg(slash == std::string_view::npos
-                                          ? ptr.substr(pos)
-                                          : ptr.substr(pos, slash - pos));
-                if (cur->is_object() && cur->contains(seg)) {
-                    cur = &cur->at(seg);
-                } else {
-                    cur = nullptr;
-                }
-                if (slash == std::string_view::npos) break;
-                pos = slash + 1;
-            }
-            if (cur != nullptr) { return compile_schema_types(*cur, types, root, depth + 1); }
-        }
-        return false;
+// Keep reference and union traversal on the same bounded path. A reference
+// can name the argument object, a property, or the item type of a list.
+const Json* resolve_tool_schema(const Json& value, const Json& root, int& depth,
+                                bool* same_shape = nullptr) {
+    if (!value.is_object() || depth > kMaxSchemaDepth) return nullptr;
+    const auto ref = value.find("$ref");
+    if (ref == value.end() || !ref->is_string()) return &value;
+    const auto& pointer = ref->get_ref<const std::string&>();
+    if (!pointer.starts_with("#/")) return nullptr;
+    const Json* target;
+    try {
+        target = &root.at(Json::json_pointer(pointer.substr(1)));
+    } catch (const Json::exception&) {
+        return nullptr;
     }
 
+    ++depth;
+    const auto* resolved = resolve_tool_schema(*target, root, depth, same_shape);
+    // Only repair a non-JSON list when every alias agrees on its shape.
+    if (resolved && same_shape) {
+        for (const char* key : {"type", "items"}) {
+            const auto hint = value.find(key);
+            if (hint != value.end() && (!resolved->contains(key) || *hint != resolved->at(key))) {
+                *same_shape = false;
+            }
+        }
+    }
+    return resolved;
+}
+
+bool compile_schema_types(const Json& schema, TypeSet& types, const Json& root, int depth,
+                          UnionTypes& unions) {
     const auto direct = schema.find("type");
     if (direct != schema.end()) { return compile_direct_types(*direct, types); }
 
@@ -199,14 +213,27 @@ bool compile_schema_types(const Json& schema, TypeSet& types, const Json& root, 
     const Json& alternatives = has_any_of ? *any_of : *one_of;
     if (!alternatives.is_array() || alternatives.empty()) { return false; }
 
+    // Multiple alternatives can lead to the same definition. A shallower
+    // path has more room to expand it, so reuse only at equal depth.
+    auto& cached = unions[&schema][depth];
+    if (cached.bits) {
+        types = cached;
+        return true;
+    }
+
     TypeSet combined;
     for (const Json& alternative : alternatives) {
         TypeSet branch;
-        if (!compile_schema_types(alternative, branch, root, depth + 1)) { return false; }
+        int branch_depth = depth + 1;
+        const auto* resolved = resolve_tool_schema(alternative, root, branch_depth);
+        if (!resolved || !compile_schema_types(*resolved, branch, root, branch_depth, unions)) {
+            return false;
+        }
         combined.bits |= branch.bits;
     }
     if (combined.bits == 0) { return false; }
-    types = combined;
+    cached = combined;
+    types  = combined;
     return true;
 }
 
@@ -221,19 +248,30 @@ Contract::Tool compile_tool_contract(const Json& definition) {
 
     const auto schema = function->find("parameters");
     if (schema == function->end() || !schema->is_object()) { return contract; }
-    const auto properties = schema->find("properties");
-    if (properties == schema->end() || !properties->is_object()) { return contract; }
+    int depth = 0;
+    const auto* object = schema->contains("properties") ? &*schema
+                                                       : resolve_tool_schema(*schema, *schema, depth);
+    if (!object) return contract;
+    const auto properties = object->find("properties");
+    if (properties == object->end() || !properties->is_object()) return contract;
 
+    UnionTypes unions;
     contract.parameters.reserve(properties->size());
-    for (const auto& [parameter_name, property] : properties->items()) {
+    for (const auto& [parameter_name, value] : properties->items()) {
         Contract::Parameter parameter;
         parameter.name = parameter_name;
-        if (compile_schema_types(property, parameter.types, *schema)) {
-            const auto items = property.find("items");
-            const bool string_array = parameter.types.bits == type_bit(SchemaType::Array) &&
-                property.contains("type") && property["type"] == "array" &&
-                items != property.end() && items->is_object() && items->contains("type") &&
-                items->at("type") == "string";
+        int property_depth = depth;
+        bool same_shape = true;
+        const auto* property = resolve_tool_schema(value, *schema, property_depth, &same_shape);
+        if (property && compile_schema_types(*property, parameter.types, *schema,
+                                             property_depth, unions)) {
+            const auto items = property->find("items");
+            const auto* item = items == property->end()
+                                   ? nullptr
+                                   : resolve_tool_schema(*items, *schema, property_depth, &same_shape);
+            const bool string_array = item && same_shape &&
+                property->contains("type") && property->at("type") == "array" &&
+                item->contains("type") && item->at("type") == "string";
             parameter.policy = string_array ? NormalizationPolicy::StringArray
                                             : NormalizationPolicy::DeclaredTypes;
         }
@@ -377,8 +415,15 @@ bool json_number_is_integer(std::string_view number) {
     return fraction_digits <= trailing_zeros - exponent_value;
 }
 
+bool embeddable_json(std::string_view value) {
+    // The standalone reader treats NUL as EOF and skips a leading UTF-8 BOM.
+    // These bytes would invalidate the surrounding argument object.
+    return !value.empty() && !value.starts_with("\xef\xbb\xbf") &&
+           value.find('\0') == std::string_view::npos && Json::accept(value.begin(), value.end());
+}
+
 bool classify_json_value(std::string_view value, JsonValueKind& kind) {
-    if (value.empty() || !Json::accept(value.begin(), value.end())) { return false; }
+    if (!embeddable_json(value)) { return false; }
     switch (value.front()) {
     case 'n':
         kind = JsonValueKind::Null;
@@ -429,25 +474,49 @@ std::string encode_json_string(std::string_view value) {
     return Json(std::string(value)).dump(-1, ' ', false, Json::error_handler_t::replace);
 }
 
-// Qwen sometimes copies a Python-style list directly from a prompt. Accept
-// only plain single-quoted elements with no escapes, expressions or nesting.
-std::string plain_string_array(std::string_view value) {
-    if (!value.starts_with('[') || !value.ends_with(']')) return {};
+// Qwen sometimes emits flat Python literals. Only accept unescaped single-quoted
+// strings, with JSON numbers also allowed as dictionary values.
+bool consume_plain_string(std::string_view& value, std::string_view& item) {
+    if (!value.starts_with('\'')) return false;
+    const auto end = value.find('\'', 1);
+    if (end == std::string_view::npos) return false;
+    item = value.substr(1, end - 1);
+    for (const unsigned char c : item) {
+        if (c == '\\' || c < 0x20) return false;
+    }
+    value = trim_format_whitespace(value.substr(end + 1));
+    return true;
+}
+
+std::string plain_collection(std::string_view value, const Contract::Parameter& parameter) {
+    const bool object = parameter.types.bits == type_bit(SchemaType::Object);
+    if (!object && parameter.policy != NormalizationPolicy::StringArray) return {};
+    const char open = object ? '{' : '[';
+    const char close = object ? '}' : ']';
+    if (!value.starts_with(open) || !value.ends_with(close)) return {};
     value = trim_format_whitespace(value.substr(1, value.size() - 2));
-    std::string result = "[";
+    std::unordered_set<std::string_view> names;
+    std::string result(1, open);
     for (;;) {
-        if (!value.starts_with('\'')) return {};
-        value.remove_prefix(1);
-        const auto end = value.find('\'');
-        if (end == std::string_view::npos) return {};
-        const auto item = value.substr(0, end);
-        for (const unsigned char c : item) {
-            if (c == '\\' || c < 0x20) return {};
+        std::string_view item;
+        if (object) {
+            if (!consume_plain_string(value, item) || !value.starts_with(':') ||
+                !names.insert(item).second) return {};
+            result += encode_json_string(item);
+            result.push_back(':');
+            value = trim_format_whitespace(value.substr(1));
         }
-        result += encode_json_string(item);
-        value = trim_format_whitespace(value.substr(end + 1));
+        if (object && !value.starts_with('\'')) {
+            const auto number = value.substr(0, value.find_first_not_of("-+.0123456789eE"));
+            if (!Json::accept(number.begin(), number.end())) return {};
+            result.append(number);
+            value = trim_format_whitespace(value.substr(number.size()));
+        } else {
+            if (!consume_plain_string(value, item)) return {};
+            result += encode_json_string(item);
+        }
         if (value.empty()) {
-            result.push_back(']');
+            result.push_back(close);
             return result;
         }
         if (!value.starts_with(',')) return {};
@@ -497,9 +566,8 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
                 .json_value  = std::string(value)};
     }
 
-    if (parameter.policy == NormalizationPolicy::StringArray) {
-        auto json = plain_string_array(value);
-        if (!json.empty()) return {.json_value = std::move(json)};
+    if (auto json = plain_collection(value, parameter); !json.empty()) {
+        return {.json_value = std::move(json)};
     }
     if (admits_type(types, SchemaType::Boolean)) {
         if (ascii_case_equal(value, "true")) { return {.json_value = "true"}; }
@@ -523,15 +591,38 @@ NormalizedParameter normalize_parameter(std::string_view encoded_value,
     }
 
     const std::string_view value = trim_format_whitespace(encoded_value);
-    if (Json::accept(value.begin(), value.end())) { return {.json_value = std::string(value)}; }
+    if (embeddable_json(value)) { return {.json_value = std::string(value)}; }
     return {.json_value = encode_json_string(value)};
+}
+
+// A complete tool example can be data. Crossing a real function boundary
+// while searching for a lost parameter delimiter would splice calls together.
+bool balanced_tool_frames(std::string_view value) {
+    std::size_t depth = 0;
+    for (auto pos = value.find('<'); pos != std::string_view::npos; pos = value.find('<', pos + 1)) {
+        if (starts_with_at(value, pos, kToolOpen)) {
+            auto next = pos + kToolOpen.size();
+            skip_format_whitespace(value, next);
+            if (starts_with_at(value, next, kFunctionOpen)) ++depth;
+        } else if (starts_with_at(value, pos, kFunctionClose)) {
+            auto next = pos + kFunctionClose.size();
+            skip_format_whitespace(value, next);
+            if (depth == 0 && starts_with_at(value, next, kFunctionOpen)) return false;
+            if (starts_with_at(value, next, kToolClose)) {
+                if (depth == 0) return false;
+                --depth;
+            }
+        }
+    }
+    return depth == 0;
 }
 
 class QwenToolRegionParser {
 public:
     QwenToolRegionParser(std::string_view text, std::size_t max_name_length,
-                         const Contract& contract)
-        : text_(text), max_name_length_(max_name_length), contract_(contract) {}
+                         const Contract& contract, bool allow_final_eos)
+        : text_(text), max_name_length_(max_name_length), contract_(contract),
+          allow_final_eos_(allow_final_eos) {}
 
     FallbackReason parse(std::vector<RawToolCall>& calls) const {
         std::size_t pos = 0;
@@ -566,7 +657,10 @@ private:
         std::size_t parsed_in_block = 0;
         for (;;) {
             skip_format_whitespace(text_, pos);
-            if (consume(pos, kToolClose)) {
+            // Qwen can end a parallel reply after the final complete function.
+            // Require at least one preceding, fully framed block.
+            if (consume(pos, kToolClose) ||
+                (allow_final_eos_ && pos == text_.size() && calls.size() > parsed_in_block)) {
                 return parsed_in_block > 0 ? FallbackReason::None
                                            : FallbackReason::MalformedStructure;
             }
@@ -611,6 +705,9 @@ private:
             return FallbackReason::MalformedStructure;
         }
         const std::string_view name = text_.substr(name_begin, name_end - name_begin);
+        if (name.find_first_of("<\r\n") != std::string_view::npos) {
+            return FallbackReason::MalformedStructure;
+        }
         if (std::any_of(call.parameters.begin(), call.parameters.end(),
                         [&](const RawParameter& existing) { return existing.name == name; })) {
             return FallbackReason::DuplicateParameter;
@@ -621,8 +718,18 @@ private:
         if (!find_parameter_close(value_begin, value_end)) {
             return FallbackReason::MalformedStructure;
         }
-        call.parameters.push_back(RawParameter{
-            .name = name, .value = text_.substr(value_begin, value_end - value_begin)});
+        const auto value = text_.substr(value_begin, value_end - value_begin);
+        if (allow_final_eos_) {
+            // Recover only simple payloads. Extra markup or interior line
+            // breaks could be another call or a missing sibling delimiter.
+            const auto body = remove_parameter_framing_newlines(value);
+            if (body.find_first_of("<\r\n") != std::string_view::npos) {
+                return FallbackReason::MalformedStructure;
+            }
+        } else if (!balanced_tool_frames(value)) {
+            return FallbackReason::MalformedStructure;
+        }
+        call.parameters.push_back(RawParameter{.name = name, .value = value});
         pos = value_end + kParamClose.size();
         return FallbackReason::None;
     }
@@ -659,13 +766,28 @@ private:
             --depth;
             if (depth == 0) {
                 value_end = close;
+                // Code and JSON can contain a quoted "</parameter>". In a
+                // newline-framed argument, accept it only if the next markup
+                // leads directly to a separate closing line.
+                const auto quoted = [&](std::size_t tag) {
+                    const auto after = tag + kParamClose.size();
+                    if (tag == value_begin || after == text_.size()) return false;
+                    const char c = text_[tag - 1];
+                    return (c == '"' || c == '\'') && text_[after] == c;
+                };
+                if (quoted(close) && (starts_with_at(text_, value_begin, "\n") ||
+                                      starts_with_at(text_, value_begin, "\r\n"))) {
+                    do {
+                        value_end = text_.find('<', value_end + kParamClose.size());
+                        if (!starts_with_at(text_, value_end, kParamClose)) return false;
+                    } while (quoted(value_end));
+                    return text_[value_end - 1] == '\n';
+                }
                 return true;
             }
             scan = close + kParamClose.size();
         }
-        // Fallback for string arguments containing an unbalanced literal "<parameter=x>" snippet
-        // (e.g. code/HTML/XML examples): accept the earliest </parameter> immediately followed by
-        // structural XML (<parameter= or </function>).
+        if (allow_final_eos_) return false;
         std::size_t fallback_scan = value_begin;
         for (;;) {
             const std::size_t close = text_.find(kParamClose, fallback_scan);
@@ -674,6 +796,13 @@ private:
             skip_format_whitespace(text_, after);
             if (starts_with_at(text_, after, kParamOpen) ||
                 starts_with_at(text_, after, kFunctionClose)) {
+                // A quoted opener in code may have no matching close. A real
+                // sibling argument must never be swallowed by this fallback.
+                for (auto open = text_.find(kParamOpen, value_begin); open < close;
+                     open = text_.find(kParamOpen, open + kParamOpen.size())) {
+                    if (open == value_begin ||
+                        (text_[open - 1] != '"' && text_[open - 1] != '\'')) return false;
+                }
                 value_end = close;
                 return true;
             }
@@ -684,6 +813,7 @@ private:
     std::string_view text_;
     std::size_t max_name_length_;
     const Contract& contract_;
+    bool allow_final_eos_;
 };
 
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
@@ -743,15 +873,29 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 
 ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
                                                  std::size_t max_tool_name_length,
-                                                 const ToolCallOutputContract& contract) {
+                                                 const ToolCallOutputContract& contract,
+                                                 bool model_eos) {
     std::size_t search_pos = text.find(kToolOpen);
     if (search_pos == std::string::npos) { return fallback(text); }
+    // A partial opener or orphan closer adjacent to the first complete marker
+    // can indicate a damaged parallel reply. Keep the whole reply literal.
+    const auto lead = trim_format_whitespace(std::string_view(text).substr(0, search_pos));
+    if (const auto lt = lead.rfind('<'); lt != std::string_view::npos) {
+        const auto tag = lead.substr(lt);
+        if (tag.size() > 1 && std::any_of(kFrameMarkers.begin(), kFrameMarkers.end(),
+                                         [&](auto marker) { return marker.starts_with(tag); })) {
+            return fallback(text, {.marker_seen = true,
+                                   .fallback_reason = FallbackReason::MalformedStructure});
+        }
+    }
 
     FallbackReason first_failure = FallbackReason::None;
     while (search_pos != std::string::npos) {
         std::vector<RawToolCall> raw_calls;
         const std::string_view tool_region = std::string_view(text).substr(search_pos);
-        const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract);
+        const bool allow_final_eos = model_eos && first_failure == FallbackReason::None &&
+            lead.empty() && trim_format_whitespace(tool_region).ends_with(kFunctionClose);
+        const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract, allow_final_eos);
         const FallbackReason failure = parser.parse(raw_calls);
         if (failure == FallbackReason::None) {
             ParsedToolCallOutput out;
@@ -765,12 +909,28 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
             for (const RawToolCall& raw : raw_calls) {
                 out.tool_calls.push_back(normalize_raw_tool_call(raw, contract, out.diagnostics));
             }
+            if (allow_final_eos && (out.diagnostics.schema_mismatch_arguments != 0 ||
+                                    out.diagnostics.empty_arguments_omitted != 0)) {
+                return fallback(text, {.marker_seen = true,
+                                       .fallback_reason = FallbackReason::MalformedStructure});
+            }
             out.diagnostics.structured_call_count = static_cast<std::uint32_t>(out.tool_calls.size());
             out.is_tool_call_response             = true;
             return out;
         }
         if (first_failure == FallbackReason::None) { first_failure = failure; }
-        search_pos = text.find(kToolOpen, search_pos + kToolOpen.size());
+        // Retry a prose mention or a duplicate opener, never an action inside
+        // a damaged call. That suffix might be the example in its argument.
+        const auto begin = search_pos + kToolOpen.size();
+        const auto next = text.find(kToolOpen, begin);
+        if (next == std::string::npos) break;
+        const auto prefix = trim_format_whitespace(std::string_view(text).substr(begin, next - begin));
+        if (prefix.find(kParamOpen) != std::string_view::npos ||
+            prefix.find(kParamClose) != std::string_view::npos ||
+            prefix.find(kFunctionClose) != std::string_view::npos ||
+            prefix.find(kToolClose) != std::string_view::npos ||
+            (prefix.starts_with(kFunctionOpen) && failure != FallbackReason::UndeclaredTool)) break;
+        search_pos = next;
     }
 
     ToolCallParseDiagnostics diag;
@@ -795,58 +955,71 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
     std::string visible;
     for (std::size_t index = 0; index < text.size(); ++index) {
         const char byte = text[index];
-        if (marker_prefix_bytes_ != 0) {
-            if (byte == kToolOpen[marker_prefix_bytes_]) {
-                ++marker_prefix_bytes_;
-                if (marker_prefix_bytes_ == kToolOpen.size()) {
-                    tool_region_ = std::move(trailing_whitespace_);
-                    trailing_whitespace_.clear();
+        if (!marker_prefix_.empty()) {
+            // Keep partial markup and orphan closers with the pending whitespace
+            // until the next byte distinguishes prose from a damaged frame.
+            std::string_view match;
+            for (const auto tag : kFrameMarkers) {
+                if (marker_prefix_.size() < tag.size() && tag.starts_with(marker_prefix_) &&
+                    tag[marker_prefix_.size()] == byte) {
+                    match = tag;
+                    break;
+                }
+            }
+            if (!match.empty()) {
+                marker_prefix_ = match.substr(0, marker_prefix_.size() + 1);
+                if (marker_prefix_ == kToolOpen) {
+                    tool_region_ = std::move(pending_text_);
+                    pending_text_.clear();
                     tool_region_.append(kToolOpen);
                     tool_region_.append(text.substr(index + 1));
-                    marker_prefix_bytes_ = 0;
-                    saw_tool_marker_     = true;
+                    marker_prefix_   = {};
+                    saw_tool_marker_ = true;
                     break;
+                }
+                if (marker_prefix_ == match) {
+                    pending_text_.append(marker_prefix_);
+                    marker_prefix_ = {};
                 }
                 continue;
             }
-            visible.append(trailing_whitespace_);
-            trailing_whitespace_.clear();
-            visible.append(kToolOpen.substr(0, marker_prefix_bytes_));
-            marker_prefix_bytes_ = 0;
+            pending_text_.append(marker_prefix_);
+            marker_prefix_ = {};
         }
 
         if (byte == kToolOpen.front()) {
-            marker_prefix_bytes_ = 1;
+            marker_prefix_ = kToolOpen.substr(0, 1);
         } else if (is_format_whitespace(byte)) {
-            trailing_whitespace_.push_back(byte);
+            pending_text_.push_back(byte);
         } else {
-            visible.append(trailing_whitespace_);
-            trailing_whitespace_.clear();
+            visible.append(pending_text_);
+            pending_text_.clear();
             visible.push_back(byte);
         }
     }
+    published_content_ |= !visible.empty();
     return visible;
 }
 
-ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
+ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(bool model_eos) {
     if (finished_) { throw std::logic_error("tool-call output decoder is already finished"); }
     finished_ = true;
     if (!contract_) { return {}; }
 
-    ParsedToolCallOutput parsed =
-        parse_qwen_tool_call_output(tool_region_, max_tool_name_length_, *contract_);
+    auto parsed = parse_qwen_tool_call_output(tool_region_, max_tool_name_length_, *contract_,
+                                              model_eos && !published_content_);
     if (saw_tool_marker_ && parsed.is_tool_call_response) {
-        trailing_whitespace_.clear();
+        pending_text_.clear();
         tool_region_.clear();
-        marker_prefix_bytes_ = 0;
+        marker_prefix_ = {};
         return Terminal{.content     = std::move(parsed.content),
                         .tool_calls  = std::move(parsed.tool_calls),
                         .diagnostics = parsed.diagnostics};
     }
 
-    std::string tail = std::move(trailing_whitespace_);
-    tail.append(kToolOpen.substr(0, marker_prefix_bytes_));
-    marker_prefix_bytes_ = 0;
+    std::string tail = std::move(pending_text_);
+    tail.append(marker_prefix_);
+    marker_prefix_ = {};
     tail += tool_region_;
     tool_region_.clear();
     return Terminal{

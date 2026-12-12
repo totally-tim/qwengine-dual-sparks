@@ -1241,6 +1241,30 @@ void test_http_request_validation() {
 }
 
 void test_tool_call_parser_hardening() {
+    {
+        using Contract = text::ToolCallOutputContract;
+        using Json = nlohmann::json;
+        const auto ref = [](int i) { return Json{{"$ref", "#/$defs/t" + std::to_string(i)}}; };
+        Json defs;
+        defs["t0"] = Json::parse(R"({"anyOf":[{"type":"integer"},{"type":"string"}]})");
+        for (int i = 1; i <= 8; ++i) {
+            const Json two = {ref(i - 1), ref(i - 1)};
+            defs["t" + std::to_string(i)] = {{"anyOf", two}};
+        }
+        const Json properties = {{"a", ref(7)}, {"b", ref(8)}, {"c", ref(7)}};
+        const Json schema = {{"type", "object"}, {"properties", properties}, {"$defs", defs}};
+        const Json fn = {{"name", "store"}, {"parameters", schema}};
+        const std::vector<std::string> input = {Json{{"type", "function"}, {"function", fn}}.dump()};
+        const auto contract = text::build_tool_call_output_contract(input, true);
+        const auto& params = contract->tools.at(0).parameters;
+        const auto bits = static_cast<unsigned>(Contract::SchemaType::Integer) |
+                          static_cast<unsigned>(Contract::SchemaType::String);
+        require(params.size() == 3 && params[0].types.bits == bits && params[2].types.bits == bits,
+                "shared union types at the depth limit");
+        require(params[1].policy == Contract::NormalizationPolicy::Legacy,
+                "a cached union cannot extend the schema depth limit");
+    }
+
     const std::vector<std::string> tools = {
         R"({
             "type": "function",
@@ -1276,6 +1300,41 @@ void test_tool_call_parser_hardening() {
     };
     auto contract = text::build_tool_call_output_contract(tools, true);
 
+    // Numeric-looking identifiers remain strings when the schema points to a
+    // local definition, including escaped pointer tokens and array indices.
+    {
+        const auto call = [&](const Json& schema) {
+            auto definition = Json::parse(tools.front());
+            definition["function"]["parameters"] = schema;
+            std::vector<std::string> input{definition.dump()};
+            auto spec = text::build_tool_call_output_contract(input, true);
+            auto parsed = text::parse_qwen_tool_call_output(
+                "<tool_call>\n<function=run_code>\n<parameter=code>\n123\n</parameter>\n"
+                "</function>\n</tool_call>", 128, *spec);
+            require(parsed.tool_calls.size() == 1, "local reference call frame");
+            return Json::parse(parsed.tool_calls.front().arguments_json).at("code");
+        };
+        auto schema = Json::parse(R"({
+            "$defs": {"Id/Text~": {"type":"string"}, "Fields":{"anyOf":[{"type":"string"}]}},
+            "properties":{"code":{"$ref":"#/$defs/Id~1Text~0"}}
+        })");
+        require(call(schema) == "123", "escaped local property reference");
+        schema["properties"]["code"]["$ref"] = "#/$defs/Fields/anyOf/0";
+        require(call(schema) == "123", "array-indexed local property reference");
+        schema["properties"]["code"]["type"] = {"string", "null"};
+        require(call(schema) == "123", "compatible reference siblings retain string typing");
+        schema["$defs"]["Args"] = Json{{"type", "object"}, {"properties", schema.at("properties")}};
+        schema.erase("properties");
+        schema["$ref"] = "#/$defs/Args";
+        require(call(schema) == "123", "resolve a root reference against the original schema");
+        schema["$defs"]["Cycle"] = Json{{"$ref", "#/$defs/Cycle"}};
+        for (const std::string ref : {"#/$defs/Absent", "#/$defs/Id~2", "#/$defs/Fields/anyOf/01",
+                                      "#/$defs/Cycle", "other.json#/Args"}) {
+            schema["$ref"] = ref;
+            require(call(schema) == 123, "unresolved reference retains untyped behavior");
+        }
+    }
+
     // String-array arguments have an unambiguous element type. Do not repair
     // mixed expressions, escapes, or an array-shaped literal in a text field.
     {
@@ -1296,6 +1355,27 @@ void test_tool_call_parser_hardening() {
                     Json::array({"東 京", "a,b", "", "a\"b", "[]"}), "list quoting and spaces");
         require(call(R"(["a'b","x\ny"])", contract) == Json::array({"a'b", "x\ny"}),
                 "valid JSON stays JSON");
+        auto alias = Json::parse(tools.front());
+        auto& schema = alias["function"]["parameters"];
+        schema["$defs"]["Text"] = Json{{"type", "string"}};
+        schema["$defs"]["Tags"] = Json::parse(R"({"type":"array","items":{"$ref":"#/$defs/Text"}})");
+        schema["properties"]["flags"] = Json{{"$ref", "#/$defs/Tags"}};
+        const auto via_reference = [&] {
+            std::vector<std::string> input{alias.dump()};
+            return call("['a']", text::build_tool_call_output_contract(input, true));
+        };
+        require(via_reference() == Json::array({"a"}), "resolve string array and item types");
+        schema["properties"]["flags"]["items"] = Json{{"type", "integer"}};
+        require(via_reference() == "['a']", "conflicting array shapes stay literal");
+        schema["properties"]["flags"].erase("items");
+        schema["$defs"]["Tags"]["items"]["type"] = "integer";
+        require(via_reference() == "['a']", "conflicting array item types stay literal");
+        schema["$defs"]["Tags"]["items"].erase("type");
+        schema["$defs"]["List"] = Json{{"$ref", "#/$defs/Tags"}, {"type", "array"}};
+        schema["properties"]["flags"] = Json{{"$ref", "#/$defs/List"}};
+        require(via_reference() == Json::array({"a"}), "compatible array alias chain");
+        schema["$defs"]["List"]["items"] = Json{{"type", "integer"}};
+        require(via_reference() == "['a']", "conflicting intermediate list alias stays literal");
         for (const std::string s : {"['a', 1]", "['a'] + ['b']", "['a',]", "['a' 'b']",
                                     "['a', ['b']]", "['a\\nb']", "['a\nb']", "['don't']", "['a'"}) {
             require(call(s, contract) == s, "unsupported list must stay literal");
@@ -1316,6 +1396,49 @@ void test_tool_call_parser_hardening() {
                 require(call("123", ambiguous) == 123, "numeric fallback in conflicting list");
             }
         }
+    }
+
+    // A copied dictionary can use Python string quotes. Only a declared object
+    // can take this path, and the same bytes in a text parameter stay literal.
+    {
+        const auto call = [&](const std::string& value, const auto& spec) {
+            const auto response =
+                "<tool_call>\n<function=run_code>\n<parameter=meta>\n" + value +
+                "\n</parameter>\n<parameter=code>\n" + value +
+                "\n</parameter>\n</function>\n</tool_call>";
+            auto parsed = text::parse_qwen_tool_call_output(response, 128, *spec);
+            require(parsed.tool_calls.size() == 1, "dictionary call frame");
+            auto args = Json::parse(parsed.tool_calls.front().arguments_json);
+            require(args.at("code") == value, "retain dictionary in text");
+            if (args.at("meta").is_object()) {
+                require(parsed.diagnostics.schema_mismatch_arguments == 0, "recognized object");
+            }
+            return args.at("meta");
+        };
+        require(call("{'left': 2, 'right': -4}", contract) == Json{{"left", 2}, {"right", -4}},
+                "numeric dictionary");
+        require(call("{'id': 9007199254740993, 'gain': -1.5e+2}", contract) ==
+                    Json{{"id", 9007199254740993LL}, {"gain", -150.0}}, "preserve numeric values");
+        require(call(R"( { 'note': 'a,b: "x"', 'city': '東 京', 'empty': '' } )", contract) ==
+                    Json{{"note", "a,b: \"x\""}, {"city", "東 京"}, {"empty", ""}},
+                "quoted dictionary");
+        require(call(R"({"child":{"label":"it's OK"}})", contract) ==
+                    Json::parse(R"({"child":{"label":"it's OK"}})"), "nested JSON stays JSON");
+        for (const std::string value : {"{'k':1,'k':2}", "{'k':1,}", "{'k':1+1}", "{'k':01}",
+                                        "{'k':1e999}", "{'k':'a\\nb'}", "{'k':'a\nb'}",
+                                        "{'k':'don't'}", "{'k':{'nested':'x'}}", "{'k':['x']}",
+                                        "{'k':1} + {'v':2}", "{name: 2}", "{'k':'x'"}) {
+            require(call(value, contract) == value, "unsupported dictionary stays literal");
+        }
+        auto definition = Json::parse(tools.front());
+        definition["function"]["parameters"]["properties"]["meta"]["type"] = {"object", "string"};
+        const std::string value = "{'label': 'literal'}";
+        std::vector<std::string> input{definition.dump()};
+        require(call(value, text::build_tool_call_output_contract(input, true)) == value,
+                "preserve object-like text in a union");
+        input.push_back(tools.front());
+        require(call(value, text::build_tool_call_output_contract(input, true)) == value,
+                "preserve object-like text with conflicting declarations");
     }
 
     // 1. Parallel multi-tool calls + escaped quotes/newlines + unbalanced <parameter=x> in string + union/null/$ref types
@@ -1363,6 +1486,93 @@ void test_tool_call_parser_hardening() {
         require(a1.at("city") == "Zurich" && a1.at("days") == 5, "call 1 args");
     }
 
+    // A damaged call can contain a complete example in its string argument.
+    // Never dispatch that example, or merge two functions into one argument.
+    {
+        const std::string first =
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+            "</function>\n</tool_call>";
+        const std::string head = "<tool_call>\n<function=run_code>\n<parameter=code>\n";
+        const std::string tail = "\n</parameter>\n</function>\n</tool_call>";
+        const auto nested = head + first + tail;
+        const auto parsed = text::parse_qwen_tool_call_output(nested, 128, *contract);
+        require(parsed.tool_calls.size() == 1 && parsed.tool_calls.front().name == "run_code" &&
+                    Json::parse(parsed.tool_calls.front().arguments_json).at("code") == first,
+                "balanced tool example stays in its argument");
+
+        const auto reject = [&](const std::string& raw, const char* message) {
+            for (bool eos : {false, true}) {
+                auto p = text::parse_qwen_tool_call_output(raw, 128, *contract, eos);
+                require(p.content == raw && p.tool_calls.empty(), message);
+                text::ToolCallOutputDecoder decoder(contract, 128);
+                std::string out;
+                for (char c : raw) out += decoder.feed(std::string_view(&c, 1));
+                auto result = decoder.finish(eos);
+                require(out + result.content == raw && result.tool_calls.empty(), message);
+            }
+        };
+        reject(head + "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+               "truncated argument cannot dispatch a nested function");
+        reject(head + first, "truncated argument cannot consume a nested function");
+        reject(head + "x\n</function>\n</tool_call>" + first, "missing parameter closer");
+        reject(head + "x\n<parameter=timeout>\n10" + tail, "missing sibling parameter closer");
+        reject(first.substr(0, first.size() - 1) + head + R"(end = "</parameter>")" + tail,
+               "partial outer close before an inline tag");
+        reject(first.substr(0, first.size() - 1) + head + "ok" + tail, "partial outer close");
+        const auto unclosed = first.substr(0, first.find("</tool_call>"));
+        reject(unclosed + head + "ok" + tail, "missing outer close");
+        reject(unclosed.substr(first.find("<function=")) + head + "ok" + tail,
+               "unframed first function before a valid call");
+        reject("<tool_cal" + first, "adjacent partial opener");
+        reject(head + "s = \"<parameter=x>\"\n<parameter=timeout>\n10" + tail,
+               "quoted opener must not hide a missing sibling delimiter");
+        reject(first.substr(1) + head + "ok" + tail, "orphan outer close before a valid call");
+        reject(first + "<tool_call>\n<function=run_code>\n<parameter=code\n<parameter=timeout>\n"
+                       "8\n</parameter>\n</function>", "missing parameter name delimiter");
+        reject(first + head + "x\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n"
+                       "y\n</parameter>\n</function>", "EOS cannot bridge a damaged frame");
+        reject(head + "x\n</function>\n<function=get_weather>\ny" + tail,
+               "a missing delimiter cannot join two functions inside one outer block");
+        reject(first + head + "ok\n</parameter>\n<parameter=timeout>\nxyz\n</parameter>\n</function>",
+               "an inferred close cannot hide a type mismatch");
+        reject(first + head + "ok\n</parameter>\n<parameter=timeout>\n\n</parameter>\n</function>",
+               "an inferred close cannot omit an empty number");
+        reject(head + "x</parameter> trailing" + tail, "ambiguous inline closer");
+        // Qwen puts a parameter delimiter on its own line. The same bytes
+        // inside a quoted code or JSON literal are part of the argument.
+        for (const std::string code : {R"(end = "</parameter>")", R"(s.split('</parameter>')[0])",
+                                       R"(tags = ["</parameter>", "</parameter>"])"}) {
+            const auto response = head + code + "\n</parameter>\n<parameter=meta>\n"
+                R"({"tag":"</parameter>"})" + tail;
+            for (const auto eos : {false, true}) {
+                const auto p = text::parse_qwen_tool_call_output(response, 128, *contract, eos);
+                require(p.tool_calls.size() == 1, "quoted parameter closer in argument");
+                const auto args = Json::parse(p.tool_calls.front().arguments_json);
+                require(args.at("code") == code && args.at("meta").at("tag") == "</parameter>",
+                        "preserve quoted delimiters in code and JSON");
+                text::ToolCallOutputDecoder decoder(contract, 128);
+                for (char c : response) {
+                    require(decoder.feed(std::string_view(&c, 1)).empty(),
+                            "exposed part of a quoted argument");
+                }
+                const auto result = decoder.finish(eos);
+                require(result.tool_calls.size() == 1 &&
+                            Json::parse(result.tool_calls.front().arguments_json) == args,
+                        "streaming and aggregate quoted arguments disagree");
+            }
+        }
+        reject(head + "x\"</parameter>'" + tail, "mismatched quotes");
+        reject(head + "x\"</parameter>\"\n<parameter=timeout>\n123" + tail,
+               "quoted closer cannot hide a missing sibling delimiter");
+        reject(head + "x\"</parameter>\"\n</function>\n</tool_call>" + first,
+               "quoted closer cannot consume a subsequent call");
+        reject(head + "x\"</parameter>\"</parameter>\n</function>\n</tool_call>",
+               "requires a separate line delimiter");
+        reject(head + "x\"</parameter>\"\n</parameter>" + tail, "extra parameter closer");
+        reject(first + head + "x\ny\n</parameter>\n</function>",
+               "ambiguous multiline parameter cannot use an inferred outer close");
+    }
+
     // 2. Multiple <function=...> inside one <tool_call>...</tool_call>
     {
         const std::string output =
@@ -1375,6 +1585,29 @@ void test_tool_call_parser_hardening() {
                 "multi-function inside single tool_call");
         require(Json::parse(parsed.tool_calls[0].arguments_json).at("city") == "Paris", "fn 0");
         require(Json::parse(parsed.tool_calls[1].arguments_json).at("city") == "Tokyo", "fn 1");
+    }
+
+    // The standalone JSON reader tolerates a NUL terminator and a leading
+    // BOM. Neither can be spliced verbatim into an enclosing arguments object.
+    {
+        const auto nul = std::string(1, '\0');
+        const std::string bom = "\xef\xbb\xbf";
+        const std::string response =
+            "<tool_call>\n<function=run_code>\n<parameter=code>\nhello" + nul +
+            "world\n</parameter>\n<parameter=timeout>\n42" + nul +
+            "\n</parameter>\n<parameter=dry_run>\ntrue" + nul +
+            "x\n</parameter>\n<parameter=meta>\n{}" + nul +
+            "\n</parameter>\n<parameter=extra>\n" + bom +
+            "7\n</parameter>\n</function>\n</tool_call>";
+        auto parsed = text::parse_qwen_tool_call_output(response, 128, *contract);
+        require(parsed.tool_calls.size() == 1, "control character call frame");
+        const auto& arguments = parsed.tool_calls.front().arguments_json;
+        require(Json::accept(arguments), "complete tool arguments must be JSON");
+        require(Json::parse(arguments) == Json{{"code", "hello" + nul + "world"},
+                                               {"timeout", "42" + nul},
+                                               {"dry_run", "true" + nul + "x"},
+                                               {"meta", "{}" + nul}, {"extra", bom + "7"}},
+                "preserve non-embeddable argument bytes as strings");
     }
 
     // 3. Prose <tool_call> mention before a real tool call + 1-byte streaming boundary test.

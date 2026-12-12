@@ -404,6 +404,56 @@ void test_qwen4_frontend_if_present() {
     require(calls.size() == 1 && calls[0].name == "get_weather", "tool call parse failed");
     require(calls[0].arguments_json.find("NYC") != std::string::npos, "tool call args mismatch");
 
+    // Qwen can end a parallel reply immediately after the final </function>.
+    // Only the model's own end token can stand in for the outer closing tag.
+    {
+        const std::string first =
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n"
+            "</function>\n</tool_call>";
+        const std::string reply = first +
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
+            "</function>";
+        const auto decode = [&](const std::string& body, bool required, StopPolicy stop = {}) {
+            auto session = fe.make_output_session(p_tool, stop, {.require_tool_call = required});
+            auto tokens = fe.tokenize_text("</think>" + body);
+            std::string visible;
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                auto d = session.preview_model({&tokens[i], 1}, tokens.size() - i,
+                                               FinishReason::OutputLimit);
+                for (const auto& delta : session.commit_preview()) {
+                    if (delta.channel == OutputChannel::Content) visible += delta.text;
+                }
+                if (d.finished()) break;
+            }
+            return std::pair{visible, session.take_tool_calls()};
+        };
+        for (bool required : {false, true}) {
+            auto [visible, calls] = decode(reply + "<|im_end|>", required);
+            require(visible.empty() && calls.size() == 2 &&
+                        calls[0].arguments_json == R"({"city":"Lima"})" &&
+                        calls[1].arguments_json == R"({"city":"Oslo"})",
+                    "model EOS after complete parallel functions preserves both calls");
+            require(decode(reply, required).second.empty(), "token limit cannot complete a call");
+            require(decode(reply + "STOP", required, {.strings = {{"STOP"}}}).second.empty(),
+                    "stop string cannot complete a call");
+            require(decode(reply + "<|im_start|>", required,
+                           {.token_ids = fe.tokenize_text("<|im_start|>")}).second.empty(),
+                    "custom stop token cannot complete a call");
+            require(decode(reply + "<|im_end|>", required,
+                           {.token_ids = fe.tokenize_text("<|im_end|>"),
+                            .include_model_defaults = false}).second.empty(),
+                    "caller-only stop token cannot complete a call");
+        }
+        auto missing_parameter_end = reply;
+        missing_parameter_end.insert(reply.find("</parameter>"), "<parameter=city>\nSydney\n");
+        for (const auto& malformed : {reply.substr(0, reply.size() - 1), reply + " trailing",
+                                      "Example: " + reply, reply + "\n</tool_", missing_parameter_end,
+                                      reply.substr(first.size())}) {
+            const auto [visible, calls] = decode(malformed + "<|im_end|>", false);
+            require(visible == malformed && calls.empty(), "restore incomplete calls and prose");
+        }
+    }
+
     in_tool.options.tool_jsons.push_back(
         R"({"type":"function","function":{"name":"get_wind","parameters":{"type":"object"}}})");
     for (auto effort : {ReasoningEffort::Low, ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::None}) {

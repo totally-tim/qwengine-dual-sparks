@@ -66,7 +66,7 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 
 [[nodiscard]] ParsedToolCallOutput
 parse_qwen_tool_call_output(const std::string& text, std::size_t max_tool_name_length,
-                            const ToolCallOutputContract& contract);
+                            const ToolCallOutputContract& contract, bool model_eos = false);
 
 // Incrementally publishes bytes that are provably outside a possible terminal Qwen tool-call
 // suffix. At terminal time, valid calls are retained structurally; malformed output is restored
@@ -83,15 +83,16 @@ public:
                           std::size_t max_tool_name_length);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+    [[nodiscard]] Terminal finish(bool model_eos = false);
 
 private:
     std::shared_ptr<const ToolCallOutputContract> contract_;
-    std::string trailing_whitespace_;
+    std::string pending_text_;
     std::string tool_region_;
-    std::size_t marker_prefix_bytes_  = 0;
+    std::string_view marker_prefix_;
     std::size_t max_tool_name_length_ = 0;
     bool saw_tool_marker_             = false;
+    bool published_content_           = false;
     bool finished_                    = false;
 };
 

@@ -110,6 +110,7 @@ struct DecoderState {
     bool in_reasoning              = false;
     bool strip_content_leading     = false;
     bool terminal                  = false;
+    bool model_eos                 = false;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
     std::optional<std::uint32_t> matched_stop_order;
@@ -514,6 +515,9 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
             if (!impl_->policy.publish_stop_token) {
                 impl_->preview_state  = std::move(before_state);
                 impl_->preview_output = std::move(before_output);
+                const auto& eos = impl_->tokenizer->default_stop_token_ids();
+                impl_->preview_state.model_eos = impl_->policy.include_model_defaults &&
+                    std::find(eos.begin(), eos.end(), token) != eos.end();
             }
             terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
             return complete(count, FinishReason::StopToken);
@@ -650,7 +654,7 @@ PublishedOutput OutputSession::commit_preview() {
         }
     }
     if (impl_->state.terminal) {
-        ToolCallOutputDecoder::Terminal terminal = impl_->tool_call_output.finish();
+        auto terminal = impl_->tool_call_output.finish(impl_->state.model_eos);
         impl_->tool_calls                            = std::move(terminal.tool_calls);
         impl_->tool_call_parse                       = terminal.diagnostics;
         if (!terminal.content.empty() && !impl_->require_tool_call) {
