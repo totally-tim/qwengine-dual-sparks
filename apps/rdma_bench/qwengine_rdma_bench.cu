@@ -226,6 +226,64 @@ void verify_allreduce_size(RdmaTransport& transport,
     }
 }
 
+void verify_gr_write(RdmaTransport& transport, cudaStream_t stream) {
+    constexpr int max_rows = 64;
+    constexpr int streams  = 4;
+    constexpr int guard    = 16;
+    constexpr auto values  = max_rows * streams * kHiddenDim + guard;
+    std::vector<float> x(values), expected(values), got(values);
+    std::vector<float> weights(max_rows * streams);
+    std::vector<__nv_bfloat16> local(max_rows * kHiddenDim);
+    for (int i = 0; i < max_rows * streams; ++i) weights[i] = float(i % 7 - 3) * 0.45f;
+    for (std::size_t i = 0; i < values; ++i) x[i] = float(int(i % 2247) - 17) * 0.0053f;
+
+    float *d_x = nullptr, *d_weights = nullptr;
+    __nv_bfloat16* d_local = nullptr;
+    BENCH_CUDA_CHECK(cudaMalloc(&d_x, values * sizeof(float)));
+    BENCH_CUDA_CHECK(cudaMalloc(&d_weights, weights.size() * sizeof(float)));
+    BENCH_CUDA_CHECK(cudaMalloc(&d_local, local.size() * sizeof(__nv_bfloat16)));
+    BENCH_CUDA_CHECK(cudaMemcpy(d_weights, weights.data(), weights.size() * sizeof(float),
+                                cudaMemcpyHostToDevice));
+    const auto h = transport.device_handle();
+    for (int t : {1, 2, 3, 5, 8, 12, 15, 16, 17, max_rows}) {
+        for (bool direct : {true, false}) {
+            const unsigned slot = direct ? 3u : 4u;
+            auto* input = direct ? h.tx_buf_as<__nv_bfloat16>(slot) : d_local;
+            const auto count = t * kHiddenDim;
+            expected = x;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto offset = (t + slot) * kHiddenDim + i;
+                const auto a = __float2bfloat16(rank_value_f32(0, offset) * 0.017f);
+                const auto b = __float2bfloat16(rank_value_f32(1, offset) * 0.023f);
+                local[i] = transport.rank() == 0 ? a : b;
+                const float sum = __bfloat162float(a) + __bfloat162float(b);
+                for (int s = 0; s < streams; ++s) {
+                    const auto row = (i / kHiddenDim) * streams + s;
+                    const auto dst = row * kHiddenDim + i % kHiddenDim;
+                    expected[dst] = std::fma(weights[row], sum, x[dst]);
+                }
+            }
+            BENCH_CUDA_CHECK(cudaMemcpy(input, local.data(), count * sizeof(__nv_bfloat16),
+                                        cudaMemcpyHostToDevice));
+            BENCH_CUDA_CHECK(cudaMemcpy(d_x, x.data(), values * sizeof(float), cudaMemcpyHostToDevice));
+            transport.barrier();
+            launch_tp2_allreduce_gr_write(stream, h, slot, input, d_weights, d_x, t);
+            BENCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+            BENCH_CUDA_CHECK(cudaMemcpy(got.data(), d_x, values * sizeof(float), cudaMemcpyDeviceToHost));
+            if (got != expected) {
+                const auto i = std::mismatch(got.begin(), got.end(), expected.begin()).first - got.begin();
+                std::fprintf(stderr, "[rank %d] GR mismatch (T=%d, direct=%d) at %td: %g vs %g\n",
+                             transport.rank(), t, int(direct), i, got[i], expected[i]);
+                std::exit(1);
+            }
+        }
+    }
+    BENCH_CUDA_CHECK(cudaFree(d_local));
+    BENCH_CUDA_CHECK(cudaFree(d_weights));
+    BENCH_CUDA_CHECK(cudaFree(d_x));
+    transport.barrier();
+}
+
 void verify_exchange_topk(RdmaTransport& transport, cudaStream_t stream) {
     constexpr int kT = 16;
     constexpr int kK = 32;
@@ -499,6 +557,9 @@ int main(int argc, char** argv) {
         if (transport.rank() == 0) {
             std::printf("[qwengine-rdma-bench] TopK exchange (T=16, K=32) verified bit-for-bit.\n");
         }
+
+        verify_gr_write(transport, stream);
+        if (transport.rank() == 0) std::puts("[qwengine-rdma-bench] GR residual updates verified.");
 
         // Allocate device buffers large enough for T = 2048 (8 MiB BF16).
         const std::size_t max_bytes = 2048ULL * kHiddenDim * sizeof(__nv_bfloat16);

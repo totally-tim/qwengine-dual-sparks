@@ -141,9 +141,9 @@ __device__ __forceinline__ void wait_for_trailer(const std::uint64_t* trailer,
 }
 
 template <bool SmallBf16 = false>
-__device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& handle,
-                                                       std::uint32_t slot,
-                                                       std::uint32_t bytes) {
+__device__ __forceinline__ std::uint64_t publish_collective(const DeviceCommHandle& handle,
+                                                            std::uint32_t slot,
+                                                            std::uint32_t bytes) {
     const std::uint64_t seq = (*handle.d_ar_seq) + 1ull;
     *handle.d_ar_seq        = seq;
 
@@ -158,12 +158,20 @@ __device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& h
     cmd->trailer_tag = expected_tag;
 
     // The proxy acquires seq before reading these fields. Small BF16 copy-in
-    // kernels already system-fence each payload writer before the CTA barrier.
+    // kernels fence payload writers before the CTA barrier. Direct producers
+    // finish in the preceding stream node before this publication.
     if constexpr (!SmallBf16) __threadfence_system();
     st_release_sys_u64(&cmd->seq, seq);
+    return expected_tag;
+}
 
-    wait_for_trailer(&handle.d_rx_trailer_a[slot].seq, expected_tag);
-    if (split.use_dual_rail) wait_for_trailer(&handle.d_rx_trailer_b[slot].seq, expected_tag);
+template <bool SmallBf16 = false>
+__device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& handle,
+                                                       std::uint32_t slot,
+                                                       std::uint32_t bytes) {
+    const auto tag = publish_collective<SmallBf16>(handle, slot, bytes);
+    wait_for_trailer(&handle.d_rx_trailer_a[slot].seq, tag);
+    if (trailer_tag_dual_rail(tag)) wait_for_trailer(&handle.d_rx_trailer_b[slot].seq, tag);
 }
 
 __device__ __forceinline__ bool is_16b_aligned(const void* ptr) {
@@ -582,77 +590,64 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
-__device__ __forceinline__ void gr_accum_vec8(const uint4& a, const uint4& b,
-                                              const float* __restrict__ inj,
-                                              float* __restrict__ X, std::size_t vec_idx) {
-    const std::size_t t   = vec_idx >> 8;
-    const std::size_t d8  = (vec_idx & 255u) << 3;
-    const float2 f0       = add_bf16x2_to_f32(a.x, b.x);
-    const float2 f1       = add_bf16x2_to_f32(a.y, b.y);
-    const float2 f2       = add_bf16x2_to_f32(a.z, b.z);
-    const float2 f3       = add_bf16x2_to_f32(a.w, b.w);
-    const float4 inj4     = reinterpret_cast<const float4*>(inj)[t];
-    const float w[4]      = {inj4.x, inj4.y, inj4.z, inj4.w};
+// A lane updates eight features in each residual stream. Keep the local
+// operands in registers while the peer's result is in flight.
+struct GrResidual8 {
+    float4* base;
+    float4 injection;
+    float4 x[kGrStreams][2];
+
+    __device__ __forceinline__ GrResidual8(const float* inj, float* X, std::size_t vec) {
+        const auto token = vec / kGrVecsPerRow;
+        const auto col   = (vec % kGrVecsPerRow) * 8;
+        base = reinterpret_cast<float4*>(X + token * kGrWidth + col);
+        injection = reinterpret_cast<const float4*>(inj)[token];
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        auto* x4      = reinterpret_cast<float4*>(X + (t * 4u + static_cast<std::size_t>(s)) * kGrHidden + d8);
-        float4 cur0   = x4[0];
-        float4 cur1   = x4[1];
-        const float ws = w[s];
-        cur0.x = fmaf(ws, f0.x, cur0.x);
-        cur0.y = fmaf(ws, f0.y, cur0.y);
-        cur0.z = fmaf(ws, f1.x, cur0.z);
-        cur0.w = fmaf(ws, f1.y, cur0.w);
-        cur1.x = fmaf(ws, f2.x, cur1.x);
-        cur1.y = fmaf(ws, f2.y, cur1.y);
-        cur1.z = fmaf(ws, f3.x, cur1.z);
-        cur1.w = fmaf(ws, f3.y, cur1.w);
-        x4[0]  = cur0;
-        x4[1]  = cur1;
+        for (int s = 0; s < kGrStreams; ++s) {
+            x[s][0] = base[s * (kGrHidden / 4)];
+            x[s][1] = base[s * (kGrHidden / 4) + 1];
+        }
     }
+
+    __device__ __forceinline__ void update(uint4 a, uint4 b) const {
+        const float2 f0 = add_bf16x2_to_f32(a.x, b.x);
+        const float2 f1 = add_bf16x2_to_f32(a.y, b.y);
+        const float2 f2 = add_bf16x2_to_f32(a.z, b.z);
+        const float2 f3 = add_bf16x2_to_f32(a.w, b.w);
+        const float w[kGrStreams] = {injection.x, injection.y, injection.z, injection.w};
+#pragma unroll
+        for (int s = 0; s < kGrStreams; ++s) {
+            const float4 u = x[s][0], v = x[s][1];
+            auto* dst = base + s * (kGrHidden / 4);
+            dst[0] = {fmaf(w[s], f0.x, u.x), fmaf(w[s], f0.y, u.y),
+                      fmaf(w[s], f1.x, u.z), fmaf(w[s], f1.y, u.w)};
+            dst[1] = {fmaf(w[s], f2.x, v.x), fmaf(w[s], f2.y, v.y),
+                      fmaf(w[s], f3.x, v.z), fmaf(w[s], f3.y, v.w)};
+        }
+    }
+};
+
+// The producer has already written directly to this slot. A separate
+// publication node fixes d_ar_seq for every block in the consumer grid.
+__global__ void tp2_publish_gr_kernel(DeviceCommHandle handle, std::uint32_t slot,
+                                      std::uint32_t bytes) {
+    (void)publish_collective<true>(handle, slot, bytes);
 }
 
-__global__ __launch_bounds__(kFusedThreads) void tp2_allreduce_gr_write_fused_cta_kernel(
-    DeviceCommHandle handle,
-    std::uint32_t slot,
-    const __nv_bfloat16* __restrict__ partial_in,
-    const float* __restrict__ inj,
-    float* __restrict__ X,
-    std::int32_t T,
-    bool direct_tx) {
-    const int tid              = static_cast<int>(threadIdx.x);
-    const int nthreads         = static_cast<int>(blockDim.x);
-    const std::size_t num_vecs = static_cast<std::size_t>(T) * kGrVecsPerRow;
-    const std::size_t num_elems = static_cast<std::size_t>(T) * kGrHidden;
-
-    auto* tx = handle.tx_buf_as<__nv_bfloat16>(slot);
-    auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
-
-    if (!direct_tx) {
-        if (is_16b_aligned(partial_in)) {
-            const auto* src4 = reinterpret_cast<const uint4*>(partial_in);
-            auto* dst4       = reinterpret_cast<uint4*>(tx);
-            for (std::size_t i = tid; i < num_vecs; i += nthreads) { dst4[i] = src4[i]; }
-        } else {
-            for (std::size_t i = tid; i < num_elems; i += nthreads) { tx[i] = partial_in[i]; }
-        }
-        __threadfence_system();
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        signal_and_wait_device<true>(handle, slot,
-                               static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
+__global__ void tp2_decode_gr_kernel(const uint4* __restrict__ tx, const uint4* __restrict__ rx,
+                                      const float* __restrict__ inj, float* __restrict__ X,
+                                      const std::uint64_t* trailer_a, const std::uint64_t* trailer_b,
+                                      const std::uint64_t* sequence, std::uint32_t bytes) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint4 local = ld_cs_u4(tx + i);
+    const GrResidual8 residual(inj, X, i);
+    if (threadIdx.x == 0) {
+        const auto tag = make_trailer_tag(*sequence, bytes, trailer_b != nullptr);
+        wait_for_trailer(trailer_a, tag);
+        if (trailer_b != nullptr) wait_for_trailer(trailer_b, tag);
     }
     __syncthreads();
-
-    const auto* tx4 = reinterpret_cast<const uint4*>(tx);
-    const auto* rx4 = reinterpret_cast<const uint4*>(rx);
-    for (std::size_t i = tid; i < num_vecs; i += nthreads) {
-        const uint4 a = tx4[i];
-        const uint4 b = ld_cv_u4(rx4 + i);
-        gr_accum_vec8(a, b, inj, X, i);
-    }
+    residual.update(local, ld_cv_u4(rx + i));
 }
 
 __global__ __launch_bounds__(kBulkThreads) void tp2_reduce_gr_write_kernel(
@@ -688,7 +683,7 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_reduce_gr_write_kernel(
     for (std::size_t i = idx; i < num_vecs; i += stride) {
         const uint4 a = ld_cs_u4(tx4 + i);
         const uint4 b = ld_cv_u4(rx4 + i);
-        gr_accum_vec8(a, b, inj, X, i);
+        GrResidual8(inj, X, i).update(a, b);
     }
 }
 
@@ -1273,12 +1268,21 @@ void launch_tp2_allreduce_gr_write(cudaStream_t stream,
 
     const bool direct_tx = (static_cast<const void*>(partial_in) == handle.tx_buf(slot));
 
-    if (bytes <= kFusedSingleCtaMaxBytes) {
-        tp2_allreduce_gr_write_fused_cta_kernel<<<1, kFusedThreads, 0, stream>>>(
-            handle, slot, partial_in, inj, X, T, direct_tx);
+    auto* tx = handle.tx_buf_as<__nv_bfloat16>(slot);
+    auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
+    if (direct_tx && bytes <= kFusedSingleCtaMaxBytes) {
+        constexpr int threads = 64;
+        static_assert(kGrVecsPerRow % threads == 0);
+        const int grid = T * (kGrVecsPerRow / threads);
+        const auto size = static_cast<std::uint32_t>(bytes);
+        const auto split = compute_dual_rail_split(size, handle.dual_rail_threshold_bytes,
+                                                   handle.dual_rail_active != 0u);
+        tp2_publish_gr_kernel<<<1, 1, 0, stream>>>(handle, slot, size);
+        tp2_decode_gr_kernel<<<grid, threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(tx), reinterpret_cast<const uint4*>(rx), inj, X,
+            &handle.d_rx_trailer_a[slot].seq,
+            split.use_dual_rail ? &handle.d_rx_trailer_b[slot].seq : nullptr, handle.d_ar_seq, size);
     } else {
-        auto* tx       = handle.tx_buf_as<__nv_bfloat16>(slot);
-        auto* rx       = handle.rx_buf_as<const __nv_bfloat16>(slot);
         const int grid = bulk_grid_size(static_cast<std::size_t>(T) * kGrVecsPerRow);
         if (!direct_tx) {
             tp2_copy_bf16_to_tx_kernel<<<grid, kBulkThreads, 0, stream>>>(partial_in, tx,

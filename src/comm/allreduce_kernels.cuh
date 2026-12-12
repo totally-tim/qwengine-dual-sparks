@@ -51,8 +51,8 @@ void launch_tp2_exchange_topk(cudaStream_t stream,
 //   y[t, d] = float(tx[t, d]) + float(rx[t, d])
 //   X[(t * 4 + s) * 2048 + d] += inj[t * 4 + s] * y[t, d]   for s in 0..3, d in [0, 2048).
 // Payload is T * 2048 BF16 elements (T * 4096 bytes). Skips TX copy when partial_in == tx_buf(slot).
-// Uses a single-CTA 512-thread fused kernel for T <= 16 (<= 64 KiB) and a 2/3-kernel multi-CTA
-// pipeline for T > 16 (up to T = 4096). 100% CUDA-Graph-native.
+// For direct writes up to 64 KiB the consumer blocks overlap loading X with waiting for
+// the peer. Larger and copied inputs use the bulk path. Both support CUDA graph capture.
 void launch_tp2_allreduce_gr_write(cudaStream_t stream,
                                    const DeviceCommHandle& handle,
                                    std::uint32_t slot,
