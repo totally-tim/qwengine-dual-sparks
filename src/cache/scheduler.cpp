@@ -1113,7 +1113,10 @@ StepPlan Scheduler::build_prefill_step() {
 
     auto is_short_packable = [&](const RunningRequest& req, const ChunkBounds& b) -> bool {
         return !req.has_vision && req.page_vision_hashes.empty() && req.rope_delta == 0 &&
-               b.remaining > 0u && b.remaining <= kPackedShortPrefillMaxTokens && b.is_final;
+               b.remaining > 0u && b.remaining <= kPackedShortPrefillMaxTokens &&
+               (b.is_final || (req.matched_tokens > 0u && config_.short_prefill_threshold > 0 &&
+                                req.prompt_tokens.size() - req.matched_tokens <=
+                                    static_cast<std::size_t>(config_.short_prefill_threshold)));
     };
 
     auto populate_chunk_plan = [&](RunningRequest& req, const ChunkBounds& b,
@@ -1197,12 +1200,9 @@ StepPlan Scheduler::build_prefill_step() {
         return cp;
     };
 
-    // Packed Multi-Request Short Prefill: when >= 2 text-only short prefilling requests are ready
-    // (each remaining <= 512, finishing in one chunk, cumulative tokens <= full_chunk_cap,
-    // max 32 requests), pack all of them into one StepPlan::Kind::PrefillBatch.
-    // Never shrink this cap by mixed_prefill_chunk_size: adaptive chunk shrinking is only for
-    // multi-chunk long prefills; capping short PrefillBatch shatters c=16/24 burst waves into
-    // multiple forward passes and hurts both TTFT and aggregate throughput.
+    // Pack short text prompts and warm tails up to the full batch budget. Warm
+    // tails can stop at a checkpoint and rejoin the batch on the next pass.
+    // The mixed-prefill cap applies to cold scans, not these latency-sensitive rows.
     {
         const std::uint32_t batch_token_cap = full_chunk_cap;
         const auto front_it = running_.find(prefilling_.front());

@@ -123,6 +123,7 @@ struct PackedPrefillRequest {
     kernels::SamplingConfig sampling{};
     uint64_t seed = 0;
     bool enable_dflash = false;
+    bool is_final_chunk = false;
     bool cold_start = false;
     const uint32_t* local_logit_mask = nullptr;
     ResolvedLoopParameters loop{0, 0.0F, true};  // depth == 0 => runtime default
@@ -233,7 +234,7 @@ public:
 
     // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
     // Runs one embed + one set of dense/MoE GEMMs + one set of TP=2 AllReduces across all K seqs,
-    // computes last-token logits + sampled first generated token for all K requests in one shot
+    // samples first tokens only for rows that reached the end of their prompt
     // (invoking `on_first_tokens` as soon as host tokens arrive, before DFlash2 KV materialization),
     // advances device PLE history for every active slot, and materializes DFlash2 context KV.
     void prefill_packed_batch(
@@ -263,6 +264,8 @@ public:
     [[nodiscard]] std::string summary() const;
 
 private:
+    void sample_packed_rows(std::span<const PackedPrefillRequest> reqs,
+                            std::span<const int32_t> final_rows, std::span<int32_t> first_tokens);
     ModelRuntime() = default;  // Own partial CUDA setup through the destructor if initialization throws.
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
                        const PrefillHooks* hooks, const VisionPrefillInput* vision,

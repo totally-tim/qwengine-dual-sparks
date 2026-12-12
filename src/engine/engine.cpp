@@ -1438,7 +1438,7 @@ double Engine::Impl::execute_step_plan(
                                                    /*skip_dflash=*/false, /*skip_ple=*/true);
                 }
                 batch_runner_->reset_slot(pf.active_slot, io::NgramHistory::start(eos_token_), s);
-            reset_slot_lookup(pf.active_slot);
+                reset_slot_lookup(pf.active_slot);
             }
             if (!pf.block_table_delta.empty()) {
                 rt_->state().upload_block_table(pf.active_slot, pf.block_table_delta,
@@ -1456,6 +1456,7 @@ double Engine::Impl::execute_step_plan(
             pr.sampling.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.repetition_prompt, pf.penalty_history, s);
             pr.seed          = pr.sampling.seed;
             pr.enable_dflash = pf.enable_dflash;
+            pr.is_final_chunk = pf.is_final_chunk;
             pr.cold_start    = cold_start;
             if (step_masks != nullptr && i < step_masks->prefill_masks.size() &&
                 !step_masks->prefill_masks[i].empty()) {

@@ -920,7 +920,7 @@ void ModelRuntime::prefill_packed_batch(
     PackedPleHistoryTable ple_hist_tbl{};
     ple_hist_tbl.num_items = K;
     PackedRowGatherTable gather_tbl{};
-    gather_tbl.num_rows = K;
+    std::array<int32_t, kMaxPackedPrefillSeqs> final_rows{};
 
     bool any_dflash = false;
     int32_t offset  = 0;
@@ -938,7 +938,11 @@ void ModelRuntime::prefill_packed_batch(
         const io::NgramHistory next_hist = r.history.advanced(r.tokens.data(), Tk, eos);
         if (r.history_out) *r.history_out = next_hist;
         ple_hist_tbl.items[i]     = PackedPleHistoryItem{r.active_slot, next_hist.prev1, next_hist.prev2};
-        gather_tbl.row_indices[i] = offset + Tk - 1;
+        if (r.is_final_chunk) {
+            final_rows[gather_tbl.num_rows]             = i;
+            gather_tbl.row_indices[gather_tbl.num_rows] = offset + Tk - 1;
+            ++gather_tbl.num_rows;
+        }
 
         PackedPrefillSeq& s = seqs[std::size_t(i)];
         s.active_slot       = r.active_slot;
@@ -996,8 +1000,34 @@ void ModelRuntime::prefill_packed_batch(
     forward_->packed_prefill(pio, stream_);
 
     step_scatter_ple_history(state_->ple_history_dev(), ple_hist_tbl, stream_);
-    step_gather_rows_f32(w.X, gather_tbl, dims::kStreamHidden, w.X_mtp, stream_);
+    if (gather_tbl.num_rows > 0) {
+        step_gather_rows_f32(w.X, gather_tbl, dims::kStreamHidden, w.X_mtp, stream_);
+        sample_packed_rows(reqs, std::span(final_rows).first(gather_tbl.num_rows), first_tokens_out);
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    prefill_near_done_pending_ = false;
+    async_tail_pending_        = false;
+    if (on_first_tokens) {
+        on_first_tokens(first_tokens_out.subspan(0, std::size_t(K)));
+    }
+    if (do_dflash) {
+        forward_->packed_dflash_context_materialize(pio, stream_);
+        if (sync_after_dflash) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+        } else {
+            async_tail_pending_ = true;
+        }
+    }
+}
 
+// A batch can include checkpoint boundaries and prompt ends. Run the head,
+// masks and sampler on the latter, then put the tokens back in request order.
+void ModelRuntime::sample_packed_rows(std::span<const PackedPrefillRequest> reqs,
+                                      std::span<const int32_t> final_rows,
+                                      std::span<int32_t> first_tokens) {
+    Workspace& w = ws();
+    const int32_t K = static_cast<int32_t>(final_rows.size());
     forward_->final_mixer(weights_.mixer(), w.X_mtp, K, w.mix, stream_);
     forward_->lm_head(w.mix, K, w.logits, stream_);
 
@@ -1005,13 +1035,13 @@ void ModelRuntime::prefill_packed_batch(
     int32_t num_masked = 0;
     auto* pmask_stage  = static_cast<uint32_t*>(prefill_mask_stage_->data());
     for (int32_t i = 0; i < K; ++i) {
-        const auto& r             = reqs[std::size_t(i)];
-        const auto& s             = seqs[std::size_t(i)];
+        const auto& r             = reqs[final_rows[i]];
+        const int32_t last        = r.start_pos + static_cast<int32_t>(r.tokens.size()) - 1;
         h_bs.cfgs[i]              = r.sampling;
         if (r.seed != 0) h_bs.cfgs[i].seed = r.seed;
         h_bs.seeds[i]          = h_bs.cfgs[i].seed;
-        h_bs.step_counters[i]  = static_cast<uint64_t>(s.start_pos + s.length - 1);
-        h_bs.last_positions[i] = s.start_pos + s.length - 1;
+        h_bs.step_counters[i]  = static_cast<uint64_t>(last);
+        h_bs.last_positions[i] = last;
         h_bs.tokens_out[i]     = 0;
         if (r.local_logit_mask != nullptr) {
             std::memcpy(pmask_stage + std::size_t(num_masked) * prefill_mask_words_,
@@ -1061,22 +1091,10 @@ void ModelRuntime::prefill_packed_batch(
         }
     }
 
-    CUDA_CHECK(cudaMemcpyAsync(first_tokens_out.data(), d_bs->tokens_out,
+    CUDA_CHECK(cudaMemcpyAsync(h_bs.tokens_out, d_bs->tokens_out,
                                sizeof(int32_t) * std::size_t(K), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    prefill_near_done_pending_ = false;
-    async_tail_pending_        = false;
-    if (on_first_tokens) {
-        on_first_tokens(first_tokens_out.subspan(0, std::size_t(K)));
-    }
-    if (do_dflash) {
-        forward_->packed_dflash_context_materialize(pio, stream_);
-        if (sync_after_dflash) {
-            CUDA_CHECK(cudaStreamSynchronize(stream_));
-        } else {
-            async_tail_pending_ = true;
-        }
-    }
+    for (int32_t i = 0; i < K; ++i) first_tokens[final_rows[i]] = h_bs.tokens_out[i];
 }
 
 std::size_t ModelRuntime::snapshot_bytes() const {

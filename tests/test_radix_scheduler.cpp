@@ -1780,6 +1780,58 @@ void test_9_adaptive_mixed_chunking_and_warm_batch() {
         (void)sched.take_completed();
     }
 
+    // Mixed final and partial warm tails. A checkpoint split must not serialize the entire wave.
+    {
+        const auto prefix = make_tokens(9500, 15936);
+        auto continuation = [&](std::uint32_t seed, std::size_t n) {
+            RequestSpec request;
+            request.prompt_tokens = prefix;
+            const auto tail = make_tokens(seed, n);
+            request.prompt_tokens.insert(request.prompt_tokens.end(), tail.begin(), tail.end());
+            request.max_new_tokens = 1;
+            return request;
+        };
+        for (auto seed : {9700, 9701, 9702}) {
+            sched.submit_request(continuation(seed, 209));
+        }
+        const auto short_id = sched.submit_request(continuation(9703, 74));
+        const int counts[] = {4, 3, 3};
+        const unsigned starts[] = {15936, 16064, 16128};
+        const unsigned lengths[] = {128, 64, 17};
+        for (int i = 0; i < 3; ++i) {
+            const auto plan = sched.next_step();
+            require(plan.kind == StepPlan::Kind::PrefillBatch &&
+                        plan.prefill_batch.size() == static_cast<std::size_t>(counts[i]),
+                    "warm tails must pack at both checkpoint boundaries and the final pass");
+            require(StepPlan::deserialize(plan.serialize()) == plan, "split batch round-trip");
+            require(plan.pre_ops.size() == (i == 0 ? 4u : 0u) &&
+                        plan.post_ops.size() == (i < 2 ? 3u : 0u),
+                    "restore once per row, save only at the two aligned boundaries");
+            std::vector<PrefillChunkResult> results;
+            for (const auto& pf : plan.prefill_batch) {
+                const bool short_tail = pf.request_id == short_id;
+                require(!pf.reset_active_slot && pf.start_pos == starts[i] &&
+                            pf.tokens.size() == (short_tail ? 74u : lengths[i]) &&
+                            pf.is_final_chunk == (short_tail || i == 2),
+                        "each row retains its own token interval and final flag");
+                results.push_back({pf.request_id, pf.is_final_chunk ? std::optional<TokenId>(123)
+                                                                   : std::nullopt});
+            }
+            sched.finish_prefill_batch(results);
+            const auto done = sched.take_completed();
+            require(done.size() == (i == 0 ? 1u : i == 2 ? 3u : 0u),
+                    "only final rows may complete");
+            sched.validate_invariants();
+        }
+        for (auto seed : {9700, 9701, 9702}) {
+            for (unsigned n : {129, 209}) {
+                const auto hit = run_single_request_to_completion(sched, continuation(seed, n));
+                require(hit.matched_prefix_tokens == (n == 129 ? 16064u : 16128u),
+                        "a packed checkpoint must restore the correct branch");
+            }
+        }
+    }
+
     // 9E: Short PrefillBatch waves arriving while decoding_ > 0 must still pack up to full
     // prefill_chunk_size (2048), never shattered by mixed_prefill_chunk_size (384/256).
     {
