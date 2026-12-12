@@ -1945,7 +1945,17 @@ VocabIndex::build(std::shared_ptr<const Tokenizer> tokenizer,
 
         const std::string_view b = tok.bytes;
         idx->sorted_tokens_.push_back(SortedToken{b, id});
+    }
+    std::sort(idx->sorted_tokens_.begin(), idx->sorted_tokens_.end(),
+              [](const SortedToken& a, const SortedToken& b) {
+                  if (a.bytes != b.bytes) return a.bytes < b.bytes;
+                  return a.id < b.id;
+              });
 
+    for (const auto& entry : idx->sorted_tokens_) {
+        const auto id = entry.id;
+        const auto raw_id = static_cast<std::size_t>(id);
+        const auto b = entry.bytes;
         // 1. Leading whitespace & first non-WS classification
         std::size_t first_non_ws = 0;
         while (first_non_ws < b.size() && is_json_ws(static_cast<unsigned char>(b[first_non_ws]))) {
@@ -2061,12 +2071,6 @@ VocabIndex::build(std::shared_ptr<const Tokenizer> tokenizer,
             }
         }
     }
-
-    std::sort(idx->sorted_tokens_.begin(), idx->sorted_tokens_.end(),
-              [](const SortedToken& a, const SortedToken& b) {
-                  if (a.bytes != b.bytes) return a.bytes < b.bytes;
-                  return a.id < b.id;
-              });
 
     return idx;
 }
@@ -2659,33 +2663,29 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
         return fill_token_mask_bruteforce(mask_out, mask_words);
     }
 
-    std::vector<Thread> scratch_cur;
-    std::vector<Thread> scratch_next;
-    scratch_cur.reserve(16);
-    scratch_next.reserve(16);
-    auto test_bytes_fast = [&](std::string_view bytes) -> bool {
-        if (bytes.empty()) return false;
-        scratch_cur.assign(threads_.begin(), threads_.end());
-        for (char ch : bytes) {
-            scratch_next.clear();
-            const auto b = static_cast<unsigned char>(ch);
-            for (const auto& th : scratch_cur) {
-                step_byte_thread(th, b, *schema_, scratch_next);
-            }
-            if (scratch_next.empty()) return false;
-            scratch_cur.swap(scratch_next);
-        }
-        return true;
-    };
-
+    // Vocab buckets are lexicographic. Reuse the parser state up to the
+    // common prefix, including a rejected prefix (an empty frontier).
+    std::vector<std::vector<Thread>> levels;
+    std::string_view previous;
     auto test_span = [&](std::span<const TokenId> span) {
         const auto& tok = vocab_->tokenizer();
         for (TokenId id : span) {
             const auto uid = static_cast<std::size_t>(id);
             if ((mask_out[uid >> 5] & (1u << (uid & 31u))) != 0u) continue;
-            if (test_bytes_fast(tok.decoded_token(id).bytes)) {
-                set_bit(mask_out, uid);
+            const auto bytes = tok.decoded_token(id).bytes;
+            std::size_t n = 0;
+            while (n < bytes.size() && n < previous.size() && bytes[n] == previous[n]) ++n;
+            while (n < bytes.size() && (!n || !levels[n - 1].empty())) {
+                if (levels.size() == n) levels.emplace_back();
+                auto& next = levels[n];
+                next.clear();
+                for (const auto& th : n ? levels[n - 1] : threads_) {
+                    step_byte_thread(th, static_cast<unsigned char>(bytes[n]), *schema_, next);
+                }
+                ++n;
             }
+            previous = bytes.substr(0, n);
+            if (n && !levels[n - 1].empty()) set_bit(mask_out, uid);
         }
     };
 
