@@ -292,6 +292,12 @@ void test_qwen4_frontend_if_present() {
 
     {
         const auto& tok = fe.tokenizer();
+        // Unicode NEXT LINE is whitespace in the Qwen regex. Otherwise punctuation
+        // swallows the apostrophe, and the contraction is no longer its own token.
+        auto spaced = tok.encode("\u0085");
+        const auto contraction = tok.encode("'veItem");
+        spaced.insert(spaced.end(), contraction.begin(), contraction.end());
+        require(tok.encode("\u0085'veItem") == spaced, "NEL before contraction");
         const std::string source = "\n\n<|im_start|>\n\n";
         const std::size_t splits[] = {1, source.size() - 1};
         const text::ByteSpan literal[] = {{3, 5}}; // partial overlap suppresses the marker
