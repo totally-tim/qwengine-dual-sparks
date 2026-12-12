@@ -84,6 +84,13 @@ check_system_tools() {
     echo "Missing a host compiler for CUDA 13.4 (GCC up to 16); the system compiler is newer." >&2
     missing=1
   fi
+  # The server links its transport even when started with a single GPU.
+  if command -v c++ >/dev/null && ! printf '%s\n' '#include <infiniband/verbs.h>' \
+      'int main() { return ibv_get_device_list(nullptr) == nullptr; }' |
+      c++ -x c++ - -libverbs -o /dev/null 2>/dev/null; then
+    echo "The server build needs the libibverbs development headers and library." >&2
+    missing=1
+  fi
   return "$missing"
 }
 
@@ -94,16 +101,16 @@ ensure_system_tools() {
   local answer
   local package_command=() privilege=()
   if command -v apt-get >/dev/null; then
-    package_command=(apt-get install -y build-essential git curl util-linux)
+    package_command=(apt-get install -y build-essential git curl util-linux libibverbs-dev)
   elif command -v dnf >/dev/null; then
-    package_command=(dnf install -y gcc gcc-c++ make git curl util-linux)
+    package_command=(dnf install -y gcc gcc-c++ make git curl util-linux rdma-core-devel)
   elif command -v pacman >/dev/null; then
-    package_command=(pacman -S --needed base-devel git curl util-linux)
+    package_command=(pacman -S --needed base-devel git curl util-linux rdma-core)
     if command -v c++ >/dev/null && ! has_cuda_host_compiler; then
       package_command+=(gcc15)
     fi
   else
-    echo "Install curl, git and a C++ compiler (GCC up to 16), then choose 1 again." >&2
+    echo "Install curl, git, a C++ compiler (GCC up to 16) and libibverbs development files, then choose 1 again." >&2
     return 1
   fi
   if [[ $EUID -ne 0 ]]; then

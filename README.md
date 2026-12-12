@@ -79,6 +79,7 @@ The 1M-token and cache-churn runs below used the earlier commit `5b99340`, befor
 ## Requirements
 
 - Two DGX Sparks connected port to port on both ConnectX-7 rails, with `rdma-core` installed. The RDMA buffers are pinned, so the server needs `LimitMEMLOCK=infinity` under systemd or `ulimit -l unlimited` in a shell.
+- The build machine needs the `libibverbs` headers and link library. On Ubuntu, install `libibverbs-dev`. The server links the transport even for a single GPU.
 - CUDA Toolkit 13.0 or newer with `nvcc` at `/usr/local/cuda/bin/nvcc` (the `spark` presets use that path), and an NVIDIA driver 580 or newer.
 - CMake 3.24 or newer and a C++20 compiler that CUDA accepts (GCC 16 or older).
 
