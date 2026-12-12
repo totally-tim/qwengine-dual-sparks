@@ -605,6 +605,10 @@ class CompiledSchema::NumberRange {
     }
 
 public:
+    static int compare(const OrderedJson& a, const OrderedJson& b, const char* name) {
+        return Bound::parse(a, name, false).compare(Bound::parse(b, name, false));
+    }
+
     explicit NumberRange(const OrderedJson& schema) {
         auto tighten = [&](const char* name, bool lower, bool exclusive) {
             if (!schema.contains(name)) return;
@@ -632,10 +636,6 @@ public:
     }
 
     bool allows(std::string_view text, bool final) const noexcept {
-        if (lower_ && lower_->sign >= 0) {
-            if (text.starts_with('-')) return false;
-            if (!lower_->sign && !lower_->exclusive && !upper_) return true;
-        }
         const Decimal d(text);
         if (!d.used && zero_allowed_) return true;
         const auto& lo = d.sign > 0 ? lower_ : upper_;
@@ -705,6 +705,8 @@ public:
         nodes_[kNodeNull].literals = {"null"};
     }
 
+    void filter_literals(const CompiledSchema& schema, std::vector<CompiledSchema::Node>& nodes) const;
+
     std::uint32_t compile(const OrderedJson& schema) {
         const std::uint32_t root_id = compile_node(schema, 0);
         // Verify no unguarded direct cycle (a node that reaches itself without consuming a token).
@@ -735,6 +737,118 @@ private:
         state[id] = 2;
     }
 
+    // Keep the object layout used by Pydantic/OpenAPI clients while combining
+    // repeated constraints on the same property.
+    void merge_constraints(OrderedJson& out, const OrderedJson& schema, int depth,
+                           std::unordered_set<const OrderedJson*>& seen) {
+        if (seen.contains(&schema)) return;
+        if (depth > 128) throw std::invalid_argument("JSON schema allOf nesting too deep");
+        if (schema.is_boolean() && schema.get<bool>()) return;
+        if (!schema.is_object()) throw std::invalid_argument("invalid allOf branch");
+        if (schema.contains("$ref")) {
+            const auto& ref = schema.at("$ref");
+            const auto* target = ref.is_string()
+                ? resolve_json_pointer(root_, ref.get_ref<const std::string&>()) : nullptr;
+            if (!target) throw std::invalid_argument("JSON schema unresolved $ref inside allOf");
+            merge_constraints(out, *target, depth + 1, seen);
+        }
+        if (schema.contains("allOf")) {
+            const auto& branches = schema.at("allOf");
+            if (!branches.is_array() || branches.empty()) {
+                throw std::invalid_argument("JSON schema 'allOf' must be a non-empty array");
+            }
+            for (const auto& sub : branches) merge_constraints(out, sub, depth + 1, seen);
+        }
+        for (const auto& [key, val] : schema.items()) {
+            if (key == "allOf" || key == "$ref") continue;
+            if (!out.contains(key)) {
+                out[key] = val;
+                continue;
+            }
+            auto& prev = out[key];
+            if (key == "required") {
+                if (!val.is_array() || !prev.is_array())
+                    throw std::invalid_argument("JSON schema required must be an array");
+                for (const auto& k : val) prev.push_back(k);
+            } else if (key == "properties") {
+                if (!val.is_object() || !prev.is_object())
+                    throw std::invalid_argument("JSON schema properties must be an object");
+                for (const auto& [name, prop] : val.items()) {
+                    if (prev.contains(name)) {
+                        prev[name] = combine(prev[name], prop);
+                    } else {
+                        prev[name] = prop;
+                    }
+                }
+            } else if (key == "additionalProperties" || key == "items") {
+                prev = combine(prev, val);
+            } else if (key == "minimum" || key == "exclusiveMinimum" ||
+                       key == "maximum" || key == "exclusiveMaximum") {
+                const auto cmp = CompiledSchema::NumberRange::compare(val, prev, key.c_str());
+                const bool lower = key == "minimum" || key == "exclusiveMinimum";
+                if (lower ? cmp > 0 : cmp < 0) prev = val;
+            } else if (key == "minItems" || key == "minProperties" || key == "minLength") {
+                prev = std::max(parse_nonneg_u32(prev, key.c_str()), parse_nonneg_u32(val, key.c_str()));
+            } else if (key == "maxItems" || key == "maxProperties" || key == "maxLength") {
+                prev = std::min(parse_nonneg_u32(prev, key.c_str()), parse_nonneg_u32(val, key.c_str()));
+            } else if (key == "type" && prev != val) {
+                auto overlap = OrderedJson::array();
+                for (const auto& a : prev) {
+                    for (const auto& b : val) {
+                        if (a == b) overlap.push_back(a);
+                        if ((a == "number" && b == "integer") || (a == "integer" && b == "number"))
+                            overlap.push_back("integer");
+                    }
+                }
+                if (overlap.empty()) throw std::invalid_argument("incompatible allOf types");
+                prev = std::move(overlap);
+            } else if (key == "enum") {
+                if (!val.is_array() || !prev.is_array())
+                    throw std::invalid_argument("JSON schema enum must be an array");
+                std::unordered_set<std::string> keep;
+                for (const auto& x : val) keep.insert(canonical_json_literal(x));
+                OrderedJson common = OrderedJson::array();
+                for (const auto& x : prev) if (keep.contains(canonical_json_literal(x))) common.push_back(x);
+                prev = std::move(common);
+            } else if ((key == "const" || key == "anyOf" || key == "oneOf" || key == "prefixItems") &&
+                       canonical_json_literal(prev) != canonical_json_literal(val)) {
+                throw std::invalid_argument("incompatible allOf constraints on " + key);
+            }
+        }
+        seen.insert(&schema);
+    }
+
+    static OrderedJson combine(const OrderedJson& a, const OrderedJson& b) {
+        if (a.is_boolean()) return a.get<bool>() ? b : a;
+        if (b.is_boolean()) return b.get<bool>() ? a : b;
+        return OrderedJson{{"allOf", OrderedJson::array({a, b})}};
+    }
+
+    static bool is_constraint(std::string_view key) {
+        return key == "type" || key == "enum" || key == "const" || key == "anyOf" ||
+               key == "oneOf" || key == "minimum" || key == "maximum" || key == "exclusiveMinimum" ||
+               key == "exclusiveMaximum" || key == "minLength" || key == "maxLength" ||
+               key == "properties" || key == "required" || key == "additionalProperties" ||
+               key == "minProperties" || key == "maxProperties" || key == "items" ||
+               key == "prefixItems" || key == "minItems" || key == "maxItems";
+    }
+
+    std::uint32_t literal_constraint(const OrderedJson& schema, int depth) {
+        OrderedJson rest = OrderedJson::object();
+        for (const auto& [key, val] : schema.items()) {
+            if (key != "enum" && key != "const" && key != "type" && is_constraint(key)) rest[key] = val;
+        }
+        if (rest.empty()) return kNodeAnyJson;
+        // A bound only affects values of its own type. An untyped enum can
+        // still contain other JSON kinds, even if a numeric minimum is set.
+        if (schema.contains("type")) {
+            rest["type"] = schema.at("type");
+        } else {
+            rest["type"] = {"number", "string", "array", "object", "boolean", "null"};
+        }
+        return compile_node(rest, depth + 1);
+    }
+
     std::uint32_t compile_node(const OrderedJson& schema, int depth) {
         if (depth > 128) {
             throw std::invalid_argument("JSON schema exceeds maximum compilation nesting depth");
@@ -745,6 +859,17 @@ private:
         }
         if (!schema.is_object()) {
             throw std::invalid_argument("JSON schema must be an object or boolean");
+        }
+
+        bool merge = schema.contains("allOf");
+        if (schema.contains("$ref")) {
+            for (const auto& entry : schema.items()) merge |= is_constraint(entry.key());
+        }
+        if (merge) {
+            OrderedJson merged = OrderedJson::object();
+            std::unordered_set<const OrderedJson*> seen;
+            merge_constraints(merged, schema, depth, seen);
+            return compile_node(merged, depth + 1);
         }
 
         // Handle $ref
@@ -779,74 +904,12 @@ private:
                 throw std::invalid_argument("JSON schema has unguarded direct $ref cycle: " + ref);
             }
             nodes_[slot] = nodes_[compiled];
+            if (nodes_[slot].kind == CompiledSchema::NodeKind::LiteralSet) {
+                if (const auto it = literal_checks_.find(compiled); it != literal_checks_.end()) {
+                    literal_checks_.emplace(slot, it->second);
+                }
+            }
             return slot;
-        }
-
-        // Handle allOf
-        if (schema.contains("allOf")) {
-            const auto& arr = schema.at("allOf");
-            if (!arr.is_array() || arr.empty()) {
-                throw std::invalid_argument("JSON schema 'allOf' must be a non-empty array");
-            }
-            if (arr.size() == 1 && !schema.contains("properties") && !schema.contains("type")) {
-                return compile_node(arr[0], depth + 1);
-            }
-            // Merge object schemas in allOf (common in Pydantic/OpenAPI models).
-            OrderedJson merged = OrderedJson::object();
-            merged["type"]     = "object";
-            OrderedJson props  = OrderedJson::object();
-            OrderedJson req    = OrderedJson::array();
-            std::unordered_set<std::string> req_set;
-            bool has_add_false = false;
-            for (const auto& sub_raw : arr) {
-                const OrderedJson* sub = &sub_raw;
-                if (sub->is_object() && sub->contains("$ref") && sub->at("$ref").is_string()) {
-                    const OrderedJson* resolved =
-                        resolve_json_pointer(root_, sub->at("$ref").get<std::string>());
-                    if (!resolved) {
-                        throw std::invalid_argument("JSON schema unresolved $ref inside allOf");
-                    }
-                    sub = resolved;
-                }
-                if (!sub->is_object()) {
-                    throw std::invalid_argument("JSON schema allOf entries must be objects");
-                }
-                if (sub->contains("properties") && sub->at("properties").is_object()) {
-                    for (const auto& [k, v] : sub->at("properties").items()) props[k] = v;
-                }
-                if (sub->contains("required") && sub->at("required").is_array()) {
-                    for (const auto& r : sub->at("required")) {
-                        if (!r.is_string()) {
-                            throw std::invalid_argument("JSON schema required items must be strings");
-                        }
-                        if (req_set.insert(r.get<std::string>()).second) req.push_back(r);
-                    }
-                }
-                if (sub->contains("additionalProperties") &&
-                    sub->at("additionalProperties").is_boolean() &&
-                    !sub->at("additionalProperties").get<bool>()) {
-                    has_add_false = true;
-                }
-            }
-            if (schema.contains("properties") && schema.at("properties").is_object()) {
-                for (const auto& [k, v] : schema.at("properties").items()) props[k] = v;
-            }
-            if (schema.contains("required") && schema.at("required").is_array()) {
-                for (const auto& r : schema.at("required")) {
-                    if (!r.is_string()) {
-                        throw std::invalid_argument("JSON schema required items must be strings");
-                    }
-                    if (req_set.insert(r.get<std::string>()).second) req.push_back(r);
-                }
-            }
-            merged["properties"] = std::move(props);
-            if (!req.empty()) merged["required"] = std::move(req);
-            if (schema.contains("additionalProperties")) {
-                merged["additionalProperties"] = schema.at("additionalProperties");
-            } else if (has_add_false) {
-                merged["additionalProperties"] = false;
-            }
-            return compile_object(merged, depth + 1);
         }
 
         // Validate optional declared type list up front so const/enum/branches check against it.
@@ -891,38 +954,32 @@ private:
             return false;
         };
 
-        // Handle const
-        if (schema.contains("const")) {
-            const auto& val = schema.at("const");
-            if (!matches_any_declared_type(val)) {
-                throw std::invalid_argument("JSON schema 'const' value conflicts with declared 'type'");
-            }
-            const std::uint32_t id = alloc_node();
-            nodes_[id].kind        = CompiledSchema::NodeKind::LiteralSet;
-            nodes_[id].literals    = {canonical_json_literal(val)};
-            return id;
-        }
-
-        // Handle enum
-        if (schema.contains("enum")) {
-            const auto& arr = schema.at("enum");
-            if (!arr.is_array() || arr.empty()) {
-                throw std::invalid_argument("JSON schema 'enum' must be a non-empty array");
-            }
+        if (schema.contains("const") || schema.contains("enum")) {
+            const auto constraint = literal_constraint(schema, depth);
+            const auto fixed = schema.find("const");
             std::vector<std::string> lits;
-            lits.reserve(arr.size());
-            for (const auto& item : arr) {
-                if (!matches_any_declared_type(item)) continue;
-                lits.push_back(canonical_json_literal(item));
+            if (schema.contains("enum")) {
+                const auto& arr = schema.at("enum");
+                if (!arr.is_array() || arr.empty()) {
+                    throw std::invalid_argument("JSON schema 'enum' must be a non-empty array");
+                }
+                lits.reserve(arr.size());
+                const auto target = fixed == schema.end() ? std::string{} : canonical_json_literal(*fixed);
+                for (const auto& item : arr) {
+                    if (!matches_any_declared_type(item)) continue;
+                    auto text = canonical_json_literal(item);
+                    if (fixed == schema.end() || text == target) lits.push_back(std::move(text));
+                }
+                std::sort(lits.begin(), lits.end());
+                lits.erase(std::unique(lits.begin(), lits.end()), lits.end());
+            } else if (matches_any_declared_type(*fixed)) {
+                lits.push_back(canonical_json_literal(*fixed));
             }
-            if (lits.empty()) {
-                throw std::invalid_argument("JSON schema 'enum' has no values matching declared 'type'");
-            }
-            std::sort(lits.begin(), lits.end());
-            lits.erase(std::unique(lits.begin(), lits.end()), lits.end());
-            const std::uint32_t id = alloc_node();
-            nodes_[id].kind        = CompiledSchema::NodeKind::LiteralSet;
-            nodes_[id].literals    = std::move(lits);
+            if (lits.empty()) throw std::invalid_argument("JSON schema has no compatible literals");
+            const auto id = alloc_node();
+            nodes_[id].kind     = CompiledSchema::NodeKind::LiteralSet;
+            nodes_[id].literals = std::move(lits);
+            if (constraint != kNodeAnyJson) literal_checks_.emplace(id, constraint);
             return id;
         }
 
@@ -1212,6 +1269,7 @@ private:
         return id;
     }
 
+    std::unordered_map<std::uint32_t, std::uint32_t> literal_checks_;
     const OrderedJson& root_;
     std::vector<CompiledSchema::Node> nodes_;
     std::unordered_map<std::string, std::uint32_t> ref_ids_;
@@ -1965,6 +2023,62 @@ void collect_expected_starts(std::uint32_t node_id, const CompiledSchema& schema
     }
 }
 
+Thread start_value(std::uint32_t id) {
+    Thread init;
+    Frame root{};
+    root.kind = Frame::Kind::RootDone;
+    init.stack.push_back(root);
+    Frame top{};
+    top.kind      = Frame::Kind::ExpectValue;
+    top.schema_id = id;
+    init.stack.push_back(top);
+    return init;
+}
+
+bool step_bytes(std::vector<Thread>& threads, std::string_view bytes, const CompiledSchema& schema) {
+    if (bytes.empty()) return !threads.empty();
+    std::vector<Thread> cur = std::move(threads);
+    std::vector<Thread> next;
+    next.reserve(cur.size() * 2 + 4);
+    for (char ch : bytes) {
+        next.clear();
+        const auto b = static_cast<unsigned char>(ch);
+        for (const auto& th : cur) {
+            step_byte_thread(th, b, schema, next);
+        }
+        if (next.empty()) return false;
+        cur.swap(next);
+    }
+    threads = std::move(cur);
+    return true;
+}
+
+void SchemaCompiler::filter_literals(const CompiledSchema& schema,
+                                     std::vector<CompiledSchema::Node>& nodes) const {
+    // Use the same byte transitions as generation, including nested containers.
+    // A reference can point to another constrained set. Repeat until no sets shrink.
+    bool changed;
+    do {
+        changed = false;
+        for (auto [id, filter] : literal_checks_) {
+            auto& literals = nodes[id].literals;
+            std::vector<std::string> keep;
+            for (const auto& text : literals) {
+                std::vector<Thread> threads{start_value(filter)};
+                if (step_bytes(threads, text, schema) &&
+                    std::any_of(threads.begin(), threads.end(), [&](const Thread& th) {
+                        return thread_can_accept_eos(th, schema);
+                    })) keep.push_back(text);
+            }
+            if (keep.empty()) throw std::invalid_argument("No literal satisfies the JSON schema");
+            if (keep.size() != literals.size()) {
+                literals = std::move(keep);
+                changed = true;
+            }
+        }
+    } while (changed);
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------------------------
@@ -2175,6 +2289,7 @@ std::shared_ptr<const CompiledSchema> CompiledSchema::from_json_schema(std::stri
     auto cs      = std::make_shared<CompiledSchema>();
     cs->root_id_ = compiler.compile(parsed);
     cs->nodes_   = compiler.take_nodes();
+    compiler.filter_literals(*cs, cs->nodes_);
     return cs;
 }
 
@@ -2212,15 +2327,7 @@ StructuredOutputMatcher::StructuredOutputMatcher(std::shared_ptr<const VocabInde
 
 void StructuredOutputMatcher::init_active() {
     threads_.clear();
-    Thread init;
-    Frame root{};
-    root.kind = Frame::Kind::RootDone;
-    init.stack.push_back(root);
-    Frame top{};
-    top.kind      = Frame::Kind::ExpectValue;
-    top.schema_id = schema_->root_id();
-    init.stack.push_back(top);
-    threads_.push_back(std::move(init));
+    threads_.push_back(start_value(schema_->root_id()));
 }
 
 bool StructuredOutputMatcher::is_accepting() const noexcept {
@@ -2239,25 +2346,6 @@ bool StructuredOutputMatcher::is_root_done() const noexcept {
             return false;
         }
     }
-    return true;
-}
-
-bool StructuredOutputMatcher::step_bytes(std::vector<Thread>& threads,
-                                         std::string_view bytes) const {
-    if (bytes.empty()) return !threads.empty();
-    std::vector<Thread> cur = std::move(threads);
-    std::vector<Thread> next;
-    next.reserve(cur.size() * 2 + 4);
-    for (char ch : bytes) {
-        next.clear();
-        const auto b = static_cast<unsigned char>(ch);
-        for (const auto& th : cur) {
-            step_byte_thread(th, b, *schema_, next);
-        }
-        if (next.empty()) return false;
-        cur.swap(next);
-    }
-    threads = std::move(cur);
     return true;
 }
 
@@ -2317,7 +2405,7 @@ bool StructuredOutputMatcher::advance_token(TokenId token_id) {
 
 bool StructuredOutputMatcher::advance_answer(std::string_view bytes) {
     std::vector<Thread> next_threads = threads_;
-    if (!step_bytes(next_threads, bytes)) return false;
+    if (!step_bytes(next_threads, bytes, *schema_)) return false;
 
     // Mark any thread now at [RootDone] as finished_prev_token so next step forces EOS.
     for (auto& th : next_threads) {
@@ -2334,7 +2422,7 @@ bool StructuredOutputMatcher::test_token_on_threads(TokenId /*id*/, std::string_
     if (is_eos) return is_accepting();
     if (bytes.empty()) return false;
     std::vector<Thread> scratch = threads_;
-    return step_bytes(scratch, bytes);
+    return step_bytes(scratch, bytes, *schema_);
 }
 
 bool StructuredOutputMatcher::is_token_allowed(TokenId token_id) const {

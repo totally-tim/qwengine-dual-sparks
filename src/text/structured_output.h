@@ -382,7 +382,6 @@ public:
 private:
     void init_active();
     [[nodiscard]] bool advance_answer(std::string_view bytes);
-    [[nodiscard]] bool step_bytes(std::vector<Thread>& threads, std::string_view bytes) const;
     [[nodiscard]] bool test_token_on_threads(TokenId id, std::string_view bytes, bool is_eos) const;
     std::string_view add_literal_candidates(std::string_view remaining,
                                             std::vector<TokenId>& out) const;

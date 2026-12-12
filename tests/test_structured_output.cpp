@@ -236,6 +236,48 @@ bool accepts_json_text(const std::shared_ptr<const text::VocabIndex>& vocab,
            m.phase() == text::StructuredOutputMatcher::Phase::Finished;
 }
 
+void test_constraint_intersections(const std::shared_ptr<const text::VocabIndex>& vocab) {
+    auto check = [&](std::string_view schema, std::string_view yes, std::string_view no) {
+        auto s = text::CompiledSchema::from_json_schema(schema);
+        require(accepts_json_text(vocab, s, yes), "intersection lost " + std::string(yes));
+        require(!accepts_json_text(vocab, s, no), "intersection admitted " + std::string(no));
+    };
+    check(R"({"allOf":[{"type":"number"}],"exclusiveMinimum":0})", "0.5", "0");
+    check(R"({"type":"number","allOf":[{"minimum":1}]})", "1", "{}");
+    check(R"({"type":"object","allOf":[{"minProperties":1}]})", R"({"x":1})", "{}");
+    check(R"({"allOf":[{"properties":{"x":{"minimum":1}}},{"properties":{"x":{"maximum":2}}}]})",
+          R"({"x":1})", R"({"x":0})");
+    check(R"({"allOf":[{"properties":{"x":{"maximum":2}}},{"properties":{"x":{"minimum":1}}}]})",
+          R"({"x":1})", R"({"x":3})");
+    check(R"({"allOf":[{"minimum":9007199254740993},{"minimum":9007199254740992}]})",
+          "9007199254740993", "9007199254740992");
+    check(R"({"type":"array","enum":[[0],[1]],"items":{"type":"number","minimum":1}})", "[1]", "[0]");
+    check(R"({"type":"object","enum":[{"x":0},{"x":1}],"properties":{"x":{"minimum":1}}})",
+          R"({"x":1})", R"({"x":0})");
+    check(R"({"allOf":[{"type":["number","string"]},{"type":"integer"}]})", "2", "1.5");
+    check(R"({"$defs":{"n":{"type":"number"}},"$ref":"#/$defs/n","minimum":1})", "1", "0");
+    check(R"({"enum":[1,2],"const":1})", "1", "2");
+    check(R"({"enum":["ok",0,1],"minimum":1})", R"("ok")", "0");
+    check(R"({"$defs":{"n":{"type":"number","minimum":1,"enum":[0,1]}},"items":{"$ref":"#/$defs/n"}})",
+          "[1,1]", "[0]");
+    check(R"({"allOf":[{"type":"number"},{"type":"integer"}],"minimum":0})", "-0", "1.5");
+    check(R"({"type":"number","minimum":0})", "-0.00e+1", "-0.01");
+
+    for (const auto* schema : {
+        R"({"enum":[1],"minimum":2})",
+        R"({"const":{"x":0},"properties":{"x":{"minimum":1}}})",
+        R"({"allOf":[{"minimum":2},{"maximum":1}]})",
+        R"({"enum":[1,2],"const":3})",
+    }) {
+        try {
+            (void)text::CompiledSchema::from_json_schema(schema);
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        throw std::runtime_error(std::string("unsatisfiable schema accepted: ") + schema);
+    }
+}
+
 void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
     // 1. json_object
     {
@@ -1616,6 +1658,7 @@ int main() {
     auto tok   = make_synthetic_tokenizer();
     auto vocab = text::VocabIndex::build(tok, tok->default_stop_token_ids());
     test_22_schemas(vocab);
+    test_constraint_intersections(vocab);
     test_literal_prefix_masks(vocab);
     test_masked_verification(vocab);
     test_thinking_and_fast_forward(vocab);
