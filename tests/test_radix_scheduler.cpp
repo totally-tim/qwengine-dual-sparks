@@ -1634,6 +1634,64 @@ void test_split_under_pressure() {
     }
 }
 
+void test_serial_branch_boundary() {
+    KvBlockAllocator kv(256);
+    ActiveSlotPool active(1);
+    GdnCheckpointPool gdn(16);
+    DFlashTipCache tips(4);
+    RadixTree tree(kv, gdn, &tips, 2048);
+    SchedulerConfig cfg;
+    cfg.max_running = 1;
+    cfg.prefill_chunk_size = cfg.checkpoint_interval = 2048;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    RequestSpec r;
+    r.prompt_tokens = make_tokens(644, 3904);
+    r.max_new_tokens = 1;
+    const auto run = [&] { return run_single_request_to_completion(sched, r).matched_prefix_tokens; };
+    require(run() == 0, "first request is cold");
+    // All three requests diverge inside a previously compressed edge. Only
+    // a completed replay through page 47 can supply its recurrent checkpoint.
+    ++r.prompt_tokens[3033];
+    require(run() == 2048, "common pages alone do not count as a cache hit");
+    ++r.prompt_tokens[3033];
+    require(run() == 3008, "reuse the last complete page of a previously seen branch");
+    r.prompt_tokens.push_back(4);
+    r.prompt_tokens[3670] += 1;
+    const auto id = sched.submit_request(r);
+    const auto branch = sched.next_step();
+    require(branch.kind == StepPlan::Kind::PrefillChunk &&
+                branch.prefill.request_id == id && branch.prefill.start_pos == 3008 &&
+                branch.prefill.tokens.size() == 640,
+            "pick a near-end branch before the guessed penultimate page");
+    sched.finish_prefill_chunk(PrefillChunkResult{.request_id = id});
+    const auto tail = sched.next_step();
+    require(tail.kind == StepPlan::Kind::PrefillChunk && tail.prefill.start_pos == 3648 &&
+                tail.prefill.tokens.size() == 256 && !tail.prefill.is_final_chunk,
+            "do not add a separate penultimate split for an observed nearby branch");
+    sched.finish_prefill_chunk(PrefillChunkResult{.request_id = id});
+    const auto last = sched.next_step();
+    require(last.kind == StepPlan::Kind::PrefillChunk && last.prefill.start_pos == 3904 &&
+                last.prefill.tokens.size() == 1 && last.prefill.is_final_chunk,
+            "keep the aligned final checkpoint for appends");
+    sched.finish_prefill_chunk(PrefillChunkResult{.request_id = id, .first_generated_token = 11});
+    require(sched.take_completed().size() == 1, "branch reaches completion");
+    ++r.prompt_tokens[3670];
+    require(run() == 3648, "branch checkpoint is usable on a later serial turn");
+    require(run() == 3904, "aligned end is reusable");
+    r.prompt_tokens.pop_back();
+    ++r.prompt_tokens[3007];
+    require(run() == 2048, "a one-token change before the new boundary invalidates it");
+    ++r.prompt_tokens[3700];
+    require(run() == 2944, "branch from a different predecessor");
+    require(run() == 3840, "retain the penultimate checkpoint on exactly aligned replays");
+    r.allow_prefix_reuse = false;
+    require(run() == 0, "an opt-out bypasses serial checkpoints");
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+            "release serial checkpoints");
+}
+
 void test_shared_branch_boundary() {
     KvBlockAllocator kv(1024);
     ActiveSlotPool active(8);
@@ -2493,6 +2551,7 @@ int main() {
     test_8_packed_short_prefill_batch();
     test_bounded_short_prefill();
     test_split_under_pressure();
+    test_serial_branch_boundary();
     test_shared_branch_boundary();
     test_concurrent_split_prefix();
     test_concurrent_prefix_reuse();

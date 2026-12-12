@@ -814,6 +814,7 @@ void Scheduler::admit_waiting() {
         req.resumed_from_preemption = pending.resumed_from_preemption;
         req.initial_matched_tokens = pending.initial_matched_tokens;
         req.short_at_admission = is_short;
+        req.common_tokens = match.common_tokens;
         req.block_table = std::move(match.matched_kv_pages);
         req.start_at(match.locked_node_id, match.matched_tokens, match.gdn_ckpt_slot);
         req.needs_full_block_table_sync = true;
@@ -1049,12 +1050,12 @@ bool Scheduler::ensure_kv_pages_for_request(RunningRequest& requester, std::size
 // for each request and avoid an extra save for short or fully shared work.
 std::uint32_t Scheduler::shared_prefill_end(const RunningRequest& owner, std::uint32_t end) const {
     const auto start = owner.committed_tokens;
-    if (prefilling_.size() < 2 || owner.has_vision || owner.rope_delta != 0 ||
+    if (owner.has_vision || owner.rope_delta != 0 ||
         end - start <= kPackedShortPrefillMaxTokens) {
         return end;
     }
     constexpr auto page = static_cast<std::uint32_t>(kPageSize);
-    auto shared = start;
+    auto shared = owner.common_tokens < end ? std::max(start, owner.common_tokens) : start;
     for (auto id : prefilling_) {
         const auto& dst = running_.at(id);
         if (id == owner.request_id || !dst.can_follow(owner, owner.locked_node_id) ||
@@ -1120,6 +1121,16 @@ StepPlan Scheduler::build_prefill_step() {
              (b.aligned_prompt_end - static_cast<std::uint32_t>(kPageSize)) > req.matched_tokens)
                 ? (b.aligned_prompt_end - static_cast<std::uint32_t>(kPageSize))
                 : 0u;
+
+        // A known divergence near the end is a better second checkpoint
+        // than the guessed penultimate page. Keep the aligned end for appends.
+        // An exactly aligned prompt needs its penultimate page for replays.
+        if (b.aligned_prompt_end < prompt_len && !req.has_vision && req.rope_delta == 0 &&
+            req.common_tokens < b.pre_prompt_end_ckpt &&
+            req.common_tokens >= req.matched_tokens + kPackedShortPrefillMaxTokens &&
+            b.aligned_prompt_end - req.common_tokens <= kPackedShortPrefillMaxTokens) {
+            b.pre_prompt_end_ckpt = req.common_tokens;
+        }
 
         b.chunk_len = std::min<std::uint32_t>(b.remaining, chunk_cap);
         const std::uint32_t next_ckpt_boundary = ((b.start_pos / interval) + 1u) * interval;

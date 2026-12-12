@@ -81,6 +81,9 @@ struct RadixNode {
 };
 
 struct MatchResult {
+    // All matching pages, including those past the last restorable checkpoint.
+    // Only matched_tokens and matched_kv_pages are a cache hit.
+    std::uint32_t common_tokens = 0;
     std::uint32_t matched_tokens = 0;
     std::vector<std::int32_t> matched_kv_pages;
     std::int32_t gdn_ckpt_slot = -1;

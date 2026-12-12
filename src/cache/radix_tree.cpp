@@ -339,27 +339,20 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
         RadixNode* child = get_node_mut(it->second, "match_prefix");
         const std::size_t child_pages = child->num_pages();
         const std::size_t remaining = matchable_pages - page_off;
-        if (remaining < child_pages) {
-            // Cannot reach the end of this compressed edge, where its checkpoint resides.
-            break;
-        }
-
-        // Page 0 matched via unordered_map lookup with exact PageKey equality; verify pages 1..N-1.
-        bool full_edge_match = true;
-        for (std::size_t p = 1; p < child_pages; ++p) {
-            const PageKey expected = make_node_page_key(*child, p);
+        // A compressed edge can branch before its checkpoint. Learn where
+        // the next prefill should save state without granting access to the
+        // partial edge. Page zero already matched via exact PageKey equality.
+        std::size_t common = 1;
+        for (; common < std::min(remaining, child_pages); ++common) {
+            const PageKey expected = make_node_page_key(*child, common);
             const PageKey actual = PageKey::make(
-                prompt_tokens.subspan((page_off + p) * static_cast<std::size_t>(kPageSize),
+                prompt_tokens.subspan((page_off + common) * static_cast<std::size_t>(kPageSize),
                                       static_cast<std::size_t>(kPageSize)),
-                vision_hash_at(page_vision_hashes, page_off + p), loop_key);
-            if (!(expected == actual)) {
-                full_edge_match = false;
-                break;
-            }
+                vision_hash_at(page_vision_hashes, page_off + common), loop_key);
+            if (!(expected == actual)) break;
         }
-        if (!full_edge_match) {
-            break;
-        }
+        page_off += common;
+        if (common < child_pages) break;
 
         matched_nodes.push_back(child);
         if (child->gdn_ckpt_slot >= 0) {
@@ -367,17 +360,15 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
             best_ckpt_index = matched_nodes.size();
         }
         cur = child;
-        page_off += child_pages;
     }
 
-    if (best_ckpt_node == nullptr) {
-        return MatchResult{};
-    }
+    MatchResult result;
+    result.common_tokens = static_cast<std::uint32_t>(page_off * kPageSize);
+    if (best_ckpt_node == nullptr) return result;
 
     matched_nodes.resize(best_ckpt_index);
     const std::uint64_t now = ++access_clock_;
 
-    MatchResult result;
     result.matched_tokens = best_ckpt_node->depth_tokens;
     result.gdn_ckpt_slot = best_ckpt_node->gdn_ckpt_slot;
     result.locked_node_id = best_ckpt_node->id;

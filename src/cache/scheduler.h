@@ -302,6 +302,7 @@ private:
         std::uint32_t pos = 0;
         std::uint32_t committed_tokens = 0;
         std::uint32_t last_ckpt_pos = 0;
+        std::uint32_t common_tokens = 0;
         TokenId last_token = 0;
 
         // Physical KV block table: matched pages (pinned by locked_node_id) + allocated_pages.
