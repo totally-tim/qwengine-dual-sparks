@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Exercise real TP=2 generation on a fresh isolated server. No tools are executed."""
 import argparse
+import base64
 import concurrent.futures
 import json
 import math
 import random
+import struct
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 
-from bench_tp2 import check_usage, require, server_info
+from bench_tp2 import check_usage, inventory_row, require, server_info
 
 
 def parse_object(raw):
@@ -54,6 +57,66 @@ def chat(args, prompt, effort="off", limit=1024, **options):
                                   prompt=size, tokens=generated, cached=cached,
                                   thinking=thinking,
                                   timings=res["timings"])
+
+
+COLORS = dict(red=(230, 20, 20), green=(20, 200, 20), blue=(20, 60, 230), yellow=(240, 220, 20))
+QUADRANTS = ("top_left", "top_right", "bottom_left", "bottom_right")
+
+
+def color_grid(size, colors):
+    """Make a square RGB PNG in memory. A 2048px side gives 4096 vision tokens."""
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    half = size // 2
+    raw = b"".join((b"\0" + bytes(COLORS[colors[i]]) * half +
+                    bytes(COLORS[colors[i + 1]]) * half) * half for i in (0, 2))
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) +
+           chunk(b"IEND", b""))
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+def verify_grid(content, stats, colors, image_tokens, repeat):
+    require(stats["finish"] == "stop" and not stats["thinking"], "incomplete vision answer")
+    require(stats["prompt"] >= image_tokens, "missing vision tokens")
+    cached = stats["cached"]
+    require(0 <= cached < stats["prompt"] and cached % 64 == 0, "invalid vision page count")
+    if repeat:
+        require(cached >= image_tokens, "incomplete vision prefix reuse")
+    else:
+        require(cached <= stats["prompt"] - image_tokens, "unexpectedly warm image")
+    require(parse_object(content) == dict(zip(QUADRANTS, colors)), "wrong quadrant colors")
+
+
+def vision(args, pool):
+    schema = dict(type="object", required=list(QUADRANTS), additionalProperties=False,
+                  properties={k: dict(type="string", enum=list(COLORS)) for k in QUADRANTS})
+    fmt = dict(type="json_schema", json_schema=dict(name="quadrants", strict=True, schema=schema))
+    query = ("Identify the color of each quadrant in the last image. Answer in JSON with the keys "
+             "top_left, top_right, bottom_left, bottom_right. Each color is red, green, yellow or blue.")
+    orders = list(COLORS)
+    fixtures = []
+    for i, size in enumerate((1024, 1024, 1472, 2048)):
+        colors = orders[i:] + orders[:i]
+        prompt = [dict(type="text", text=query)]
+        # With 2048-token chunks the first image continues into the second image's chunk.
+        previous = 1472 if i == 3 else 0
+        if previous:
+            prompt.append(dict(type="image_url", image_url=dict(url=color_grid(previous, orders))))
+        prompt.append(dict(type="image_url", image_url=dict(url=color_grid(size, colors))))
+        fixtures.append((prompt, colors, (size // 32) ** 2 + (previous // 32) ** 2))
+
+    def ask(index, repeat):
+        prompt, colors, image_tokens = fixtures[index]
+        msg, stats = chat(args, prompt, limit=96, response_format=fmt)
+        verify_grid(msg["content"], stats, colors, image_tokens, repeat)
+        return dict(case="vision", index=index, repeat=repeat, image_tokens=image_tokens, **stats)
+
+    for repeat in (False, True):
+        futures = [pool.submit(ask, i, repeat) for i in range(len(fixtures))]
+        for result in futures:
+            yield result.result()
 
 
 def city_tool(topic):
@@ -163,9 +226,7 @@ def warehouse(args, target, trial, *, scan=False):
 
     def prompt(n):
         while len(rows) < n:
-            rows.append(f"Log {len(rows)} on {rng.choice(['Monday', 'Friday', 'Sunday'])} at "
-                        f"{rng.randrange(10, 24)} recorded {rng.randrange(100, 999)} inventory items "
-                        f"in sector {rng.choice('AXHT')} with {rng.randrange(11, 99)} crates checked.\n")
+            rows.append(inventory_row(rng, len(rows)))
         data = rows[:n]
         if scan:
             return (f"Run {target}-{trial}. Read the inventory log.\n"
@@ -245,6 +306,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True, help="HTTP origin without /v1")
     parser.add_argument("--model", required=True)
+    parser.add_argument("--vision", action="store_true", help="check cold and repeated image prompts")
     parser.add_argument("--long", action="store_true", help="include cold and warm 32K through 1M")
     parser.add_argument("--churn", action="store_true", help="scan over a full KV pool, then verify eight hot sessions")
     args = parser.parse_args()
@@ -266,6 +328,9 @@ def main():
                 row = task.result()
                 if not row["correct"]:
                     failures.append((row["case"], row["index"]))
+                print(json.dumps(row), flush=True)
+        if args.vision:
+            for row in vision(args, pool):
                 print(json.dumps(row), flush=True)
     if args.long:
         for target in (32768, 131072, 262144, 1024000):

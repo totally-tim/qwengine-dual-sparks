@@ -1,16 +1,20 @@
 """Offline corruption controls for the two-node serving checks."""
 
+import base64
 import copy
 import hashlib
 import json
 from pathlib import Path
+import struct
 import sys
 import time
 import unittest
+from unittest.mock import patch
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from bench_tp2 import stream
-from check_tp2 import parse_object
+from bench_tp2 import session_prompts, session_waves, stream
+from check_tp2 import color_grid, parse_object, verify_grid
 
 
 def choice(text, finish=None):
@@ -41,6 +45,60 @@ class ServingChecks(unittest.TestCase):
         read(self.rows, needle="idvalue")
         with self.assertRaises(ValueError):
             read(self.rows, needle="wrong")
+
+    def test_grid_pixels_and_answers(self):
+        colors = ("yellow", "blue", "red", "green")
+        raw = base64.b64decode(color_grid(256, colors).split(",", 1)[1], validate=True)
+        self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+        chunks = {}
+        offset = 8
+        while offset < len(raw):
+            size, tag = struct.unpack_from(">I4s", raw, offset)
+            end = offset + 8 + size
+            chunks[tag] = raw[offset + 8:end]
+            self.assertEqual(zlib.crc32(raw[offset + 4:end]), struct.unpack_from(">I", raw, end)[0])
+            offset = end + 4
+        self.assertEqual(struct.unpack_from(">II", chunks[b"IHDR"]), (256, 256))
+        pixels = zlib.decompress(chunks[b"IDAT"])
+        self.assertEqual(len(pixels), 256 * 769)
+        for i, rgb in enumerate(((240, 220, 20), (20, 60, 230), (230, 20, 20), (20, 200, 20))):
+            start = (i // 2 * 128) * 769 + 1 + (i % 2 * 128) * 3
+            self.assertEqual(pixels[start:start + 3], bytes(rgb))
+
+        answer = dict(top_left="yellow", top_right="blue", bottom_left="red", bottom_right="green")
+        stats = dict(prompt=4172, cached=0, finish="stop", thinking=0)
+        verify_grid(json.dumps(answer), stats, colors, 4096, False)
+        verify_grid(json.dumps(answer), dict(stats, cached=4096), colors, 4096, True)
+        for bad in (dict(answer, top_left="red"), {}, dict(answer, extra="blue")):
+            with self.assertRaises(ValueError):
+                verify_grid(json.dumps(bad), stats, colors, 4096, False)
+        for bad in (dict(cached=128), dict(prompt=2047), dict(finish="length"), dict(thinking=2)):
+            with self.assertRaises(ValueError):
+                verify_grid(json.dumps(answer), dict(stats, **bad), colors, 4096, False)
+        for cached in (0, 128, 4095, 4097, 4224):
+            with self.assertRaises(ValueError):
+                verify_grid(json.dumps(answer), dict(stats, cached=cached), colors, 4096, True)
+
+    def test_session_cache(self):
+        waves = list(session_prompts(1))
+        turns = [prompt for _, _, prompts in waves for prompt in prompts]
+        self.assertEqual(len(waves), 18)
+        self.assertEqual(len(set(turns)), 54)
+        self.assertEqual(len({t.split("\nAfter reviewing")[0] for t in turns}), 3)
+        self.assertNotEqual(waves[0][2], next(session_prompts(2))[2])
+
+        def replay(first, later, prompt=21020):
+            def send(url, model, prompts, effort, temperature, limit):
+                cached = first if prompts == waves[0][2] else later
+                return dict(requests=[dict(prompt=prompt, cached=cached) for _ in prompts])
+
+            with patch("bench_tp2.wave", send):
+                return list(session_waves("test", "test", 1, 672))
+
+        self.assertEqual(len(replay(0, 20480)), 18)
+        for inputs in ((64, 20480), (0, 0), (0, 20481), (0, 20480, 32000)):
+            with self.subTest(inputs=inputs), self.assertRaises(ValueError):
+                replay(*inputs)
 
     def test_require_complete_ordered_stream(self):
         x, y, end, summary = self.rows

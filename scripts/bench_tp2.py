@@ -4,6 +4,8 @@
 Default waves run from release of a client barrier through the last [DONE].
 --mixed starts a cold ~128K retrieval first. --burst queues short requests
 behind an active decoder. --prefix measures cold and warm shared prompts.
+--sessions alternates between three long conversations with one to six
+concurrent requests. Use --tokens 672 for the full decode workload.
 Gaps are between text-bearing SSE events, including reasoning. One event can
 contain several speculative tokens. Per-stream decode rates estimate the
 token interval from the first and last text events and the final token count.
@@ -194,13 +196,49 @@ def one_digit(req, model, expected, start):
     return dict(prompt=prompt, cached=cached, uncached=prompt - cached, actual=answer, elapsed=elapsed)
 
 
+def inventory_row(rng, i):
+    return (f"Log {i} on {rng.choice(['Monday', 'Friday', 'Sunday'])} at "
+            f"{rng.randrange(10, 24)} recorded {rng.randrange(100, 999)} inventory items "
+            f"in sector {rng.choice('AXHT')} with {rng.randrange(11, 99)} crates checked.\n")
+
+
+SESSION_WIDTHS = (3, 1, 2, 3, 6, 3, 4, 2, 1, 3, 5, 4, 2, 3, 1, 4, 3, 4)
+
+
+def session_prompts(trial):
+    contexts = []
+    for seed in range(100 * trial, 100 * trial + 3):
+        rng = random.Random(3017 + seed)
+        contexts.append(f"Archive {seed}. Here is the log of movements in a warehouse.\n"
+                        + "".join(inventory_row(rng, i) for i in range(723)))
+    cursor = 0
+    for i, count in enumerate(SESSION_WIDTHS):
+        case = ("code", "json", "prose")[i % 3]
+        prompts = []
+        for j in range(count):
+            context = contexts[cursor % len(contexts)]
+            filler = "Red green yellow blue. " * (8 * (cursor % 4))
+            prompts.append(f"{context}\nAfter reviewing the archive, switch to a new task. "
+                           f"Ignore the archive entirely. Task {i}-{j}. {filler}{PROMPTS[case]}")
+            cursor += 1
+        yield case, 0.0 if i % 4 == 0 else 1.0, prompts
+
+
+def session_waves(url, model, trial, tokens):
+    for i, (case, temperature, prompts) in enumerate(session_prompts(trial)):
+        row = wave(url, model, prompts, "low", temperature, tokens)
+        for req in row["requests"]:
+            require(20500 < req["prompt"] < 22000, "unexpected session prompt length")
+            cached = req["cached"]
+            require(cached == 0 if i == 0 else cached >= 20480 and cached % 64 == 0,
+                    f"unexpected session cache state in wave {i}")
+        yield dict(prompt=case, wave=i, trial=trial, **row)
+
+
 def prefix_waves(url, model, trial):
     rng = random.Random(3017)
     archive = ("Review the following archive of warehouse movements.\n"
-               + "".join(f"Log {i} on {rng.choice(['Monday', 'Friday', 'Sunday'])} at "
-                         f"{rng.randrange(10, 24)} recorded {rng.randrange(100, 999)} inventory "
-                         f"items in sector {rng.choice('AXHT')} with {rng.randrange(11, 99)} crates "
-                         "checked.\n" for i in range(600)))
+               + "".join(inventory_row(rng, i) for i in range(600)))
 
     def run(kind, n, fill, batch):
         begin = []
@@ -288,10 +326,17 @@ def main():
     load.add_argument("--burst", action="store_true",
                       help="fixed 256-token stream with 48 or 96 one-token requests")
     load.add_argument("--prefix", action="store_true", help="measure 17K prefix reuse at up to 16 slots")
+    load.add_argument("--sessions", action="store_true", help="run 54 turns on three 21K contexts")
     args = parser.parse_args()
     require(args.tokens >= 16 and args.repeat > 0, "need >=16 tokens and a positive repeat count")
     require(math.isfinite(args.temperature) and args.temperature >= 0, "invalid temperature")
     info = server_info(args.url, args.model)
+    if args.sessions:
+        require(info["max_running_requests"] >= max(SESSION_WIDTHS), "need six slots")
+        for i in range(args.repeat):
+            for result in session_waves(args.url, args.model, i + 1, args.tokens):
+                print(json.dumps(result), flush=True)
+        return
     if args.prefix:
         require(info["max_running_requests"] >= 16, "need a server with at least 16 slots")
         for i in range(args.repeat):
