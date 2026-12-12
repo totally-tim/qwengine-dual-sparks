@@ -5,6 +5,7 @@
 
 #include "kernels/vision/vision_dims.h"
 #include "text/chat_template.h"
+#include "text/reasoning.h"
 #include "text/image_processor.h"
 #include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
@@ -25,7 +26,6 @@ namespace {
 using Json  = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
-constexpr std::string_view kThinkClose = "</think>";
 static_assert(kThinkingControl.ends_with(kCanonicalReasoningCloseSerialization));
 constexpr std::size_t kMaxResourceBytes = 64ULL << 20;
 
@@ -509,10 +509,12 @@ std::shared_ptr<const VocabIndex> Frontend::vocab_index() const noexcept {
 }
 
 StructuredOutputMatcher Frontend::make_structured_matcher(const ResponseFormat& format,
-                                                          bool starts_in_reasoning) const {
+                                                          bool starts_in_reasoning,
+                                                          const OutputOptions& output) const {
     if (!format.is_constrained()) return {};
     auto compiled = CompiledSchema::from_response_format(format);
-    return StructuredOutputMatcher(impl_->vocab_index, std::move(compiled), starts_in_reasoning);
+    return StructuredOutputMatcher(impl_->vocab_index, std::move(compiled), starts_in_reasoning,
+                                   preserve_specials(output));
 }
 
 std::span<const TokenId> Frontend::thinking_control_tokens() const noexcept {

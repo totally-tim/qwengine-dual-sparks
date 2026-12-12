@@ -254,7 +254,7 @@ public:
     StructuredOutputMatcher() = default;
     StructuredOutputMatcher(std::shared_ptr<const VocabIndex> vocab,
                             std::shared_ptr<const CompiledSchema> schema,
-                            bool starts_in_reasoning);
+                            bool starts_in_reasoning, bool preserve_special = true);
 
     [[nodiscard]] bool valid() const noexcept { return vocab_ != nullptr && schema_ != nullptr; }
     [[nodiscard]] Phase phase() const noexcept { return phase_; }
@@ -410,6 +410,7 @@ private:
     std::shared_ptr<const VocabIndex> vocab_;
     std::shared_ptr<const CompiledSchema> schema_;
     Phase phase_ = Phase::Active;
+    bool preserve_special_ = true;
     std::string think_close_pending_;
     std::vector<Thread> threads_;
 };

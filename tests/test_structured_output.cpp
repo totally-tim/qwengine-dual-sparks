@@ -3,6 +3,7 @@
 // HTTP response_format / thinking_budget validation, compact thinking-budget soft-landing, and
 // hardened multi-tool XML parsing.
 #include "qwengine/types.h"
+#include "serve/generation_service.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_json.h"
@@ -1434,6 +1435,82 @@ void test_tool_call_parser_hardening() {
     std::cout << "  hardened multi-tool XML parser + 1-byte streaming ok\n";
 }
 
+void test_interrupted_reasoning_close(const text::Frontend& fe) {
+    ResponseFormat fmt{.type = ResponseFormatType::JsonSchema,
+                       .name = "record",
+                       .schema_json = R"({"type":"object","properties":{"name":{"const":"Ada"}},"required":["name"],"additionalProperties":false})"};
+    const auto& tok = fe.tokenizer();
+    const auto hidden = tok.encode("<think>");
+    const auto close = tok.encode("</think>");
+    require(hidden.size() == 1 && close.size() == 1 && tok.is_special_token(hidden.front()) &&
+                tok.is_special_token(close.front()), "missing reasoning delimiters");
+    text::PreparedText prompt;
+    prompt.starts_in_reasoning = true;
+    const auto encode = [&](std::string_view s) {
+        return tok.encode(s, text::EncodeOptions{.parse_added_tokens = false});
+    };
+    for (bool preserve : {false, true}) {
+        for (bool interrupted : {false, true}) {
+            for (std::size_t width : {1, 3, 7}) {
+                OutputOptions output{.preserve_special_tokens = preserve};
+                ThinkingControlOptions budget{.budget = 64};
+                auto session = fe.make_output_session(prompt, {}, output, budget);
+                auto matcher = fe.make_structured_matcher(fmt, true, output);
+                const serve::OpenAIChatResponseIdentity identity{"test", "model", 1};
+                serve::OpenAIChatStream stream(identity, false);
+                stream.start();
+                serve::GenerationOutcome result;
+                std::string streamed;
+                auto consume = [&](std::span<const TokenId> ids) {
+                    while (!ids.empty()) {
+                        const auto batch = ids.first(std::min(ids.size(), width));
+                        auto decision = session.preview_model(batch, 128, FinishReason::OutputLimit);
+                        require(decision.accepted_tokens == batch.size(), "incomplete reasoning batch");
+                        result.completion_tokens += decision.accepted_tokens;
+                        for (const auto& d : session.commit_preview()) {
+                            if (d.channel == OutputChannel::Reasoning) {
+                                result.reasoning += d.text;
+                                stream.reasoning_delta(d.text);
+                            } else {
+                                result.text += d.text;
+                                const auto event = stream.content_delta(d.text);
+                                require(event.starts_with("data: "), "missing SSE prefix");
+                                const auto piece = Json::parse(event.substr(6));
+                                streamed += piece.at("choices").at(0).at("delta").at("content").get<std::string>();
+                            }
+                        }
+                        for (const auto id : batch) require(matcher.advance_token(id), "unexpected masked token");
+                        ids = ids.subspan(batch.size());
+                    }
+                };
+                auto ids = encode("</thi");
+                if (interrupted) ids.push_back(hidden.front());
+                const auto tail = encode("nk>");
+                ids.insert(ids.end(), tail.begin(), tail.end());
+                consume(ids);
+                require(matcher.is_waiting_for_think_close() == interrupted, "incorrect marker boundary");
+                if (interrupted) {
+                    consume(encode("!"));
+                    consume(close);
+                }
+                require(matcher.is_active(), "missing end of reasoning");
+                consume(encode(R"({"name":"Ada"})"));
+                result.reasoning_tokens = session.reasoning_tokens();
+                result.finish_reason = FinishReason::StopToken;
+                require(stream.finish(result).back() == "data: [DONE]\n\n", "missing stream terminator");
+                const auto message = Json::parse(serve::make_chat_completion_response(identity, result));
+                const auto& answer = message.at("choices").at(0).at("message").at("content");
+                require(matcher.is_root_done() && answer == R"({"name":"Ada"})" && answer == streamed,
+                        "interrupted marker leaked reasoning into the structured answer");
+                const auto expected = ids.size() + (interrupted ? encode("!").size() + 1 : 0);
+                require(session.reasoning_tokens() == expected &&
+                            session.thinking_stats().model_thinking_tokens == expected,
+                        "budget, output and schema disagree about the reasoning boundary");
+            }
+        }
+    }
+}
+
 void test_compact_thinking_soft_landing_on_frontend(const text::Frontend& fe) {
     PromptInput in;
     in.messages.push_back({ChatRole::User, "Solve 2+2."});
@@ -1616,6 +1693,7 @@ void test_real_qwen4_vocab_oracle_and_perf() {
     require(fe.thinking_close_compact_tokens().size() <= 4,
             "Qwen4 compact thinking close <= 4 tokens");
     test_verified_fast_forward(vocab);
+    test_interrupted_reasoning_close(fe);
     test_compact_thinking_soft_landing_on_frontend(fe);
 #if !defined(__SANITIZE_ADDRESS__)
     require(idx_ms < 500.0, "VocabIndex::build must be fast");

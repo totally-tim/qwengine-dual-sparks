@@ -1,5 +1,6 @@
 #include "text/structured_output.h"
 
+#include "text/reasoning.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -28,7 +29,6 @@ constexpr std::uint8_t kMaxWsBytes         = 32;
 constexpr std::uint8_t kMaxIntDigits       = 22;
 constexpr std::uint8_t kMaxFracDigits      = 24;
 constexpr std::uint8_t kMaxExpDigits       = 3;
-constexpr std::string_view kThinkClose     = "</think>";
 
 constexpr std::uint32_t kNodeAnyJson    = 0;
 constexpr std::uint32_t kNodeOpenObject = 1;
@@ -2316,10 +2316,11 @@ void CompiledSchema::validate_response_format(const ResponseFormat& format) {
 
 StructuredOutputMatcher::StructuredOutputMatcher(std::shared_ptr<const VocabIndex> vocab,
                                                  std::shared_ptr<const CompiledSchema> schema,
-                                                 bool starts_in_reasoning)
+                                                 bool starts_in_reasoning, bool preserve_special)
     : vocab_(std::move(vocab)),
       schema_(std::move(schema)),
-      phase_(starts_in_reasoning ? Phase::WaitingForThinkClose : Phase::Active) {
+      phase_(starts_in_reasoning ? Phase::WaitingForThinkClose : Phase::Active),
+      preserve_special_(preserve_special) {
     if (phase_ == Phase::Active && schema_ != nullptr) {
         init_active();
     }
@@ -2362,8 +2363,13 @@ bool StructuredOutputMatcher::advance_token(TokenId token_id) {
             init_active();
             return true;
         }
+        const auto bytes = reasoning_bytes(tok, preserve_special_);
+        if (bytes.empty()) {
+            think_close_pending_.clear();
+            return true;
+        }
         const auto before = think_close_pending_.size();
-        think_close_pending_.append(tok.bytes);
+        think_close_pending_.append(bytes);
         const std::size_t pos = think_close_pending_.find(kThinkClose);
         if (pos != std::string::npos) {
             const auto trailing = std::string_view(think_close_pending_).substr(pos + kThinkClose.size());

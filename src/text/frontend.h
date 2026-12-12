@@ -105,7 +105,8 @@ public:
     [[nodiscard]] std::shared_ptr<const Tokenizer> shared_tokenizer() const noexcept;
     [[nodiscard]] std::shared_ptr<const VocabIndex> vocab_index() const noexcept;
     [[nodiscard]] StructuredOutputMatcher
-    make_structured_matcher(const ResponseFormat& format, bool starts_in_reasoning) const;
+    make_structured_matcher(const ResponseFormat& format, bool starts_in_reasoning,
+                            const OutputOptions& output) const;
     [[nodiscard]] std::span<const TokenId> thinking_control_tokens() const noexcept;
     [[nodiscard]] std::span<const TokenId> thinking_close_compact_tokens() const noexcept;
 

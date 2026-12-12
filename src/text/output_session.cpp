@@ -1,6 +1,7 @@
 // Modified for qwengine from cinference:src/models/qwen3_5/frontend/output_session.cpp @ 383e5db. See NOTICE.
 #include "text/output_session.h"
 #include "text/chat_template.h"
+#include "text/reasoning.h"
 #include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
 #include "text/unicode.h"
@@ -14,22 +15,9 @@
 
 namespace qwengine::text {
 namespace {
-constexpr std::string_view kThinkClose      = "</think>";
 constexpr std::string_view kToolCallOpen    = "<tool_call>";
 constexpr std::string_view kToolCallClose   = "</tool_call>";
 constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
-
-// In Qwen4, </think>, <tool_call>, and </tool_call> are marked special=true in
-// tokenizer_config.json. Keep them visible to the reasoning/tool-call state machines even when
-// ordinary special tokens are suppressed.
-bool preserve_structural_special(std::string_view bytes, bool in_reasoning,
-                                 bool parse_tools) noexcept {
-    if (in_reasoning && bytes == kThinkClose) return true;
-    if (!in_reasoning && parse_tools && (bytes == kToolCallOpen || bytes == kToolCallClose)) {
-        return true;
-    }
-    return false;
-}
 
 std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
@@ -138,7 +126,11 @@ struct SemanticThinkingState {
 };
 
 void feed_semantic_thinking(SemanticThinkingState& state, std::string_view bytes) {
-    if (!state.in_reasoning || bytes.empty()) { return; }
+    if (!state.in_reasoning) return;
+    if (bytes.empty()) {
+        state.close_pending.clear();
+        return;
+    }
     state.close_pending.append(bytes);
     if (state.close_pending.find(kThinkClose) != std::string::npos) {
         state.close_pending.clear();
@@ -267,6 +259,12 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
 void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPolicy& policy,
                       PublishedOutput& emitted, std::uint32_t committed_tokens,
                       StopMatch* best_match) {
+    if (state.in_reasoning && bytes.empty()) {
+        feed_channel(state, OutputChannel::Reasoning, state.think_marker_pending, policy,
+                     emitted, committed_tokens, best_match);
+        state.think_marker_pending.clear();
+        return;
+    }
     state.utf8_pending.append(bytes);
     const std::string text = consume_generated_utf8(state.utf8_pending);
     feed_decoded_text(state, text, policy, emitted, committed_tokens, best_match);
@@ -311,7 +309,7 @@ public:
          std::shared_ptr<const ToolCallOutputContract> tool_call_output_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
-          preserve_special(output.raw || output.preserve_special_tokens),
+          preserve_special(preserve_specials(output)),
           require_tool_call(output.require_tool_call),
           split_reasoning(starts_in_reasoning && !output.raw),
           parse_tools(!output.raw && tool_call_output_ != nullptr),
@@ -347,8 +345,9 @@ public:
     std::vector<TokenId> preview_header_tokens;
 
     std::string_view visible_bytes(const DecodedTokenView& token, bool reasoning) const {
+        if (reasoning) return reasoning_bytes(token, preserve_special);
         if (preserve_special || !token.special ||
-            preserve_structural_special(token.bytes, reasoning, parse_tools)) {
+            (parse_tools && (token.bytes == kToolCallOpen || token.bytes == kToolCallClose))) {
             return token.bytes;
         }
         return {};
@@ -483,7 +482,7 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
                 impl_->preview_semantic.model_thinking_tokens > *impl_->preview_semantic.budget) {
                 throw std::logic_error("model output exceeded the licensed thinking budget");
             }
-            feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
+            feed_semantic_thinking(impl_->preview_semantic, impl_->visible_bytes(decoded, true));
         }
 
         const bool stop_token =
@@ -576,7 +575,7 @@ OutputDecision OutputSession::preview_control(std::span<const TokenId> tokens,
         const TokenId token                = tokens[index];
         const DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
-        feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
+        feed_semantic_thinking(impl_->preview_semantic, impl_->visible_bytes(decoded, true));
         const auto presentation_bytes = impl_->visible_bytes(decoded, impl_->preview_state.in_reasoning);
         feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                          impl_->preview_output, static_cast<std::uint32_t>(index + 1), nullptr);

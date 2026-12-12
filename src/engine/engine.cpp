@@ -1891,7 +1891,8 @@ void Engine::Impl::run_batched_rank0() {
                 if (rq->options.execution.response_format.is_constrained()) {
                     try {
                         matcher = frontend.make_structured_matcher(
-                            rq->options.execution.response_format, rq->prompt.starts_in_reasoning);
+                            rq->options.execution.response_format, rq->prompt.starts_in_reasoning,
+                            rq->options.output);
                     } catch (const std::invalid_argument& error) {
                         rq->fail(std::make_exception_ptr(
                             RequestError(RequestErrorKind::InvalidRequest, error.what())));
