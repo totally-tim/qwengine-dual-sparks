@@ -453,7 +453,8 @@ BatchStepRunner::~BatchStepRunner() {
     }
 }
 
-std::span<const int32_t> BatchStepRunner::peek_slot_drafts(int32_t active_slot) const noexcept {
+std::span<const int32_t> BatchStepRunner::peek_slot_drafts(int32_t active_slot) {
+    harvest_drafts();
     if (active_slot < 0 || active_slot >= max_running_) return {};
     const int32_t n = slot_draft_count_[std::size_t(active_slot)];
     if (n <= 0) return {};
@@ -602,7 +603,25 @@ int32_t BatchStepRunner::fill_batch_supplement(std::span<const int32_t> active_s
     return n_out;
 }
 
+// Reuse the recurrent state load on sustained batches. Below 12 rows, a
+// separate fold overlaps the draft head well enough to avoid the staging copy.
+bool BatchStepRunner::combine_fold(int32_t B, int32_t T, int32_t depth) const {
+    return step_pipeline_enabled_ && rt_.tp_size() == 2 && B >= 12 && depth == 1 &&
+           T > 1 && T <= k::gdn_dims::kCarryWidth;
+}
+
 void BatchStepRunner::finish_pending_tail() {
+    harvest_drafts();
+    if (!pending_tail_.needs_fold) return;
+    auto& st = rt_.state();
+    k::gdn_fold_batched(st.gdn_pool(0), st.gdn_records(0), pending_tail_.B_bucket,
+                        pending_tail_.T_bucket, in_dev_->active_slots, out_dev_->licensed_count,
+                        rt_.stream());
+    CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+    pending_tail_.needs_fold = false;
+}
+
+void BatchStepRunner::harvest_drafts() {
     if (!pending_tail_.active) return;
     CUDA_CHECK(cudaEventSynchronize(tail_done_));
     if (pending_tail_.has_dflash) {
@@ -1003,6 +1022,11 @@ void BatchStepRunner::enqueue_verify_step(int32_t B_bucket, int32_t T_bucket, in
                     s);
 
     BatchStepIo bio;
+    if (combine_fold(B_bucket, T_bucket, loop_depth)) {
+        bio.prior_gdn_counts = out_dev_->licensed_count;
+        k::gdn_prepare_fold_batched(st.gdn_pool(0), st.gdn_records(0), B_bucket,
+                                    in_dev_->active_slots, bio.prior_gdn_counts, s);
+    }
     bio.B                 = B_bucket;
     bio.T_per_seq         = T_bucket;
     bio.tokens            = in_dev_->tokens;
@@ -1064,8 +1088,10 @@ void BatchStepRunner::enqueue_tail_step(int32_t B_bucket, int32_t T_bucket, int3
         const cudaStream_t fs = bg ? bg : s;
         const int32_t fold_ctas =
             bg ? ((B_bucket == 1) ? bg_fold_ctas_b1_ : bg_fold_ctas_batch_) : 0;
-        k::gdn_fold_batched(st.gdn_pool(0), st.gdn_records(0), B_bucket, T_bucket,
-                            in_dev_->active_slots, out_dev_->licensed_count, fs, fold_ctas);
+        if (!combine_fold(B_bucket, T_bucket, loop_depth)) {
+            k::gdn_fold_batched(st.gdn_pool(0), st.gdn_records(0), B_bucket, T_bucket,
+                                in_dev_->active_slots, out_dev_->licensed_count, fs, fold_ctas);
+        }
         if (loop_depth > 1 && rt_.has_loop() && st.core_gdn_count() > 0) {
             const int32_t core_lo  = st.core_gdn_first();
             const int32_t core_hi  = core_lo + st.core_gdn_count();
@@ -1424,9 +1450,22 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
                                      const ResolvedLoopParameters& loop_cfg,
                                      std::vector<BatchDecodeOutput>& outputs, bool defer_tail,
                                      std::chrono::steady_clock::time_point t_step_begin) {
-    finish_pending_tail();
+    harvest_drafts();
     const int32_t B_actual = static_cast<int32_t>(group.size());
     const int32_t B_bucket = select_batch_bucket(B_actual);
+    // out_dev_->licensed_count belongs to the preceding round until the final
+    // sampling kernel. Reuse it only while records still refer to the same slots.
+    const bool delayed = combine_fold(B_bucket, T_bucket, loop_cfg.depth);
+    if (pending_tail_.needs_fold) {
+        const bool same = B_actual == pending_tail_.B_actual &&
+            std::equal(group.begin(), group.end(), pending_tail_.slots.begin(),
+                       [](const BatchDecodeEntry* e, int32_t slot) { return e->active_slot == slot; });
+        if (!delayed || !same) finish_pending_tail();
+    }
+    if (delayed && !pending_tail_.needs_fold) {
+        CUDA_CHECK(cudaMemsetAsync(out_dev_->licensed_count, 0, B_bucket * sizeof(int32_t),
+                                   rt_.stream()));
+    }
     const int32_t cd_mode  = cd_mode_for(loop_cfg);
     in_host_->loop_cd_omega = (cd_mode != 0) ? loop_cfg.cd_omega : 0.0f;
     bool any_dflash        = false;
@@ -1653,6 +1692,13 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         }
     }
 
+    if (delayed && !defer_tail) {
+        auto& st = rt_.state();
+        k::gdn_fold_batched(st.gdn_pool(0), st.gdn_records(0), B_bucket, T_bucket,
+                            in_dev_->active_slots, out_dev_->licensed_count, s);
+        CUDA_CHECK(cudaEventRecord(tail_done_, s));
+    }
+    pending_tail_.needs_fold = delayed && defer_tail;
     if (do_defer) {
         CUDA_CHECK(cudaEventSynchronize(verify_done_));
     } else if (has_tail) {
@@ -1712,8 +1758,8 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         std::chrono::duration<double>(t_done - (do_defer ? t_step_begin : t_launch)).count();
 
     const int32_t d_slots = draft_slots_for(B_bucket, T_bucket);
-    if (do_defer) {
-        pending_tail_.active     = true;
+    if (do_defer || pending_tail_.needs_fold) {
+        pending_tail_.active     = do_defer;
         pending_tail_.has_dflash = run_draft;
         pending_tail_.B_actual   = B_actual;
         pending_tail_.B_bucket   = B_bucket;
@@ -1741,19 +1787,17 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         note_slot_tokens(slot, out.tokens());
         slot_has_tree_[std::size_t(slot)] = false;
 
+        if (do_defer || pending_tail_.needs_fold) {
+            pending_tail_.slots[std::size_t(b)] = slot;
+            pending_tail_.enable_dflash[std::size_t(b)] = run_draft && e.enable_dflash ? 1u : 0u;
+        }
         if (!run_draft) {
             slot_draft_conf_[std::size_t(slot)].fill(1.0f);
             slot_draft_expected_[std::size_t(slot)].fill(1.0f);
             slot_draft_count_[std::size_t(slot)] = 0;
             out.next_draft_count                 = 0;
-            if (do_defer) {
-                pending_tail_.slots[static_cast<std::size_t>(b)]         = slot;
-                pending_tail_.enable_dflash[static_cast<std::size_t>(b)] = 0u;
-            }
         } else if (do_defer) {
-            pending_tail_.slots[static_cast<std::size_t>(b)]         = slot;
-            pending_tail_.enable_dflash[static_cast<std::size_t>(b)] = e.enable_dflash ? 1u : 0u;
-            out.next_draft_count                                     = e.enable_dflash ? d_slots : 0;
+            out.next_draft_count = e.enable_dflash ? d_slots : 0;
         } else if (e.enable_dflash) {
             const std::size_t off = std::size_t(b) * k::kDflashDraftSlots;
             const int32_t* nd     = out_host_->next_drafts + off;
@@ -2197,7 +2241,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
 
     const auto t_step_begin = std::chrono::steady_clock::now();
     // Harvest any deferred tail (next_drafts, draft_conf, draft_conf_expected) before selecting T.
-    finish_pending_tail();
+    harvest_drafts();
 
     std::vector<BatchDecodeOutput> outputs(entries.size());
 

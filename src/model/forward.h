@@ -79,6 +79,7 @@ struct StepIo {
 };
 
 struct BatchStepIo {
+    const int32_t* prior_gdn_counts = nullptr;
     int32_t B                      = 0;        // bucketed batch size (1..32)
     int32_t T_per_seq              = 1;        // tokens per sequence (1, 4, or 8)
     const int32_t* tokens          = nullptr;  // device [B * T_per_seq]

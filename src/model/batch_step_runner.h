@@ -91,7 +91,8 @@ public:
     void save_slot_supplement(int32_t active_slot, int32_t ckpt_slot);
     void restore_slot_supplement(int32_t ckpt_slot, int32_t active_slot);
 
-    // Waits for any deferred post-verify tail (GDN/PLE fold + DFlash2 draft) and harvests next drafts.
+    // Complete all deferred work before reading or reusing the state, including
+    // any recurrent updates reserved for the next verification.
     void finish_pending_tail();
 
     // Restores output-token counts before re-sampling a preempted sequence.
@@ -120,7 +121,7 @@ public:
     // selects causal confidence-adaptive verify width T when enabled, runs TP=2 col-parallel
     // Top-K exchange + exact verification + batched GDN/PLE fold + batched DFlash2, and returns
     // one BatchDecodeOutput per entry. When `defer_tail` is true and pipelining is enabled, returns
-    // immediately after verify completes while the tail graph (GDN fold + DFlash2) runs on GPU.
+    // after verify. GDN updates may run with the next verify on the same slots.
     std::vector<BatchDecodeOutput> step(std::span<const BatchDecodeEntry> entries,
                                         bool defer_tail = false);
 
@@ -146,7 +147,7 @@ public:
         return spec_tree_mode_ != kernels::SpecTreeMode::Off;
     }
     void set_tp2_debug_hash(bool enabled) noexcept { tp2_debug_hash_ = enabled; }
-    [[nodiscard]] std::span<const int32_t> peek_slot_drafts(int32_t active_slot) const noexcept;
+    [[nodiscard]] std::span<const int32_t> peek_slot_drafts(int32_t active_slot);
     [[nodiscard]] int32_t local_vocab_size() const noexcept { return dims::kVocab / rt_.tp_size(); }
     [[nodiscard]] int32_t local_vocab_offset() const noexcept {
         return rt_.tp_rank() * local_vocab_size();
@@ -182,6 +183,7 @@ private:
     struct PendingTail {
         bool active     = false;
         bool has_dflash = false;
+        bool needs_fold = false;
         int32_t B_actual = 0;
         int32_t B_bucket = 0;
         int32_t T_bucket = 0;
@@ -214,6 +216,9 @@ private:
                             std::vector<BatchDecodeOutput>& outputs, bool defer_tail,
                             std::chrono::steady_clock::time_point t_step_begin);
     void execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOutput& out);
+
+    bool combine_fold(int32_t B, int32_t T, int32_t depth) const;
+    void harvest_drafts();
 
     ModelRuntime& rt_;
     bool use_graphs_            = true;

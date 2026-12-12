@@ -57,6 +57,7 @@ inline constexpr std::int32_t kQkvzLd         = kConvChannels + kValueDim;      
 inline constexpr std::int32_t kZOffset        = kConvChannels;                     // z columns
 inline constexpr std::int32_t kAbLd           = 2 * kValueHeads;                   // 64
 inline constexpr std::int32_t kMaxRecordWidth = 16;                                // verify width
+inline constexpr std::int32_t kCarryWidth     = kMaxRecordWidth / 2;
 inline constexpr std::int32_t kChunk          = 64;
 inline constexpr std::size_t kRecurrentLayerElems =
     static_cast<std::size_t>(kValueHeads) * kHeadDim * kHeadDim;                   // 524288
@@ -248,12 +249,19 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
                           const GdnStepControl* control, const GdnRecords& records,
                           std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream);
 
+// TP2 only. Commit conv history and preserve accepted columns [0, counts[b])
+// for all recurrent layers. Counts and next verification width must fit kCarryWidth.
+void gdn_prepare_fold_batched(const GdnStatePool& pool, const GdnRecords& records, std::int32_t B,
+                              const std::int32_t* slots, const std::int32_t* counts,
+                              cudaStream_t stream);
+
 // Batched T_per_seq = 1..16 verify across B sequences (single launch).
+// When prior_counts is supplied, first apply the preserved prefix in place.
 void gdn_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                                   const GdnStatePool& pool, std::int32_t layer, std::int32_t B,
                                   std::int32_t T_per_seq, const std::int32_t* active_slots,
                                   const GdnRecords& records, __nv_bfloat16* core,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, const std::int32_t* prior_counts = nullptr);
 
 // One launch for all 30 layers: replays record columns [0, commit) from the source slot into the
 // destination slot (recurrent state and conv history = tail3(old history ‖ conv record[0:commit])).

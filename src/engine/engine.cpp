@@ -2351,7 +2351,6 @@ void Engine::Impl::run_batched_rank0() {
                     continue;
                 }
 
-                batch_runner_->finish_pending_tail();
                 auto drafts = entry.enable_dflash && rt_->has_dflash()
                                   ? batch_runner_->peek_slot_drafts(entry.active_slot)
                                   : std::span<const TokenId>{};

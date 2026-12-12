@@ -706,6 +706,10 @@ void test_gdn_record_and_fold_head_batched() {
     CUDA_CHECK(cudaMemcpy(d_slots.p, h_slots.data(), d_slots.bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_commits.p, h_commits.data(), d_commits.bytes, cudaMemcpyHostToDevice));
 
+    DeviceBuffer d_pending(pool_bytes);
+    CUDA_CHECK(cudaMemcpy(d_pending.p, d_pool_ref.p, pool_bytes, cudaMemcpyDeviceToDevice));
+    auto pending = gdn_state_pool_bind(d_pending.p, pool_bytes, kSlots, kTp);
+
     // Path A & B: batched record + batched head-sweep fold (ctas=0 and ctas=12 persistent).
     gdn_conv_record_batched(static_cast<const __nv_bfloat16*>(d_qkvz.p),
                             static_cast<const float*>(d_conv_w.p), pool_a, kLayer, kB, kT,
@@ -774,6 +778,30 @@ void test_gdn_record_and_fold_head_batched() {
         }
     }
 
+    // Carry mixed accepted lengths into a narrower step. Recording the eager
+    // reference first overwrites the low record columns before replay.
+    const auto* slots = static_cast<const int32_t*>(d_slots.p);
+    const auto* counts = static_cast<const int32_t*>(d_commits.p);
+    gdn_prepare_fold_batched(pending, recs, kB, slots, counts, nullptr);
+    auto next = [&](GdnStatePool pool, const int32_t* prior) {
+        constexpr int kNext = 2;
+        d_core_rec.fill(0);
+        gdn_conv_record_batched(static_cast<const __nv_bfloat16*>(d_qkvz.p),
+                                static_cast<const float*>(d_conv_w.p), pool, kLayer, kB, kNext,
+                                slots, recs, static_cast<__nv_bfloat16*>(d_conv_out.p), nullptr);
+        gdn_recurrent_record_batched(static_cast<const __nv_bfloat16*>(d_conv_out.p),
+                                     static_cast<const float*>(d_g.p),
+                                     static_cast<const float*>(d_beta.p), pool, kLayer, kB, kNext,
+                                     slots, recs, static_cast<__nv_bfloat16*>(d_core_rec.p),
+                                     nullptr, prior);
+        std::vector<uint16_t> result(std::size_t(kB * kNext) * v_dim);
+        CUDA_CHECK(cudaMemcpy(result.data(), d_core_rec.p, result.size() * sizeof(uint16_t),
+                              cudaMemcpyDeviceToHost));
+        return result;
+    };
+    const auto eager = next(pool_a, nullptr);
+    require(eager == next(pending, counts), "fold during verification changed the core output");
+
     // Verify bit-exact recurrent & conv states for every active slot across both ctas=0 and ctas=12.
     std::vector<uint32_t> r_ref(rec_elems), r_a(rec_elems), r_b(rec_elems);
     std::vector<uint16_t> c_ref(conv_elems), c_a(conv_elems), c_b(conv_elems);
@@ -797,6 +825,11 @@ void test_gdn_record_and_fold_head_batched() {
         require(r_ref == r_b, "gdn_fold_batched (ctas=12) recurrent state not bit-exact");
         require(c_ref == c_a, "gdn_fold_batched (ctas=0) conv state not bit-exact");
         require(c_ref == c_b, "gdn_fold_batched (ctas=12) conv state not bit-exact");
+        CUDA_CHECK(cudaMemcpy(r_b.data(), gdn_recurrent_state(pending, s, kLayer),
+                              rec_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(c_b.data(), gdn_conv_state(pending, s, kLayer),
+                              conv_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        require(r_ref == r_b && c_ref == c_b, "fold during verification changed committed state");
     }
 
     // Full 30-layer persistent-CTA (ctas=12, 40 iterations/CTA) stress test at B=1, T=8, valid=7:

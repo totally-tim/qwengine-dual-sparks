@@ -363,6 +363,54 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
     }
 }
 
+// Fold an accepted prefix in the same FP32 order whether its state tile is
+// consumed immediately by verification or written back by a standalone fold.
+template <int TpSize, int First>
+__device__ __forceinline__ void apply_record(const StagedParams& p, int batch_idx, int layer,
+                                             unsigned value_head, unsigned dv_base,
+                                             unsigned dqk_base, int valid,
+                                             float (&state)[kDvPerWarp][kQkPerLane]) {
+    using G = TpGeometry<TpSize>;
+    const int lane         = static_cast<int>(threadIdx.x);
+    const unsigned qk_head = value_head / G::kGroup;
+    const __nv_bfloat16* const key_base =
+        p.key_record + record_column(batch_idx, layer, First) * G::kKeyDim +
+        static_cast<std::int64_t>(qk_head) * kStateDim;
+    const __nv_bfloat16* const value_base =
+        p.value_record + record_column(batch_idx, layer, First) * G::kValueDim +
+        static_cast<std::int64_t>(value_head) * kStateDim;
+    const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
+
+#pragma unroll 1
+    for (std::int32_t token = 0; token < valid; ++token) {
+        const RawQkLane key_lane =
+            load_raw_qk_lane(key_base + static_cast<std::int64_t>(token) * G::kKeyDim, dqk_base);
+        const float key_factor = head_l2_scale(lane_sumsq(key_lane.value), lane);
+        const uint2 gate =
+            p.gate_record[record_column(batch_idx, layer, First + token) * G::kVHeads + value_head];
+        const float alpha = expf(__uint_as_float(gate.x));
+        const float beta  = __uint_as_float(gate.y);
+        const float v_r   = __bfloat162float(
+            value_base[static_cast<std::int64_t>(token) * G::kValueDim + dv_base + owned_row]);
+
+        float key[kQkPerLane];
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { key[c] = key_lane.value[c] * key_factor; }
+        float partial[kDvPerWarp];
+        row_partials(state, key, partial);
+        const float projection  = gdn_row_sums(partial, lane);
+        const float owned_delta = gdn_delta(beta, v_r, alpha, projection);
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+            const float delta = __shfl_sync(kFullWarpMask, owned_delta, r * 8);
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) {
+                state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
+            }
+        }
+    }
+}
+
 // Verify record path: prefetches the recurrent state tile before pdl_wait() (overlapping
 // gdn_conv_record + gdn_gating), stages all tokens via cp_async into smem (avoiding L1 thrash on
 // coherent strided views), and uses #pragma unroll 1 to keep register pressure low for PDL overlap.
@@ -448,6 +496,19 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
         cp_async<4>(&gate_raw[token].y, beta_ptr + offset);
     }
     cp_commit();
+    if constexpr (Batched && TpSize == 2) {
+        if (p.commit_counts != nullptr) {
+            const int prior = min(pdl_load_settled(&p.commit_counts[batch_idx]),
+                                  gdn_dims::kCarryWidth);
+            if (prior > 0) {
+                apply_record<TpSize, gdn_dims::kCarryWidth>(p, batch_idx, p.layer, value_head,
+                                                           dv_base, dqk_base, prior, state);
+                store_state_tile_cs(
+                    state, p.recurrent + state_layer_offset<TpSize>(src_slot, p.layer) + head_offset,
+                    dv_base, dqk_base);
+            }
+        }
+    }
     cp_wait<0>();
     __syncthreads();
 
@@ -542,7 +603,6 @@ __device__ __forceinline__ void staged_fold_fast(const StagedParams& p, std::int
     const int thread               = warp * kWarpSize + lane;
     const std::uint32_t value_head = static_cast<std::uint32_t>(tile % G::kVHeads);
     const std::int32_t z           = tile / G::kVHeads;
-    const std::uint32_t qk_head    = value_head / G::kGroup;
     const std::int32_t layer       = z / kStateTiles;
     const std::int32_t state_tile  = z % kStateTiles;
     const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
@@ -559,43 +619,7 @@ __device__ __forceinline__ void staged_fold_fast(const StagedParams& p, std::int
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile_cs(state, state_read, dv_base, dqk_base);
 
-    const __nv_bfloat16* const key_base =
-        p.key_record + record_column(batch_idx, layer, 0) * G::kKeyDim +
-        static_cast<std::int64_t>(qk_head) * kStateDim;
-    const __nv_bfloat16* const value_base =
-        p.value_record + record_column(batch_idx, layer, 0) * G::kValueDim +
-        static_cast<std::int64_t>(value_head) * kStateDim;
-    const int owned_row = (lane >> 3) & (kDvPerWarp - 1);
-
-#pragma unroll 1
-    for (std::int32_t token = 0; token < valid; ++token) {
-        const RawQkLane key_lane =
-            load_raw_qk_lane(key_base + static_cast<std::int64_t>(token) * G::kKeyDim, dqk_base);
-        const float key_factor = head_l2_scale(lane_sumsq(key_lane.value), lane);
-        const uint2 gate =
-            p.gate_record[record_column(batch_idx, layer, token) * G::kVHeads + value_head];
-        const float alpha = expf(__uint_as_float(gate.x));
-        const float beta  = __uint_as_float(gate.y);
-        const float v_r   = __bfloat162float(
-            value_base[static_cast<std::int64_t>(token) * G::kValueDim + dv_base + owned_row]);
-
-        float key[kQkPerLane];
-#pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) { key[c] = key_lane.value[c] * key_factor; }
-        float partial[kDvPerWarp];
-        row_partials(state, key, partial);
-        const float projection  = gdn_row_sums(partial, lane);
-        const float owned_delta = gdn_delta(beta, v_r, alpha, projection);
-#pragma unroll
-        for (int r = 0; r < kDvPerWarp; ++r) {
-            const float delta = __shfl_sync(kFullWarpMask, owned_delta, r * 8);
-#pragma unroll
-            for (int c = 0; c < kQkPerLane; ++c) {
-                state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
-            }
-        }
-    }
-
+    apply_record<TpSize, 0>(p, batch_idx, layer, value_head, dv_base, dqk_base, valid, state);
     store_state_tile_cs(state,
                         p.recurrent + state_layer_offset<TpSize>(dst_slot, layer) + head_offset,
                         dv_base, dqk_base);

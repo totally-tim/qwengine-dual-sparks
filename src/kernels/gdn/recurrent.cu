@@ -238,11 +238,65 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
     }
 }
 
+namespace {
+
+// The next verified step overwrites columns [0, T). Keep the previously accepted
+// prefix in the free half of the same records. The conv filter needs its new history
+// before recording starts, while the recurrent update can reuse each layer's load.
+__global__ void prepare_fold_kernel(StagedParams p) {
+    using G = gdn::TpGeometry<2>;
+    const int b = blockIdx.z, layer = blockIdx.y, tile = blockIdx.x;
+    const int slot = p.active_slots[b];
+    const int count = min(p.commit_counts[b], gdn_dims::kCarryWidth);
+    if (slot < 0 || count <= 0) return;
+    const int tid = threadIdx.x;
+    gdn::fold_conv_history<2>(p, b, layer, tile, tid, slot, slot, count);
+    constexpr int cols = gdn_dims::kCarryWidth;
+    const auto offset = gdn::record_column(b, layer, 0);
+    static_assert(G::kConvC >= cols * (G::kKeyDim / 8) &&
+                  G::kConvC >= cols * (G::kValueDim / 8) && G::kConvC >= cols * G::kVHeads);
+    const int i = tile * 128 + tid;
+    if (i < count * (G::kKeyDim / 8)) {
+        auto* keys = reinterpret_cast<uint4*>(p.key_record + offset * G::kKeyDim);
+        keys[cols * (G::kKeyDim / 8) + i] = keys[i];
+    }
+    if (i < count * (G::kValueDim / 8)) {
+        auto* values = reinterpret_cast<uint4*>(p.value_record + offset * G::kValueDim);
+        values[cols * (G::kValueDim / 8) + i] = values[i];
+    }
+    if (i < count * G::kVHeads) {
+        auto* gates = p.gate_record + offset * G::kVHeads;
+        gates[cols * G::kVHeads + i] = gates[i];
+    }
+}
+} // namespace
+
+void gdn_prepare_fold_batched(const GdnStatePool& pool, const GdnRecords& records, std::int32_t B,
+                              const std::int32_t* slots, const std::int32_t* counts,
+                              cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_prepare_fold_batched";
+    require_pool_common(pool, 0, kOp);
+    require(pool.tp_size == 2 && B >= 1 && aligned(pool.conv, 16), kOp, "invalid carry geometry");
+    require(aligned(slots, 4) && aligned(counts, 4), kOp, "invalid carry pointers");
+    require_records(records, pool.tp_size, B, kOp);
+    StagedParams p{};
+    p.conv_record = records.conv;
+    p.key_record = records.key;
+    p.value_record = records.value;
+    p.gate_record = reinterpret_cast<uint2*>(records.gate);
+    p.active_slots = slots;
+    p.commit_counts = counts;
+    p.conv_state = pool.conv;
+    const dim3 grid(gdn::TpGeometry<2>::kConvC / 128, gdn_dims::kLayers, B);
+    prepare_fold_kernel<<<grid, 128, 0, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void gdn_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                                   const GdnStatePool& pool, std::int32_t layer, std::int32_t B,
                                   std::int32_t T_per_seq, const std::int32_t* active_slots,
                                   const GdnRecords& records, __nv_bfloat16* core,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, const std::int32_t* prior_counts) {
     constexpr const char* kOp = "gdn_recurrent_record_batched";
     require_pool_common(pool, layer, kOp);
     require(B >= 1, kOp, "B must be positive");
@@ -251,6 +305,11 @@ void gdn_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g,
             "T_per_seq must be 1..16");
     require_records(records, pool.tp_size, B, kOp);
     StagedParams p = source_params_common(conv_out, g, beta, pool, layer, core, T_per_seq, kOp);
+    if (prior_counts != nullptr) {
+        require(pool.tp_size == 2 && T_per_seq <= gdn_dims::kCarryWidth &&
+                    aligned(prior_counts, 4), kOp, "invalid pending fold");
+        p.commit_counts = prior_counts;
+    }
     p.active_slots = active_slots;
     p.batch_size   = B;
     p.key_record   = records.key;

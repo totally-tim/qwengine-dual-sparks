@@ -1069,7 +1069,7 @@ void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
         else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, s, tp);
         k::gdn_recurrent_record_batched(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
                                         bio.B, bio.T_per_seq, bio.active_slots,
-                                        st.gdn_records(loop_pass), ws.core, s);
+                                        st.gdn_records(loop_pass), ws.core, s, bio.prior_gdn_counts);
     } else {
         k::gdn_conv_decode_batched(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, bio.B,
                                    bio.active_slots, ws.conv_out, s);
