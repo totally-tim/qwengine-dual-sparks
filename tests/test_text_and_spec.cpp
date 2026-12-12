@@ -2,6 +2,7 @@
 // session), speculation controller widths, and CLI option parsing.
 #include "engine/speculation.h"
 #include "qwengine/types.h"
+#include "serve/generation_service.h"
 #include "serve/openai_chat.h"
 #include "serve/translate.h"
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -31,6 +33,19 @@ void require(bool cond, const char* msg) {
         std::cerr << "FAIL: " << msg << "\n";
         std::exit(1);
     }
+}
+
+void test_generation_timings() {
+    GenerationResult result;
+    result.timings.prepare_seconds = 0.25;
+    result.timings.first_token_seconds = 0.5;
+    result.timings.total_seconds = 0.625;
+    result.timings.generation_wall_seconds = 0.125;
+    const auto m = serve::make_generation_outcome(std::move(result), 1.5).metrics;
+    require(m.ttft_seconds == 1.75 && m.total_seconds == 1.875,
+            "first token and completion must include service preparation exactly once");
+    require(m.ttft_seconds + m.generation_wall_seconds == m.total_seconds,
+            "generation duration starts at the first token");
 }
 
 void test_reasoning_effort_and_cli() {
@@ -504,6 +519,7 @@ void test_sse_transport_coalescing_and_cancel() {
 
 int main() {
     std::cout << "[test_text_and_spec]\n";
+    test_generation_timings();
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_tool_and_sampling_request();

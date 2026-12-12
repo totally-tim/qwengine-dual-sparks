@@ -10,7 +10,6 @@
 #include <httplib.h>
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -52,7 +51,6 @@ private:
     private:
         HttpServer* owner_ = nullptr;
         std::uint64_t id_  = 0;
-        std::chrono::steady_clock::time_point started_;
         std::atomic<bool> finished_{false};
     };
 

@@ -9,6 +9,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <iomanip>
@@ -120,7 +121,7 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
 
 HttpServer::RequestLifecycle::RequestLifecycle(HttpServer& owner, std::uint64_t id,
                                                std::string summary)
-    : owner_(&owner), id_(id), started_(std::chrono::steady_clock::now()) {
+    : owner_(&owner), id_(id) {
     owner_->logger_->info("request {} start {}", id_, summary);
 }
 
@@ -136,8 +137,7 @@ void HttpServer::RequestLifecycle::done(const GenerationOutcome& outcome) {
         "ttft={:.3f}s prefill={:.3f}s decode={:.1f} tok/s spec={}/{} total={:.3f}s",
         id_, outcome.prompt_tokens, m.reused_prompt_tokens, outcome.completion_tokens,
         outcome.reasoning_tokens, outcome.tool_calls.size(), m.ttft_seconds, m.prefill_seconds,
-        decode_rate, m.speculative_accepted_tokens, m.speculative_draft_tokens,
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count());
+        decode_rate, m.speculative_accepted_tokens, m.speculative_draft_tokens, m.total_seconds);
 }
 
 void HttpServer::RequestLifecycle::failure(const std::string& reason) {
