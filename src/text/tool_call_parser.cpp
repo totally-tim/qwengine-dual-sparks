@@ -713,7 +713,11 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
         const FallbackReason failure = parser.parse(raw_calls);
         if (failure == FallbackReason::None) {
             ParsedToolCallOutput out;
-            out.content = rtrim_format_whitespace(std::string_view(text).substr(0, search_pos));
+            // Drop consecutive duplicate openers only once the entire suffix
+            // parses. A quoted or separately mentioned tag is still prose.
+            auto prefix = std::string_view(text).substr(0, search_pos);
+            while (prefix.ends_with(kToolOpen)) prefix.remove_suffix(kToolOpen.size());
+            out.content = rtrim_format_whitespace(prefix);
             out.diagnostics.marker_seen = true;
             out.tool_calls.reserve(raw_calls.size());
             for (const RawToolCall& raw : raw_calls) {

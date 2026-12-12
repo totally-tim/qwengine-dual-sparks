@@ -978,6 +978,41 @@ void test_tool_call_parser_hardening() {
                 "prose preserved before real tool call");
     }
 
+    // The model can repeat an opening marker before the first function.
+    {
+        const std::string call =
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n"
+            "</function>\n</tool_call>";
+        auto check = [&](const std::string& raw, const std::string& expected, bool have_call) {
+            auto parsed = text::parse_qwen_tool_call_output(raw, 128, *contract);
+            require(parsed.is_tool_call_response == have_call && parsed.content == expected,
+                    "only redundant openers immediately before a valid call are structural");
+            for (std::size_t split = 0; split <= raw.size(); ++split) {
+                text::ToolCallOutputDecoder dec(contract, 128);
+                const std::string_view bytes = raw;
+                std::string out = dec.feed(bytes.substr(0, split));
+                out += dec.feed(bytes.substr(split));
+                auto term = dec.finish();
+                require(out + term.content == expected && term.tool_calls.size() == (have_call ? 1u : 0u),
+                        "streaming and full parsing agree at every boundary");
+                if (have_call) {
+                    const auto& tool = term.tool_calls.front();
+                    require(tool.name == "get_weather" && Json::parse(tool.arguments_json).at("city") == "Lima",
+                            "duplicate opener preserves the selected function and parameters");
+                }
+            }
+        };
+        check("Looking it up.<tool_call>" + call, "Looking it up.", true);
+        check("<tool_call><tool_call>" + call, "", true);
+        check("Use \"<tool_call>\".\n<tool_call>" + call, "Use \"<tool_call>\".", true);
+        check("Write <tool_call>\n" + call, "Write <tool_call>", true);
+        check("Example <tool_call> body.\n" + call, "Example <tool_call> body.", true);
+        check("Bad <tool_call><function=oops>\n" + call, "Bad <tool_call><function=oops>", true);
+        check("No call <tool_call><tool_call>", "No call <tool_call><tool_call>", false);
+        const auto trailing = "<tool_call>" + call + " more text";
+        check(trailing, trailing, false);
+    }
+
     std::cout << "  hardened multi-tool XML parser + 1-byte streaming ok\n";
 }
 
