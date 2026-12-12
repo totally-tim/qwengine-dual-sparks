@@ -793,13 +793,11 @@ void Scheduler::admit_waiting() {
         // preemption resume).
         if (!pending.resumed_from_preemption) {
             radix_.record_match_metrics(pending.original_prompt_tokens, match.matched_tokens);
-            pending.initial_matched_tokens = match.matched_tokens;
         }
 
         RunningRequest req;
         req.request_id = pending.request_id;
         req.active_slot = active_slot;
-        req.locked_node_id = match.locked_node_id;
         req.original_prompt_tokens = pending.original_prompt_tokens;
         req.max_new_tokens = pending.max_new_tokens;
         req.sampling = pending.sampling;
@@ -813,14 +811,11 @@ void Scheduler::admit_waiting() {
         req.page_vision_hashes = std::move(pending.page_vision_hashes);
         req.all_tokens = req.prompt_tokens;
         req.generated_tokens = std::move(pending.generated_tokens);
-        req.matched_tokens = match.matched_tokens;
+        req.resumed_from_preemption = pending.resumed_from_preemption;
         req.initial_matched_tokens = pending.initial_matched_tokens;
-        req.prefill_pos = match.matched_tokens;
-        req.pos = match.matched_tokens;
-        req.committed_tokens = match.matched_tokens;
-        req.last_ckpt_pos = match.matched_tokens;
+        req.short_at_admission = is_short;
         req.block_table = std::move(match.matched_kv_pages);
-        req.pending_restore_ckpt = match.gdn_ckpt_slot;
+        req.start_at(match.locked_node_id, match.matched_tokens, match.gdn_ckpt_slot);
         req.needs_full_block_table_sync = true;
         req.admit_seq = ++admit_clock_;
 
@@ -1531,12 +1526,11 @@ StepPlan Scheduler::next_step() {
         next = std::find(prefilling_.begin(), prefilling_.end(), deferred_prefill_);
     }
     bool fast = false;
-    if (next == prefilling_.end() && (!decode_due_ || decoding_.empty()) &&
-        config_.short_prefill_threshold > 0) {
+    if (next == prefilling_.end() && (!decode_due_ || decoding_.empty())) {
+        // A shared checkpoint must not promote a queued sibling ahead of
+        // the request still filling the rest of the same prefix.
         next = std::find_if(prefilling_.begin(), prefilling_.end(), [&](std::uint64_t id) {
-            const auto& req = running_.at(id);
-            return req.prompt_tokens.size() - req.matched_tokens <=
-                   static_cast<std::size_t>(config_.short_prefill_threshold);
+            return running_.at(id).short_at_admission;
         });
         fast = next != prefilling_.end();
     }
@@ -1559,6 +1553,25 @@ bool Scheduler::is_stop_token(const RunningRequest& req, TokenId tok) const noex
     return std::find(req.stop_tokens.begin(), req.stop_tokens.end(), tok) != req.stop_tokens.end();
 }
 
+// A request admitted alongside a cold prefill can use each completed checkpoint
+// before its first forward. Compare only the new segment and leave at least one
+// private token for first-token logits. The tree owns the pages if the producer exits.
+void Scheduler::share_prefill_checkpoint(const RunningRequest& owner, RadixNodeId base) {
+    if (owner.has_vision || owner.rope_delta != 0 || prefilling_.size() < 2) return;
+    const auto* node = radix_.find_node(owner.locked_node_id);
+    if (!node || !node->has_checkpoint()) return;
+    for (auto id : prefilling_) {
+        auto& dst = running_.at(id);
+        if (!dst.can_follow(owner, base) || dst.prompt_tokens.size() <= node->depth_tokens) continue;
+        const auto start = dst.matched_tokens;
+        if (!std::equal(owner.prompt_tokens.begin() + start,
+                        owner.prompt_tokens.begin() + node->depth_tokens,
+                        dst.prompt_tokens.begin() + start)) continue;
+        radix_.extend_match(base, node->id, dst.block_table);
+        dst.start_at(node->id, node->depth_tokens, node->gdn_ckpt_slot);
+    }
+}
+
 void Scheduler::commit_single_prefill_result(const PrefillChunkResult& result) {
     auto it = running_.find(result.request_id);
     if (it == running_.end()) {
@@ -1577,7 +1590,10 @@ void Scheduler::commit_single_prefill_result(const PrefillChunkResult& result) {
         const std::uint32_t save_pos = req.in_flight_save_pos;
         req.in_flight_save_ckpt = -1;
         req.in_flight_save_pos = 0;
-        commit_segment_to_radix(req, save_pos, ckpt, /*attach_dflash_tip=*/false, nullptr);
+        const auto base = req.locked_node_id;
+        if (commit_segment_to_radix(req, save_pos, ckpt, /*attach_dflash_tip=*/false, nullptr)) {
+            share_prefill_checkpoint(req, base);
+        }
     }
 
     if (req.cancelled) {

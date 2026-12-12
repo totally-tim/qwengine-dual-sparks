@@ -311,10 +311,25 @@ private:
 
         std::int32_t pending_restore_ckpt = -1;
         bool needs_full_block_table_sync = true;
+        bool short_at_admission = false;
         bool has_run_any_step = false;
+        bool resumed_from_preemption = false;
         bool cancelled = false;
         bool is_decoding = false;
         std::uint64_t admit_seq = 0;
+
+        void start_at(RadixNodeId node, std::uint32_t tokens, std::int32_t checkpoint) {
+            locked_node_id = node;
+            pending_restore_ckpt = checkpoint;
+            matched_tokens = prefill_pos = pos = committed_tokens = last_ckpt_pos = tokens;
+            if (!resumed_from_preemption) initial_matched_tokens = tokens;
+        }
+
+        bool can_follow(const RunningRequest& owner, RadixNodeId base) const {
+            return !has_run_any_step && !resumed_from_preemption && allocated_pages.empty() &&
+                   !cancelled && allow_prefix_reuse && !has_vision && rope_delta == 0 &&
+                   locked_node_id == base && loop.cache_key() == owner.loop.cache_key();
+        }
 
         // In-flight prefill chunk tracking.
         std::uint32_t in_flight_end_pos = 0;
@@ -334,6 +349,7 @@ private:
     bool commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
                                  std::int32_t ckpt_slot, bool attach_dflash_tip,
                                  std::int32_t* out_tip_slot);
+    void share_prefill_checkpoint(const RunningRequest& owner, RadixNodeId base);
     void commit_single_prefill_result(const PrefillChunkResult& result);
     void release_running_request(std::uint64_t request_id, FinishReason reason);
     void release_waiting_request(std::deque<PendingRequest>::iterator it, FinishReason reason);

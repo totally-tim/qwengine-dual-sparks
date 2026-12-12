@@ -139,6 +139,10 @@ public:
 
     void record_match_metrics(std::size_t prompt_tokens, std::size_t matched_tokens) noexcept;
 
+    // Move one request's lock to a newly saved descendant, after checking
+    // the suffix. Append the tree's physical pages, including any split edges.
+    void extend_match(RadixNodeId locked, RadixNodeId descendant, std::vector<std::int32_t>& pages);
+
     // Inserts a 64-token-aligned token segment + physical KV pages under `parent_or_root` and
     // attaches `gdn_ckpt_slot` (transferring ownership of `gdn_ckpt_slot` to the tree; if the
     // target node already holds a checkpoint, the duplicate slot is freed).
@@ -216,6 +220,7 @@ private:
     PageKey make_node_page_key(const RadixNode& node, std::size_t page_idx) const;
     std::uint64_t compute_node_signature(std::uint64_t parent_sig, const RadixNode& node) const;
     ReuseProfile reuse_profile(const RadixNode* node) const noexcept;
+    void record_hit(RadixNode& node, std::uint64_t epoch) noexcept;
     void touch_path(RadixNodeId node_id, std::uint64_t seq);
     void adjust_subtree_ckpts(RadixNodeId node_id, std::int32_t delta);
     void attach_checkpoint(RadixNode* node, std::int32_t gdn_ckpt_slot);

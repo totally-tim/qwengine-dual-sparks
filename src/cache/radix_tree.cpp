@@ -391,10 +391,8 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
     const std::uint64_t hit_epoch = record_metrics ? request_epoch_ : (request_epoch_ + 1ULL);
     for (RadixNode* node : matched_nodes) {
         node->last_access_seq = now;
-        node->last_hit_epoch = hit_epoch;
-        ++node->hit_count;
         ++node->lock_ref;
-        lfu_sketch_.increment(node->prefix_signature);
+        record_hit(*node, hit_epoch);
         result.matched_kv_pages.insert(result.matched_kv_pages.end(), node->kv_pages.begin(),
                                        node->kv_pages.end());
     }
@@ -405,6 +403,42 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
     }
 
     return result;
+}
+
+void RadixTree::record_hit(RadixNode& node, std::uint64_t epoch) noexcept {
+    node.last_hit_epoch = epoch;
+    ++node.hit_count;
+    lfu_sketch_.increment(node.prefix_signature);
+}
+
+void RadixTree::extend_match(RadixNodeId locked, RadixNodeId descendant,
+                             std::vector<std::int32_t>& pages) {
+    auto* node = get_node_mut(descendant, "extend_match");
+    auto* base = get_node_mut(locked == kInvalidNodeId ? kRootNodeId : locked, "extend_match");
+    if (!node->has_checkpoint() || node->depth_tokens <= base->depth_tokens ||
+        pages.size() != base->depth_tokens / kPageSize ||
+        (locked != kInvalidNodeId && base->direct_locks == 0)) {
+        throw std::logic_error("RadixTree::extend_match: invalid checkpoint or parent lock");
+    }
+    // A previous branch may have split this segment. Its canonical pages
+    // can differ from the producer's private allocation before the split.
+    for (auto* p = node; p != base; p = get_node_mut(p->parent, "extend_match")) {
+        if (p->depth_tokens <= base->depth_tokens)
+            throw std::logic_error("RadixTree::extend_match: unrelated checkpoint");
+    }
+    pages.resize(node->depth_tokens / kPageSize);
+    const auto now = ++access_clock_;
+    for (auto* p = node; p != base; p = get_node_mut(p->parent, "extend_match")) {
+        std::copy_backward(p->kv_pages.begin(), p->kv_pages.end(),
+                           pages.begin() + p->depth_tokens / kPageSize);
+        ++p->lock_ref;
+        p->last_access_seq = now;
+        record_hit(*p, request_epoch_);
+    }
+    if (locked == kInvalidNodeId) ++base->lock_ref;
+    else --base->direct_locks;
+    ++node->direct_locks;
+    cached_tokens_total_ += node->depth_tokens - base->depth_tokens;
 }
 
 void RadixTree::record_match_metrics(std::size_t prompt_tokens,

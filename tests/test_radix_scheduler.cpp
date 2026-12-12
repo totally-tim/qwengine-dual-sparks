@@ -1097,12 +1097,24 @@ void test_6_cancellation_and_preemption_leak_check() {
         d2.max_new_tokens = 2;
         (void)sched.submit_request(std::move(d1));
         (void)sched.submit_request(std::move(d2));
+        bool saw_duplicate = false;
         while (!sched.empty()) {
             StepPlan plan = sched.next_step();
             if (plan.kind == StepPlan::Kind::PrefillChunk) {
                 sched.finish_prefill_chunk(PrefillChunkResult{
                     plan.prefill.request_id,
                     plan.prefill.is_final_chunk ? std::optional<TokenId>(77) : std::nullopt});
+            } else if (plan.kind == StepPlan::Kind::PrefillBatch) {
+                require(plan.prefill_batch.size() == 2 && plan.pre_ops.size() == 1,
+                        "the duplicate joins the last chunk after a single restore");
+                std::vector<PrefillChunkResult> results;
+                for (const auto& pf : plan.prefill_batch) {
+                    require(pf.start_pos == 448 && pf.tokens.size() == 64 && pf.is_final_chunk,
+                            "both requests still produce final logits");
+                    results.push_back({pf.request_id, 77});
+                }
+                sched.finish_prefill_batch(results);
+                saw_duplicate = true;
             } else if (plan.kind == StepPlan::Kind::DecodeBatch) {
                 std::vector<DecodeStepResult> dr;
                 for (const auto& e : plan.decode_entries) {
@@ -1111,6 +1123,7 @@ void test_6_cancellation_and_preemption_leak_check() {
                 (void)sched.finish_decode_step(dr);
             }
         }
+        require(saw_duplicate, "the second 512-token prompt reused the first 448 tokens");
         sched.validate_invariants();
         tree.evict_all_unlocked();
         require(kv.used_pages() == 0 && gdn.used_slots() == 0 && tips.used_slots() == 0 &&
@@ -1543,6 +1556,156 @@ void test_admission_without_reclaimable_pages() {
     }
     require(pos == 80, "sub-page chunks cross page boundary");
     subpage.validate_invariants();
+}
+
+void test_concurrent_split_prefix() {
+    KvBlockAllocator kv(512);
+    ActiveSlotPool active(8);
+    GdnCheckpointPool gdn(128);
+    DFlashTipCache tips(8);
+    RadixTree tree(kv, gdn, &tips, 2048);
+    SchedulerConfig cfg;
+    cfg.max_running = 8;
+    cfg.prefill_chunk_size = cfg.checkpoint_interval = 2048;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    RequestSpec base;
+    base.prompt_tokens = make_tokens(7021, 2374);
+    base.max_new_tokens = 1;
+
+    // This older branch splits the next prompt's first insertion into two
+    // edges. There is no checkpoint at the split itself.
+    RequestSpec older = base;
+    ++older.prompt_tokens[1300];
+    run_single_request_to_completion(sched, older);
+    const auto old_prefix = tree.match_prefix(older.prompt_tokens, {}, true, false);
+    require(old_prefix.matched_kv_pages.size() >= 20, "seed 20 common physical pages");
+    tree.unlock_path(old_prefix.locked_node_id);
+
+    const auto owner = sched.submit_request(base);
+    ++base.prompt_tokens[2176];
+    const auto follower = sched.submit_request(base);
+    const auto first = sched.next_step();
+    require(first.kind == StepPlan::Kind::PrefillChunk && first.prefill.request_id == owner &&
+                first.prefill.tokens.size() == 2048 && first.prefill.start_pos == 0,
+            "no GDN state at the earlier divergence");
+    sched.finish_prefill_chunk({owner, std::nullopt});
+    require(sched.cancel_request(owner), "release producer after saving new edge");
+    const auto next = sched.next_step();
+    require(next.kind == StepPlan::Kind::PrefillChunk && next.prefill.request_id == follower &&
+                next.prefill.start_pos == 2048 && next.pre_ops.size() == 1,
+            "reuse a checkpoint spanning a split without an intermediate checkpoint");
+    const auto& pages = next.prefill.block_table_delta;
+    require(pages.size() >= 32 &&
+                std::equal(pages.begin(), pages.begin() + 20, old_prefix.matched_kv_pages.begin()) &&
+                std::equal(pages.begin() + 20, pages.begin() + 32,
+                           first.prefill.block_table_delta.begin() + 20),
+            "use the canonical radix pages on both sides of the split");
+    require(sched.cancel_request(follower), "cancel after split restore");
+    sched.finish_prefill_chunk({follower, std::nullopt});
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+            "release split path and all private pages");
+}
+
+void test_concurrent_prefix_reuse() {
+    // All callers arrive before a single page has reached the tree.
+    KvBlockAllocator kv(512);
+    ActiveSlotPool active(16);
+    GdnCheckpointPool gdn(128);
+    DFlashTipCache tips(16);
+    RadixTree tree(kv, gdn, &tips, 2048);
+    SchedulerConfig cfg;
+    cfg.max_running = 16;
+    cfg.prefill_chunk_size = cfg.checkpoint_interval = 2048;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    RequestSpec base;
+    base.prompt_tokens = make_tokens(3333, 4096 + 97);
+    base.max_new_tokens = 1;
+    const auto owner = sched.submit_request(base);
+    RequestSpec copy = base;
+    copy.prompt_tokens[4096] += 1;
+    const auto first = sched.submit_request(copy);
+    copy.prompt_tokens.resize(4096 + 39);
+    const auto second = sched.submit_request(copy);
+    const auto cancelled = sched.submit_request(copy);
+
+    // Divergence within a single page, a different loop, vision, no reuse, and
+    // an exact page-end prompt (still needs a final logit).
+    copy = base;
+    copy.prompt_tokens[4095] += 1;
+    const auto partial = sched.submit_request(copy);
+    copy = base;
+    copy.loop.depth = 2;
+    const auto loop = sched.submit_request(copy);
+    copy = base;
+    copy.page_vision_hashes.assign(copy.prompt_tokens.size() / kPageSize, 123u);
+    const auto image = sched.submit_request(copy);
+    copy = base;
+    copy.allow_prefix_reuse = false;
+    const auto no_reuse = sched.submit_request(copy);
+    copy = base;
+    copy.prompt_tokens.resize(4096);
+    const auto aligned = sched.submit_request(copy);
+
+    std::vector<std::int32_t> prefix_pages;
+    int checkpoint = -1;
+    for (int step = 0; step < 2; ++step) {
+        const auto plan = sched.next_step();
+        const auto& pf = plan.prefill;
+        require(plan.kind == StepPlan::Kind::PrefillChunk && pf.request_id == owner &&
+                    pf.tokens.size() == 2048 && plan.post_ops.size() == 1,
+                "one cold owner fills both checkpoint intervals");
+        prefix_pages.insert(prefix_pages.end(), pf.block_table_delta.begin(),
+                            pf.block_table_delta.end());
+        checkpoint = plan.post_ops[0].ckpt_slot;
+        if (step == 1) require(sched.cancel_request(owner), "cancel owner while saving");
+        sched.finish_prefill_chunk({owner, std::nullopt});
+        sched.validate_invariants();
+    }
+    const auto metrics = tree.metrics();
+    require(metrics.cached_tokens_total == 3 * 4096 + 2 * 2048,
+            "count the shared prefix once per eligible admission");
+    require(metrics.prompt_tokens_total == 9 * 4096 + 6 * 97 + 2 * 39,
+            "checkpoint sharing must not duplicate prompt accounting");
+    require(sched.cancel_request(cancelled), "cancel a follower before restore");
+    sched.validate_invariants();
+    const auto pack = sched.next_step();
+    require(pack.kind == StepPlan::Kind::PrefillBatch && pack.prefill_batch.size() == 2 &&
+                pack.pre_ops.size() == 2, "both branches can finish in a single packed forward");
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto& pf = pack.prefill_batch[i];
+        require(pf.request_id == (i == 0 ? first : second) && pf.start_pos == 4096 &&
+                    pf.tokens.size() == (i == 0 ? 97 : 39) && pf.is_final_chunk &&
+                    !pf.reset_active_slot && pf.block_table_offset == 0 &&
+                    pf.block_table_delta.size() > prefix_pages.size() &&
+                    std::equal(prefix_pages.begin(), prefix_pages.end(), pf.block_table_delta.begin()),
+                "the first step installs the full shared table and each private tail");
+        require(pack.pre_ops[i].ckpt_slot == checkpoint, "restore the last common checkpoint");
+    }
+    const std::vector<PrefillChunkResult> results{{first, 17}, {second, 18}};
+    sched.finish_prefill_batch(results);
+    const auto completed = sched.take_completed();
+    require(completed.size() == 4, "producer, cancelled follower and two completed tails");
+    for (const auto& done : completed) {
+        require(done.matched_prefix_tokens == (done.request_id == owner ? 0u : 4096u),
+                "completion retains actual prefix reuse");
+    }
+    for (auto id : {partial, loop, image, no_reuse, aligned}) {
+        require(sched.cancel_request(id), "cancel remaining branch");
+    }
+    require(sched.next_step().kind == StepPlan::Kind::Idle, "drain remaining branches");
+    const auto rest = sched.take_completed();
+    require(rest.size() == 5, "all remaining branches released");
+    for (const auto& done : rest) {
+        const bool shared = done.request_id == partial || done.request_id == aligned;
+        require(done.matched_prefix_tokens == (shared ? 2048u : 0u),
+                "respect the last token, page contents, loop, vision and reuse policy");
+    }
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+            "release all shared locks, KV pages and checkpoint slots");
 }
 
 void test_tip_lookup_at_restore() {
@@ -2191,6 +2354,8 @@ int main() {
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
     test_bounded_short_prefill();
+    test_concurrent_split_prefix();
+    test_concurrent_prefix_reuse();
     test_tip_lookup_at_restore();
     test_admission_without_reclaimable_pages();
     test_9_adaptive_mixed_chunking_and_warm_batch();
