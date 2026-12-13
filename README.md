@@ -207,6 +207,18 @@ Each trial copies SQL and CSV files and makes one or four edits in Python files.
 
 On two GB10 nodes with K8V8, the ordered lookup path in `34f8126` increased median throughput from 429 to 544 tokens/s compared with `630edb8`. It won all eight alternating restart pairs. The median paired gain was 26.95%. All 64 replies per build matched their targets, with 38,193 completion tokens per build. The test measures copying and editing. Use the session workload to measure mixed traffic.
 
+### Measure chat history processing
+
+Start each build on a fresh pair. Use the same trial number for both builds, then increment it at the next restart. Run the client from the same host each time.
+
+```bash
+python3 scripts/bench_history.py "${server[@]}" --trial 1
+```
+
+The client times token counting with one and four concurrent requests, then asks for a single digit. The tool history with eight calls only measures counting. Each timing excludes the first round and reports the median of the rest. The score includes all 50 replies. Compare the input and answer hashes, work counters and score before comparing times.
+
+On two GB10 nodes, we tested `fc5f34e` with and without the tokenizer and template changes from `e4b4e39` and `6156636`. Across eight alternating restart pairs, median one-token reply time fell from 45.4 to 42.6 ms for 45 messages and from 58.9 to 49.4 ms for 225 messages. The median paired reductions were 5.8% and 17.9%. Short chats showed no clear change. All 400 replies matched across builds, including the same four wrong digits.
+
 ### Check greedy decoding
 
 The same prompt should produce the same text whether the engine verifies a tree of draft tokens or takes one token per step. Start both ranks with `QWENGINE_SPEC_TREE=off QWENGINE_SPEC_SCHEDULE=32:1` and save a reference.
