@@ -225,7 +225,8 @@ std::vector<std::uint64_t> compute_page_vision_hashes(const text::PreparedText& 
 using engine::VisionChunkSideband;
 
 constexpr std::size_t kMaxControlFrameBytes = 256ULL << 20;
-constexpr std::uint32_t kTp2HelloMagic      = 0x5450324fu;  // "TP2O": ordered lookup and cap
+// "TP2S" requires vision slice/discard plans and acknowledged shutdown.
+constexpr std::uint32_t kTp2HelloMagic      = 0x54503253u;
 constexpr std::uint32_t kTp2PrefillMagic    = 0x54503250u;  // "TP2P"
 
 struct Tp2SessionHello {
@@ -501,6 +502,7 @@ class Engine::Impl {
 public:
     explicit Impl(EngineOptions engine_options);
     ~Impl();
+    void request_stop();
 
     Impl(const Impl&)            = delete;
     Impl& operator=(const Impl&) = delete;
@@ -517,7 +519,19 @@ public:
     std::atomic<std::uint32_t> in_flight_prep{0};
     bool stopping  = false;
     bool active    = false;
-    bool available = false;
+    enum class RunState { Ready, Stopped, Failed };
+    RunState run_state = RunState::Stopped;
+
+    // Hold mu while reading rt_. The worker retires the runtime under that
+    // lock and destroys it outside the lock, potentially waiting for CUDA.
+    bool transport_failed() const {
+        return rt_ && rt_->comm() && rt_->comm()->has_fatal_error();
+    }
+
+    bool available() const {
+        return run_state == RunState::Ready && !stopping && !transport_failed();
+    }
+
     std::shared_ptr<RequestState> current;
     RuntimeStats stats;
     LoadSummary load;
@@ -620,20 +634,49 @@ Engine::Impl::Impl(EngineOptions engine_options)
 }
 
 Engine::Impl::~Impl() {
-    {
-        std::lock_guard lock(mu);
+    request_stop();
+    if (worker_.joinable()) worker_.join();
+}
+
+void Engine::Impl::request_stop() {
+    std::unique_lock lock(mu);
+    if (run_state != RunState::Ready || transport_failed()) return;
+    if (!stopping) {
         stopping = true;
         if (current) current->cancelled.store(true);
-        if (options.tp_rank > 0 && rt_ && rt_->comm()) rt_->comm()->abort_control();
+        cv.notify_all();
+
+        // Rank 0 can have a collective in flight. Its next shutdown plan
+        // releases the worker after both ranks finish that collective.
+        if (options.tp_rank > 0) {
+            try {
+                rt_->comm()->request_peer_stop();
+            } catch (const std::exception& error) {
+                spdlog::error("worker stop request failed: {}", error.what());
+                run_state = RunState::Failed;
+                rt_->comm()->abort_control();
+                cv.notify_all();
+                return;
+            }
+        }
     }
-    cv.notify_all();
-    if (worker_.joinable()) worker_.join();
+
+    // Wait for the shutdown plan on both ranks. A successful HTTP close
+    // alone does not establish that the final collective completed.
+    if (options.tp_size > 1 &&
+        !cv.wait_for(lock, comm::IdleHeartbeat::timeout,
+                     [this] { return run_state != RunState::Ready; })) {
+        spdlog::error("timed out waiting for TP shutdown");
+        run_state = RunState::Failed;
+        rt_->comm()->abort_control();
+        cv.notify_all();
+    }
 }
 
 void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
     {
         std::lock_guard lock(mu);
-        if (!available || stopping) {
+        if (!available()) {
             throw RequestError(RequestErrorKind::Unavailable, "engine is not available");
         }
         const std::size_t cap =
@@ -962,7 +1005,7 @@ void Engine::Impl::start_runtime() {
     local_.max_gdn_slots      = static_cast<std::uint64_t>(rt_->state().gdn_ckpt_slots());
     local_.kv_cache_memory_gb = static_cast<double>(rt_->state().bytes()) / double(1ULL << 30);
     stats                     = local_;
-    available                 = true;
+    run_state                 = RunState::Ready;
 }
 
 ResolvedLoopParameters Engine::Impl::resolve_request_loop(const RequestOptions& opt) const {
@@ -1489,7 +1532,14 @@ void Engine::Impl::run_batched_rank0() {
     std::vector<std::uint32_t> full_mask_buf(
         (static_cast<std::size_t>(dims::kVocab) + 31u) / 32u, 0u);
 
-    auto publish_ctx_output = [](BatchedRequestContext& ctx, text::PublishedOutput output) {
+    const auto check_transport = [comm] {
+        if (comm && comm->has_fatal_error()) {
+            throw RequestError(RequestErrorKind::Unavailable, "TP communication failed");
+        }
+    };
+    auto publish_ctx_output = [check_transport](BatchedRequestContext& ctx,
+                                                text::PublishedOutput output) {
+        check_transport();
         for (OutputDelta& delta : output) {
             if (delta.text.empty()) continue;
             (delta.channel == OutputChannel::Reasoning ? ctx.result.reasoning : ctx.result.content) +=
@@ -1680,6 +1730,7 @@ void Engine::Impl::run_batched_rank0() {
             }
             ctx.result.timings.total_seconds =
                 ctx.rq->preparation.seconds + seconds_between(ctx.rq->submitted, t_end);
+            check_transport();
             ctx.rq->finish(std::move(ctx.result));
             active_requests.erase(it);
         }
@@ -1846,6 +1897,7 @@ void Engine::Impl::run_batched_rank0() {
         CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
     };
 
+    std::exception_ptr step_failure;
     std::uint64_t step_counter = 0;
     for (;;) {
         try {
@@ -1874,8 +1926,15 @@ void Engine::Impl::run_batched_rank0() {
                 std::unique_lock lock(mu);
                 const auto has_work = [this] { return stopping || !queue.empty(); };
                 if (comm) {
-                    while (!cv.wait_for(lock, comm::IdleHeartbeat::interval, has_work)) {
-                        comm->tick_idle_heartbeat();
+                    // Notice a worker stop promptly without increasing heartbeat traffic.
+                    auto next_ping = Clock::now() + comm::IdleHeartbeat::interval;
+                    while (!cv.wait_for(lock, std::chrono::milliseconds(250), has_work)) {
+                        const bool due = Clock::now() >= next_ping;
+                        if (due) next_ping = Clock::now() + comm::IdleHeartbeat::interval;
+                        if (due ? comm->tick_idle_heartbeat() : comm->poll_worker_stop()) {
+                            stopping = true;
+                            break;
+                        }
                     }
                 } else {
                     cv.wait(lock, has_work);
@@ -1932,6 +1991,11 @@ void Engine::Impl::run_batched_rank0() {
                 if (stopping) break;
             }
 
+            if (comm && comm->poll_worker_stop()) {
+                std::lock_guard lock(mu);
+                stopping = true;
+                break;
+            }
             cache::StepPlan plan = scheduler.next_step();
             drain_completed();
             if (plan.kind == cache::StepPlan::Kind::Idle) {
@@ -2555,11 +2619,7 @@ void Engine::Impl::run_batched_rank0() {
         } catch (const std::exception& error) {
             spdlog::error("batched engine step failed: {}", error.what());
             if (comm) comm->abort_control();
-            auto ex = std::current_exception();
-            for (auto& [id, ctx] : active_requests) {
-                ctx.rq->fail(ex);
-            }
-            active_requests.clear();
+            step_failure = std::current_exception();
             break;
         }
 
@@ -2568,33 +2628,52 @@ void Engine::Impl::run_batched_rank0() {
         }
     }
 
-    rt_->drain_async_prefill();
-
-    // Signal Rank 1 cleanly on shutdown.
-    if (comm != nullptr) {
+    // On failure, notify the service and release every waiter before draining
+    // pending CUDA work that may still depend on the disconnected peer.
+    if (!step_failure) {
         try {
-            cache::StepPlan shutdown_plan;
-            shutdown_plan.kind = cache::StepPlan::Kind::Shutdown;
-            send_control_frame(comm, shutdown_plan.serialize());
-        } catch (...) {
+            rt_->drain_async_prefill();
+            batch_runner_->finish_pending_tail();
+            if (comm != nullptr) {
+                CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+                check_transport();
+                cache::StepPlan shutdown_plan;
+                shutdown_plan.kind = cache::StepPlan::Kind::Shutdown;
+                send_control_frame(comm, shutdown_plan.serialize());
+                comm->wait_for_worker_shutdown();
+            }
+        } catch (const std::exception& error) {
+            spdlog::error("batched engine shutdown failed: {}", error.what());
+            if (comm) comm->abort_control();
+            step_failure = std::current_exception();
         }
     }
 
     std::deque<std::shared_ptr<RequestState>> abandoned;
     {
         std::lock_guard lock(mu);
-        available = false;
-        active    = false;
+        if (run_state == RunState::Ready) {
+            run_state = step_failure || transport_failed() ? RunState::Failed : RunState::Stopped;
+        }
+        active = false;
+        cv.notify_all();
         abandoned.swap(queue);
     }
     const auto shutdown_ex = std::make_exception_ptr(
         RequestError(RequestErrorKind::Unavailable, "engine is shutting down"));
     for (auto& [id, ctx] : active_requests) {
-        ctx.rq->fail(shutdown_ex);
+        ctx.rq->fail(step_failure ? step_failure : shutdown_ex);
     }
     active_requests.clear();
     for (auto& request : abandoned) {
         request->fail(shutdown_ex);
+    }
+    if (step_failure) {
+        try {
+            rt_->drain_async_prefill();
+        } catch (const std::exception& error) {
+            spdlog::error("prefill drain after engine failure: {}", error.what());
+        }
     }
 }
 
@@ -2603,20 +2682,22 @@ void Engine::Impl::run_batched_rank1() {
     if (comm == nullptr) {
         spdlog::error("rank 1 worker missing RDMA transport");
         std::lock_guard lock(mu);
-        available = false;
+        run_state = RunState::Failed;
+        cv.notify_all();
         return;
     }
 
     for (;;) {
         {
             std::lock_guard lock(mu);
-            if (stopping) break;
+            if (run_state != RunState::Ready) break;
         }
         std::vector<std::uint8_t> frame;
         try {
             frame = recv_control_frame(comm);
         } catch (const std::exception& error) {
-            spdlog::info("rank 1 control channel closed: {}", error.what());
+            spdlog::error("rank 1 control channel closed: {}", error.what());
+            comm->abort_control();
             break;
         }
 
@@ -2629,8 +2710,17 @@ void Engine::Impl::run_batched_rank1() {
             if (plan.kind == cache::StepPlan::Kind::Shutdown) {
                 rt_->drain_async_prefill();
                 batch_runner_->finish_pending_tail();
+                CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+                // Serialize the last reverse byte with request_peer_stop().
+                // Neither side can release its transport until both drained.
+                std::lock_guard lock(mu);
+                if (run_state != RunState::Ready || transport_failed()) break;
+                comm->acknowledge_shutdown();
+                run_state = RunState::Stopped;
+                active = false;
+                cv.notify_all();
                 spdlog::info("rank 1 received shutdown plan");
-                break;
+                return;
             }
             if (plan.kind == cache::StepPlan::Kind::Idle) {
                 rt_->drain_async_prefill();
@@ -2674,8 +2764,9 @@ void Engine::Impl::run_batched_rank1() {
     }
 
     std::lock_guard lock(mu);
-    available = false;
-    active    = false;
+    run_state = RunState::Failed;
+    active = false;
+    cv.notify_all();
 }
 
 void Engine::Impl::run_single() {
@@ -2704,7 +2795,7 @@ void Engine::Impl::run_single() {
     std::deque<std::shared_ptr<RequestState>> abandoned;
     {
         std::lock_guard lock(mu);
-        available = false;
+        run_state = RunState::Stopped;
         abandoned.swap(queue);
     }
     for (auto& request : abandoned) {
@@ -2738,6 +2829,7 @@ void Engine::Impl::run(std::promise<void>* ready) {
     std::unique_ptr<model::ModelRuntime> retiring;
     {
         std::lock_guard lock(mu);
+        if (transport_failed()) run_state = RunState::Failed;
         retiring = std::move(rt_);
     }
 }
@@ -3354,8 +3446,15 @@ RuntimeStats Engine::runtime_stats() const {
 
 bool Engine::is_available() const {
     std::lock_guard lock(impl_->mu);
-    return impl_->available;
+    return impl_->available();
 }
+
+bool Engine::has_failed() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->run_state == Impl::RunState::Failed || impl_->transport_failed();
+}
+
+void Engine::request_stop() { impl_->request_stop(); }
 
 void Engine::reset_memory_peaks() noexcept {}
 

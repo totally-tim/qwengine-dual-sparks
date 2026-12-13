@@ -103,10 +103,13 @@ QWENGINE_COMM_HD bool trailer_tag_dual_rail(std::uint64_t tag) noexcept {
     return (tag & kTrailerDualMask) != 0ull;
 }
 
-// 64-byte cache-line-aligned monotonic device sequence counter.
+// Mapped, zeroed once when the transport is created. Only the GPU writes
+// ar_seq and wait_epoch. The CPU permanently latches abort on a fatal error.
 struct alignas(64) DeviceSeqState {
     std::uint64_t ar_seq;
-    std::uint64_t pad[7];
+    std::uint64_t wait_epoch;
+    std::uint64_t abort;
+    std::uint64_t pad[5];
 };
 static_assert(sizeof(DeviceSeqState) == 64, "DeviceSeqState must occupy one cache line");
 

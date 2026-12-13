@@ -102,6 +102,12 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
     [[nodiscard]] bool is_available() const;
+    // True only after an unrecoverable engine error. A clean stop returns false.
+    [[nodiscard]] bool has_failed() const;
+
+    // Request cancellation and stop at a plan boundary. In TP=2 this
+    // waits for shutdown or failure, so call it from the supervising thread.
+    void request_stop();
 
     void reset_memory_peaks() noexcept;
 

@@ -8,7 +8,9 @@
 
 namespace qwengine::comm {
 namespace {
-constexpr std::uint8_t kAck = 0xa5;
+constexpr std::uint8_t kAck     = 0xa5;
+constexpr std::uint8_t kStop    = 0x5a;
+constexpr std::uint8_t kDrained = 0x5b;
 
 void send_idle(int fd, const void* data, std::size_t size) {
     ssize_t written;
@@ -22,24 +24,48 @@ void send_idle(int fd, const void* data, std::size_t size) {
 }
 } // namespace
 
-void IdleHeartbeat::tick(int fd, Clock::time_point now) {
-    if (sent_) {
+bool IdleHeartbeat::poll(int fd, Await expected) {
+    for (;;) {
         std::uint8_t ack{};
         ssize_t n;
         do {
             n = ::recv(fd, &ack, sizeof(ack), MSG_DONTWAIT);
         } while (n < 0 && errno == EINTR);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (now - *sent_ >= timeout) throw std::runtime_error("rank 1 idle heartbeat timed out");
-            return;
+            return false;
         }
         if (n < 0) throw std::system_error(errno, std::generic_category(), "rank 1 idle heartbeat");
         if (n == 0) throw std::runtime_error("rank 1 closed the idle heartbeat connection");
-        if (ack != kAck) throw std::runtime_error("invalid rank 1 idle heartbeat acknowledgement");
+        // TERM on rank 1 can race the shutdown plan. It never suffices
+        // as confirmation that the worker drained its final collective.
+        if (ack == kStop) return expected == Await::StopRequest;
+        if (ack == kDrained && expected == Await::ShutdownAck && !sent_) return true;
+        if (!sent_ || ack != kAck) {
+            throw std::runtime_error("invalid rank 1 idle heartbeat acknowledgement");
+        }
+        sent_.reset();
+        // A stop request can already be queued behind the reply.
+    }
+}
+
+bool IdleHeartbeat::tick(int fd, Clock::time_point now) {
+    if (poll(fd)) return true;
+    if (sent_) {
+        if (now - *sent_ >= timeout) throw std::runtime_error("rank 1 idle heartbeat timed out");
+        return false;
     }
     const std::uint64_t empty_frame = 0;
     send_idle(fd, &empty_frame, sizeof(empty_frame));
     sent_ = now;
+    return false;
+}
+
+void IdleHeartbeat::request_stop(int fd) {
+    send_idle(fd, &kStop, sizeof(kStop));
+}
+
+void IdleHeartbeat::acknowledge_shutdown(int fd) {
+    send_idle(fd, &kDrained, sizeof(kDrained));
 }
 
 void IdleHeartbeat::reply(int fd) {

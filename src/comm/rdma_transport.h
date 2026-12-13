@@ -18,7 +18,7 @@ struct DeviceCommHandle {
     RingCmd* d_ring                         = nullptr;
     SlotTrailer* d_rx_trailer_a             = nullptr;
     SlotTrailer* d_rx_trailer_b             = nullptr;
-    std::uint64_t* d_ar_seq                 = nullptr;
+    DeviceSeqState* d_seq                   = nullptr;
     SlabLayout layout{};
     std::uint32_t dual_rail_threshold_bytes = 8192;
     std::uint32_t dual_rail_active          = 0;
@@ -51,7 +51,7 @@ struct DeviceCommHandle {
 //
 // In world_size == 2 mode:
 //   - Allocates one contiguous 4 KiB-aligned slab (kSmallSlots x 1 MiB + kLargeSlots x 16 MiB TX/RX
-//     + lock-free 256-entry RingCmd queue + per-slot Rail A/B 64B trailers + monotonic d_ar_seq).
+//     + lock-free 256-entry RingCmd queue + per-slot Rail A/B 64B trailers + device sequence state).
 //   - Locks pages with mlock(), maps into GPU address space via cudaHostRegisterMapped, and
 //     registers MRs on both ConnectX-7 RoCEv2 rails.
 //   - Exchanges QP/MR metadata over the OOB TCP control socket, transitions QPs to RTS, barriers,
@@ -89,11 +89,15 @@ public:
     // Out-of-band TCP control plane.
     void send_control(const void* data, std::size_t bytes);
     void recv_control(void* data, std::size_t bytes);
-    void tick_idle_heartbeat();
+    bool poll_worker_stop();
+    bool tick_idle_heartbeat();
+    void request_peer_stop();
     void reply_idle_heartbeat();
+    void wait_for_worker_shutdown();
+    void acknowledge_shutdown();
     void barrier();
 
-    // Thread-safe wakeup for a peer blocked in recv_control() during SIGTERM shutdown.
+    // Interrupt a failed session. This also stops the GPU collective proxy.
     void abort_control() noexcept;
 
     // Idempotent shutdown (invoked automatically by destructor).

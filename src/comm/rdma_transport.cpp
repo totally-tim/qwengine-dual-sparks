@@ -1,12 +1,15 @@
 #include "comm/rdma_transport.h"
 #include "comm/idle_heartbeat.h"
+#include "comm/rank_control.h"
 
 #include <arpa/inet.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
 #include <infiniband/verbs.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -24,6 +27,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 #if defined(__linux__)
 #include <sched.h>
@@ -179,77 +183,95 @@ sockaddr_in resolve_master(const std::string& master_addr, int port) {
     return addr;
 }
 
-int open_oob_server(const std::string& master_addr, int port) {
-    sockaddr_in addr = resolve_master(master_addr, port);
-    const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd < 0) {
-        throw std::runtime_error(std::string("OOB socket() failed: ") + std::strerror(errno));
+// Before the two ranks connect, no collective can be outstanding. Bound
+// every wait here so a signal on another thread can also cancel startup.
+struct RendezvousSocket {
+    int fd;
+    explicit RendezvousSocket(int socket) : fd(socket) {}
+    RendezvousSocket(const RendezvousSocket&) = delete;
+    RendezvousSocket& operator=(const RendezvousSocket&) = delete;
+    ~RendezvousSocket() {
+        if (fd >= 0) ::close(fd);
     }
 
-    int one = 1;
-    if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0) {
-        const int err = errno;
-        ::close(listen_fd);
-        throw std::runtime_error(std::string("OOB setsockopt(SO_REUSEADDR) failed: ") +
-                                 std::strerror(err));
+    void set_nonblocking(bool enabled) const {
+        const int flags = ::fcntl(fd, F_GETFL);
+        if (flags < 0 ||
+            ::fcntl(fd, F_SETFL, enabled ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) < 0) {
+            throw std::system_error(errno, std::generic_category(), "OOB socket flags");
+        }
     }
 
-    timeval tv{};
-    tv.tv_sec = kOobConnectTimeoutSec;
-    (void)::setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        const int err = errno;
-        ::close(listen_fd);
-        throw std::runtime_error("OOB bind(port=" + std::to_string(port) +
-                                 ") failed: " + std::strerror(err));
+    int connected() {
+        set_nonblocking(false);
+        set_tcp_nodelay(fd);
+        return std::exchange(fd, -1);
     }
-    if (::listen(listen_fd, 4) != 0) {
-        const int err = errno;
-        ::close(listen_fd);
-        throw std::runtime_error(std::string("OOB listen() failed: ") + std::strerror(err));
-    }
+};
 
-    int peer_fd = -1;
-    while (true) {
-        peer_fd = ::accept(listen_fd, nullptr, nullptr);
-        if (peer_fd >= 0) { break; }
-        if (errno == EINTR) { continue; }
-        const int err = errno;
-        ::close(listen_fd);
-        throw std::runtime_error("OOB accept(port=" + std::to_string(port) +
-                                 ") failed: " + std::strerror(err));
+void check_rendezvous(std::chrono::steady_clock::time_point deadline) {
+    if (RankProcess::stop_requested.load(std::memory_order_relaxed)) {
+        throw RendezvousCancelled{};
     }
-
-    ::close(listen_fd);
-    set_tcp_nodelay(peer_fd);
-    return peer_fd;
+    if (std::chrono::steady_clock::now() >= deadline) {
+        throw std::runtime_error("OOB TP rendezvous timed out after " +
+                                 std::to_string(kOobConnectTimeoutSec) + "s");
+    }
 }
 
-int open_oob_client(const std::string& master_addr, int port) {
-    sockaddr_in addr = resolve_master(master_addr, port);
+void wait_for_socket(int fd, short events, std::chrono::steady_clock::time_point deadline) {
+    pollfd pfd{fd, events, 0};
+    for (;;) {
+        check_rendezvous(deadline);
+        const int n = ::poll(&pfd, 1, 100);
+        if (n > 0) return;
+        if (n < 0 && errno != EINTR) {
+            throw std::system_error(errno, std::generic_category(), "OOB rendezvous poll");
+        }
+    }
+}
 
+int open_oob(const TpConfig& config) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(kOobConnectTimeoutSec);
-    int last_err = 0;
-    while (std::chrono::steady_clock::now() < deadline) {
-        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            throw std::runtime_error(std::string("OOB socket() failed: ") + std::strerror(errno));
+    sockaddr_in addr = resolve_master(config.master_addr, config.master_port);
+    for (;;) {
+        check_rendezvous(deadline);
+        RendezvousSocket sock{::socket(AF_INET, SOCK_STREAM, 0)};
+        if (sock.fd < 0) throw std::system_error(errno, std::generic_category(), "OOB socket");
+        sock.set_nonblocking(true);
+        if (config.rank == 0) {
+            const int one = 1;
+            if (::setsockopt(sock.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0 ||
+                ::bind(sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+                ::listen(sock.fd, 4) < 0) {
+                throw std::system_error(errno, std::generic_category(), "OOB listen on port " +
+                                        std::to_string(config.master_port));
+            }
+            for (;;) {
+                wait_for_socket(sock.fd, POLLIN, deadline);
+                RendezvousSocket peer{::accept(sock.fd, nullptr, nullptr)};
+                if (peer.fd >= 0) return peer.connected();
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    throw std::system_error(errno, std::generic_category(), "OOB accept");
+                }
+            }
         }
-        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-            set_tcp_nodelay(fd);
-            return fd;
+
+        if (::connect(sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            return sock.connected();
         }
-        last_err = errno;
-        ::close(fd);
-        if (last_err == EINTR) { continue; }
+        if (errno == EINPROGRESS) {
+            wait_for_socket(sock.fd, POLLOUT, deadline);
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if (::getsockopt(sock.fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+                throw std::system_error(errno, std::generic_category(), "OOB connect status");
+            }
+            if (!err) return sock.connected();
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-
-    throw std::runtime_error("OOB connect(" + master_addr + ":" + std::to_string(port) +
-                             ") timed out after " + std::to_string(kOobConnectTimeoutSec) +
-                             "s; last error: " + std::strerror(last_err));
 }
 
 bool init_rail_local(RailContext& rail,
@@ -489,6 +511,18 @@ void pin_current_thread_to_cpu(int cpu_id) noexcept {
 
 } // namespace
 
+bool StalledPeer::disconnected(int fd, std::uint64_t wait_epoch) noexcept {
+    if (wait_epoch == last_epoch_) return false;
+    last_epoch_ = wait_epoch;
+    // Do not consume a frame or an ACK, even when FIN follows queued bytes.
+    pollfd pfd{fd, POLLRDHUP, 0};
+    const int n = ::poll(&pfd, 1, 0);
+    if (n < 0 && errno == EINTR) return false;
+    const bool lost = fd < 0 || n < 0 ||
+                      (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL));
+    return std::exchange(closed_, lost) && lost;
+}
+
 struct RdmaTransport::Impl {
     TpConfig config;
     SlabLayout layout = make_slab_layout();
@@ -501,9 +535,12 @@ struct RdmaTransport::Impl {
     bool dual_rail_active  = false;
     bool is_shutdown       = false;
 
+    // The owner closes the socket after the blocking control loop and
+    // proxy have stopped. Cross-thread stop and abort calls take this lock.
     int peer_fd = -1;
     std::mutex peer_close_mu;
     IdleHeartbeat idle_heartbeat;
+    StalledPeer stalled_peer;
     RailContext rail_a{};
     RailContext rail_b{};
 
@@ -516,15 +553,40 @@ struct RdmaTransport::Impl {
 
     std::thread proxy_thread;
 
+    DeviceSeqState* sequence_state() const noexcept {
+        return reinterpret_cast<DeviceSeqState*>(
+            static_cast<std::uint8_t*>(slab_host) + layout.seq_state_offset);
+    }
+
+    void abort_control() noexcept {
+        std::lock_guard lock(peer_close_mu);
+        if (peer_fd < 0) return;
+        __atomic_store_n(&sequence_state()->abort, 1ULL, __ATOMIC_RELEASE);
+        fatal_error.store(true, std::memory_order_release);
+        RankProcess::wake_watchdog();
+        stop_flag.store(true, std::memory_order_release);
+        ::shutdown(peer_fd, SHUT_RDWR);
+    }
+
+    int checked_peer() const {
+        if (peer_fd < 0) throw std::logic_error("OOB control socket is not connected");
+        return peer_fd;
+    }
+
     void record_fatal(const std::string& msg) noexcept {
         {
             std::lock_guard<std::mutex> lock(fatal_mu);
             if (fatal_msg.empty()) { fatal_msg = msg; }
         }
-        fatal_error.store(true, std::memory_order_release);
-        // shutdown_all joins the proxy before closing the socket.
-        if (peer_fd >= 0) ::shutdown(peer_fd, SHUT_RDWR);
+        abort_control();
         std::fprintf(stderr, "[qwengine::comm] FATAL: %s\n", msg.c_str());
+    }
+
+    bool peer_lost() noexcept {
+        const auto epoch = __atomic_load_n(&sequence_state()->wait_epoch, __ATOMIC_ACQUIRE);
+        if (!stalled_peer.disconnected(peer_fd, epoch)) return false;
+        record_fatal("peer disconnected during a GPU collective");
+        return true;
     }
 
     bool drain_cq(RailContext& rail) noexcept {
@@ -554,9 +616,11 @@ struct RdmaTransport::Impl {
                          std::size_t trailer_off,
                          std::uint32_t ring_idx) noexcept {
         // Ensure SQ credits are available before posting 2 chained WRs.
+        std::uint32_t credit_spins = 0;
         while ((rail.posted_ops - rail.completed_ops) >= kMaxInflightOps) {
             if (!drain_cq(rail)) { return false; }
             if (stop_flag.load(std::memory_order_relaxed)) { return false; }
+            if ((++credit_spins & 65535u) == 0 && peer_lost()) return false;
         }
 
         const auto local_slab_base = reinterpret_cast<std::uintptr_t>(slab_host);
@@ -688,6 +752,7 @@ struct RdmaTransport::Impl {
                 if (!drain_cq(rail_a)) { return; }
                 if (dual_rail_active && !drain_cq(rail_b)) { return; }
                 if (stop_flag.load(std::memory_order_acquire)) { return; }
+                if ((idle_spins & 65535u) == 0 && peer_lost()) return;
             }
         }
     }
@@ -747,11 +812,7 @@ struct RdmaTransport::Impl {
         }
 
         // 3. Establish OOB TCP control socket.
-        if (config.rank == 0) {
-            peer_fd = open_oob_server(config.master_addr, config.master_port);
-        } else {
-            peer_fd = open_oob_client(config.master_addr, config.master_port);
-        }
+        peer_fd = open_oob(config);
 
         // Bound rank 1's blocking receive if rank 0 disappears without a FIN.
         const int enabled = 1, idle = 3, interval = 3, probes = 3;
@@ -818,9 +879,8 @@ struct RdmaTransport::Impl {
                                                                           layout.trailer_a_offset);
         handle.d_rx_trailer_b            = reinterpret_cast<SlotTrailer*>(d_base +
                                                                           layout.trailer_b_offset);
-        handle.d_ar_seq                  = &reinterpret_cast<DeviceSeqState*>(
-                                                d_base + layout.seq_state_offset)
-                                                ->ar_seq;
+        handle.d_seq                     = reinterpret_cast<DeviceSeqState*>(
+                                                d_base + layout.seq_state_offset);
         handle.layout                    = layout;
         handle.dual_rail_threshold_bytes = static_cast<std::uint32_t>(
             config.dual_rail_threshold_bytes);
@@ -981,9 +1041,7 @@ std::uint64_t RdmaTransport::posted_proxy_seq() const noexcept {
 
 std::uint64_t RdmaTransport::device_ar_seq() const noexcept {
     if (impl_->slab_host == nullptr) { return 0; }
-    const auto* st = reinterpret_cast<const DeviceSeqState*>(
-        static_cast<const std::uint8_t*>(impl_->slab_host) + impl_->layout.seq_state_offset);
-    return __atomic_load_n(&st->ar_seq, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&impl_->sequence_state()->ar_seq, __ATOMIC_ACQUIRE);
 }
 
 bool RdmaTransport::has_fatal_error() const noexcept {
@@ -1013,19 +1071,47 @@ void RdmaTransport::recv_control(void* data, std::size_t bytes) {
 
 void RdmaTransport::barrier() { impl_->oob_barrier(); }
 
-void RdmaTransport::tick_idle_heartbeat() {
-    impl_->idle_heartbeat.tick(impl_->peer_fd, IdleHeartbeat::Clock::now());
+bool RdmaTransport::poll_worker_stop() {
+    std::lock_guard lock(impl_->peer_close_mu);
+    return impl_->idle_heartbeat.poll(impl_->checked_peer());
+}
+
+bool RdmaTransport::tick_idle_heartbeat() {
+    std::lock_guard lock(impl_->peer_close_mu);
+    return impl_->idle_heartbeat.tick(impl_->checked_peer(), IdleHeartbeat::Clock::now());
+}
+
+void RdmaTransport::request_peer_stop() {
+    std::lock_guard lock(impl_->peer_close_mu);
+    IdleHeartbeat::request_stop(impl_->checked_peer());
 }
 
 void RdmaTransport::reply_idle_heartbeat() {
-    IdleHeartbeat::reply(impl_->peer_fd);
+    std::lock_guard lock(impl_->peer_close_mu);
+    IdleHeartbeat::reply(impl_->checked_peer());
+}
+
+void RdmaTransport::wait_for_worker_shutdown() {
+    const auto deadline = IdleHeartbeat::Clock::now() + IdleHeartbeat::timeout;
+    while (IdleHeartbeat::Clock::now() < deadline) {
+        {
+            std::lock_guard lock(impl_->peer_close_mu);
+            if (impl_->idle_heartbeat.poll(impl_->checked_peer(), IdleHeartbeat::Await::ShutdownAck)) {
+                return;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    throw std::runtime_error("timed out waiting for rank 1 shutdown acknowledgement");
+}
+
+void RdmaTransport::acknowledge_shutdown() {
+    std::lock_guard lock(impl_->peer_close_mu);
+    IdleHeartbeat::acknowledge_shutdown(impl_->checked_peer());
 }
 
 void RdmaTransport::abort_control() noexcept {
-    if (!impl_) { return; }
-    impl_->stop_flag.store(true, std::memory_order_release);
-    std::lock_guard lock(impl_->peer_close_mu);
-    if (impl_->peer_fd >= 0) { ::shutdown(impl_->peer_fd, SHUT_RDWR); }
+    impl_->abort_control();
 }
 
 void RdmaTransport::shutdown() noexcept {

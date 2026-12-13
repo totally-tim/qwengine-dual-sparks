@@ -104,6 +104,8 @@ public:
     [[nodiscard]] qwengine::MemorySummary memory_summary() const { return engine_->memory_summary(); }
     [[nodiscard]] qwengine::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
     [[nodiscard]] bool is_available() const { return engine_->is_available(); }
+    [[nodiscard]] bool has_failed() const { return engine_->has_failed(); }
+    void request_stop() { engine_->request_stop(); }
     [[nodiscard]] qwengine::ModelSamplingDefaults sampling_defaults() const {
         return engine_->sampling_defaults();
     }

@@ -4,6 +4,7 @@
 
 #include "comm/comm_protocol.h"
 #include "comm/idle_heartbeat.h"
+#include "comm/rank_control.h"
 #include "comm/rdma_transport.h"
 #include "comm/tp_config.h"
 
@@ -66,6 +67,83 @@ void test_idle_heartbeat() {
                    "unresponsive rank 1");
     ::close(pair[1]);
     require_throws([&] { heartbeat.tick(pair[0], after_work); }, "rank 1 disconnected");
+    ::close(pair[0]);
+}
+
+void test_worker_stop() {
+    const auto now = IdleHeartbeat::Clock::now();
+    for (bool busy : {false, true}) {
+        for (bool pending : {false, true}) {
+            int pair[2];
+            require(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "stop socketpair");
+            IdleHeartbeat heartbeat;
+            require(!heartbeat.poll(pair[0]), "no early shutdown");
+            if (pending) {
+                require(!heartbeat.tick(pair[0], now), "first ping");
+                std::uint64_t length = 1;
+                require(::recv(pair[1], &length, sizeof(length), 0) == sizeof(length) && !length,
+                        "expected ping frame");
+                IdleHeartbeat::reply(pair[1]);
+            }
+            IdleHeartbeat::request_stop(pair[1]);
+            const auto deadline = now + IdleHeartbeat::timeout;
+            require(busy ? heartbeat.poll(pair[0]) : heartbeat.tick(pair[0], deadline),
+                    "worker stop lost behind acknowledgement");
+            char extra;
+            require(::recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN,
+                    "ping sent after stop");
+            IdleHeartbeat::reply(pair[1]);
+            require_throws([&] { heartbeat.poll(pair[0]); }, "unexpected acknowledgement");
+            ::close(pair[1]);
+            require_throws([&] { heartbeat.poll(pair[0]); }, "peer left during work");
+            ::close(pair[0]);
+        }
+    }
+}
+
+void test_shutdown_ack() {
+    constexpr auto drained = IdleHeartbeat::Await::ShutdownAck;
+    for (bool stop_first : {false, true}) {
+        int pair[2];
+        require(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "shutdown socketpair");
+        IdleHeartbeat heartbeat;
+        require(!heartbeat.tick(pair[0], IdleHeartbeat::Clock::now()), "first ping");
+        std::uint64_t frame = 1;
+        require(::recv(pair[1], &frame, sizeof(frame), 0) == sizeof(frame) && !frame,
+                "expected ping before shutdown");
+        if (stop_first) IdleHeartbeat::request_stop(pair[1]);
+        IdleHeartbeat::reply(pair[1]);
+        if (!stop_first) IdleHeartbeat::request_stop(pair[1]);
+        require(!heartbeat.poll(pair[0], drained), "neither ACK nor stop confirms shutdown");
+        IdleHeartbeat::acknowledge_shutdown(pair[1]);
+        require(heartbeat.poll(pair[0], drained), "complete shutdown after in-flight control");
+        ::close(pair[1]);
+        require_throws([&] { heartbeat.poll(pair[0], drained); }, "unconfirmed shutdown");
+        ::close(pair[0]);
+    }
+
+    int pair[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "invalid shutdown socketpair");
+    IdleHeartbeat heartbeat;
+    IdleHeartbeat::acknowledge_shutdown(pair[1]);
+    require_throws([&] { heartbeat.poll(pair[0]); }, "unsolicited shutdown acknowledgement");
+    ::close(pair[1]);
+    ::close(pair[0]);
+}
+
+void test_stalled_peer() {
+    int pair[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "stalled peer socketpair");
+    StalledPeer peer;
+    IdleHeartbeat::request_stop(pair[1]);
+    require(!peer.disconnected(pair[0], 1), "pending control is not a disconnect");
+    require(!peer.disconnected(pair[0], 2), "slow live peer is still healthy");
+    ::close(pair[1]);
+    require(!peer.disconnected(pair[0], 3), "late stall report at shutdown");
+    require(!peer.disconnected(pair[0], 3), "stale stall report at shutdown");
+    require(peer.disconnected(pair[0], 4), "new stall after peer disconnect");
+    IdleHeartbeat heartbeat;
+    require(heartbeat.poll(pair[0]), "disconnect check must not consume control bytes");
     ::close(pair[0]);
 }
 
@@ -371,6 +449,13 @@ void test_world_size_1_lifecycle() {
     transport.shutdown();
     wake.join();
     transport.shutdown();
+    require(!transport.has_fatal_error(), "no transport to abort in world size 1");
+    require_throws([&] { transport.poll_worker_stop(); }, "poll closed worker socket");
+    require_throws([&] { transport.tick_idle_heartbeat(); }, "tick closed worker socket");
+    require_throws([&] { transport.request_peer_stop(); }, "stop closed worker socket");
+    require_throws([&] { transport.reply_idle_heartbeat(); }, "reply on closed worker socket");
+    require_throws([&] { transport.wait_for_worker_shutdown(); }, "wait on closed worker socket");
+    require_throws([&] { transport.acknowledge_shutdown(); }, "ack on closed worker socket");
 
     // Invalid config throws from constructor.
     require_throws(
@@ -534,6 +619,9 @@ void test_sub_stripe_protocol() {
 
 int main() {
     std::cout << "[test_comm_cpu]\n";
+    test_worker_stop();
+    test_shutdown_ack();
+    test_stalled_peer();
     test_tp_config_defaults_and_validation();
     test_ring_slot_and_slab_math();
     test_dual_rail_split_alignment();
