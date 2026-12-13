@@ -16,6 +16,24 @@ This is a fork of [satellitedown/qwengine](https://github.com/satellitedown/qwen
 - FP8 activation quantization for the A8 GEMMs now uses full-range block-64 E4M3 scales and FP32 MMA accumulation. The previous FP16-accumulated path underflowed on long prefills.
 - SGLang-compatible `/metrics`, `/get_server_info`, `/get_load` and `/tokenize` endpoints, and an idle heartbeat between ranks so rank 0 stops serving when rank 1 dies.
 
+## Measured on two DGX Sparks
+
+We ran [the Qwen4 Spark benchmark](https://github.com/claidler/qwen4-35b-a3b-dgx-spark/blob/ee317684887a06d1b357a7f11bbb6fb6eb44e5cc/bench_qwen4.py) on the same pair with Qwen4-35B-A3B-NVFP4, DFlash2 and K8V8. We restarted both ranks for each run and alternated which build went first. The table shows each build's median across eight runs. The last column takes the median of the eight percentage changes within pairs.
+
+| Client measurement | `b3c1718` | `cebe075` | Paired change |
+|---|---:|---:|---:|
+| One stream, reasoning off | 201.9 tokens/s | 253.0 tokens/s | +23.2% |
+| One stream, low reasoning | 182.7 tokens/s | 217.1 tokens/s | +18.6% |
+| Two streams, reasoning off | 296.9 tokens/s | 331.4 tokens/s | +10.6% |
+| Four streams, reasoning off | 398.2 tokens/s | 506.0 tokens/s | +24.7% |
+| First token, 43,135 uncached input tokens | 5.83 s | 4.14 s | −28.7% |
+
+Single-stream rates measure decode from the first to the last streamed chunk. Concurrent rates divide all completion tokens by elapsed time from dispatch through the last response. The short prompts used temperature zero and seed 42. Each reached the 512-token limit. Low reasoning includes thinking tokens.
+
+Both builds returned the two requested numbers on each retrieval and called the weather tool with the expected arguments in all eight runs. On the second follow-up, the script inserts placeholder assistant messages. Both builds echoed a placeholder twice and ran out of tokens six times. Across all 120 paired requests, 33 matched exactly on visible text, reasoning digest, tool functions and finish reason. The benchmark measures speed and leaves code correctness untested.
+
+To reproduce the workload, use the [two-rank settings below](#run-on-two-sparks) with `QWENGINE_DRAFT_VOCAB=49152` on both ranks. Run the linked script's `run_suite(base_url, model, label, salt, quick=False)` from the first Spark. Use the same salt on both builds in each pair, from `"1780100001"` through `"1780100008"`. We recorded the streamed replies and checked prompt and cache counts against the server counters.
+
 ## Earlier comparison with SGLang
 
 The following tables predate the current scheduler and kernel changes. They report one run of each harness on two DGX Sparks (CUDA 13.0, driver 580.178), serving [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) with the [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter and the launch flags shown under [Run on two Sparks](#run-on-two-sparks).
