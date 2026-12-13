@@ -2293,8 +2293,15 @@ void launch_gdn_prefill_fused(const __nv_bfloat16* qkvz, const float* conv_w, co
 
         const float* cur_rec        = rec_state_in;
         const __nv_bfloat16* z_full = qkvz + G::kConvC;
-        for (std::int32_t off = 0; off < full; off += kStripeTokens) {
-            const std::int32_t stripe = std::min(kStripeTokens, full - off);
+        // Twelve chunks reduce the working set of each preparation pass on GB10.
+        int stripe_tokens = kStripeTokens;
+#ifdef QWENGINE_GB10
+        if (TpSize == 2 && tokens == 2048 && want_bf16 && !want_quant) {
+            stripe_tokens = 12 * kChunk;
+        }
+#endif
+        for (std::int32_t off = 0; off < full; off += stripe_tokens) {
+            const std::int32_t stripe = std::min(stripe_tokens, full - off);
             const int chunks          = stripe / kChunk;
             chunk_prepare_fused_kernel<TpSize>
                 <<<dim3(static_cast<unsigned>(chunks), G::kQkHeads), kThreads,

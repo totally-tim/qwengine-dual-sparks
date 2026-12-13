@@ -673,6 +673,41 @@ void test_gdn_prefill_fused_case(int32_t T, int32_t tp_size, bool cold_start, bo
         std::exit(1);
     }
 
+    // The full-window stripe plan must match two independent 1024-row calls,
+    // including the checkpoint passed from the first half to the second.
+    if (tp_size == 2 && T == 2048) {
+        if (!cold_start) {
+            d_cs_fus.copy_from_host(h_cs_init.data(), d_cs_fus.bytes);
+            d_rs_fus.copy_from_host(h_rs_init.data(), d_rs_fus.bytes);
+        }
+        auto* cs = static_cast<__nv_bfloat16*>(d_cs_fus.p);
+        auto* rs = static_cast<float*>(d_rs_fus.p);
+        auto* normed = static_cast<__nv_bfloat16*>(d_normed_fus.p);
+        CUDA_CHECK(cudaMemset(normed, 0x5a, d_normed_fus.bytes));
+        for (int off : {0, T / 2}) {
+            const bool cold = cold_start && off == 0;
+            const auto* qkvz = static_cast<const __nv_bfloat16*>(d_qkvz.p) + off * qkvz_ld;
+            const auto* ab   = static_cast<const float*>(d_ab.p) + off * ab_ld;
+            const GdnPrefillFusedOut half{normed + off * v_dim, nullptr, nullptr};
+            gdn_prefill_fused(qkvz, static_cast<const float*>(d_conv_w.p), ab,
+                              static_cast<const float*>(d_A_log.p),
+                              static_cast<const float*>(d_dt_bias.p),
+                              static_cast<const float*>(d_norm_w.p), cold ? nullptr : cs, cs,
+                              cold ? nullptr : rs, rs, half, T / 2, nullptr, nullptr, nullptr,
+                              nullptr, d_gdn_ws.p, d_gdn_ws.bytes, nullptr, tp_size);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> n_half(n_fus.size()), cs_half(cs_fus.size());
+        std::vector<float> rs_half(rs_fus.size());
+        d_normed_fus.copy_to_host(n_half.data(), d_normed_fus.bytes);
+        d_cs_fus.copy_to_host(cs_half.data(), d_cs_fus.bytes);
+        d_rs_fus.copy_to_host(rs_half.data(), d_rs_fus.bytes);
+        require(std::memcmp(n_half.data(), n_fus.data(), d_normed_fus.bytes) == 0 &&
+                    std::memcmp(cs_half.data(), cs_fus.data(), d_cs_fus.bytes) == 0 &&
+                    std::memcmp(rs_half.data(), rs_fus.data(), d_rs_fus.bytes) == 0,
+                "GDN 2048 stripe change altered outputs or checkpoint state");
+    }
+
     // Also test quant-only output -> linear_fp8(w.out, A8Prequantized) vs unfused A8.
     if (test_quant && (T % 64) == 0) {
         if (!cold_start) {
@@ -1367,6 +1402,7 @@ int main(int argc, char** argv) {
     test_gdn_prefill_fused_case(512, 2, true, true);
     test_gdn_prefill_fused_case(512, 2, false, true);
     test_gdn_prefill_fused_case(2048, 2, false, true);
+    test_gdn_prefill_fused_case(2048, 2, true, false);
     test_gdn_prefill_fused_case(512, 1, false, true);
 
     test_ple_fusions(7);
