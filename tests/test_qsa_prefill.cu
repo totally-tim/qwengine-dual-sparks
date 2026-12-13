@@ -432,6 +432,83 @@ void test_indexer_case(const char* name, int32_t tokens, int32_t pos0, int32_t n
               << ", bt=" << use_bt << ", mismatches=" << mismatches << ")\n";
 }
 
+// Compare packed and isolated K8V8 from projected QKV to the input of o_proj. Odd offsets
+// and shuffled pages keep a sequence's local pair layout independent of its slot.
+void test_packed_k8v8(const std::vector<int32_t>& lengths) {
+    using BF = __nv_bfloat16;
+    constexpr int qkv_ld = dims::kQsaQkvRows / 2, out_ld = dims::kQsaAttnOut / 2;
+    constexpr auto format = QsaKvFormat::K8V8;
+    QsaPackedSeqTable table{};
+    std::vector<int32_t> pos;
+    int pages = 0;
+    for (int length : lengths) {
+        const int offset = static_cast<int>(pos.size());
+        const int seq = table.num_seqs++;
+        table.seqs[seq] = {offset, length, 0, seq, nullptr};
+        for (int t = 0; t < length; ++t) pos.push_back(t);
+        pages += (length + 63) / 64;
+    }
+    auto tables = to_device(make_permuted_block_table(pages, 123));
+    const auto* bt = static_cast<const int32_t*>(tables.p);
+    for (int i = 0; i < table.num_seqs; ++i) {
+        table.seqs[i].block_table = bt;
+        bt += (table.seqs[i].length + 63) / 64;
+    }
+    std::mt19937 rng(1701);
+    std::uniform_real_distribution<float> sample(-1.0f, 1.0f);
+    std::vector<BF> input(pos.size() * qkv_ld);
+    for (auto& x : input) x = __float2bfloat16(sample(rng));
+    auto qkv = to_device(input), positions = to_device(pos);
+    auto q_norm = to_device(std::vector<float>(dims::kQsaHeadDim, 1.0f));
+    auto k_norm = to_device(std::vector<float>(dims::kQsaHeadDim, 0.875f));
+    const auto* qw = static_cast<const float*>(q_norm.p);
+    const auto* kw = static_cast<const float*>(k_norm.p);
+    const auto* tokens = static_cast<const BF*>(qkv.p);
+    const auto* ids = static_cast<const int32_t*>(positions.p);
+    DeviceBuffer payload(qsa_kv_layer_bytes(format, pages * 64, 1));
+    auto cache = qsa_kv_cache_view(format, payload.p, pages * 64, 1);
+    DeviceBuffer query(pos.size() * out_ld * sizeof(BF)), result(query.bytes);
+    auto* q = static_cast<BF*>(query.p);
+    auto* out = static_cast<BF*>(result.p);
+
+    payload.fill(0xff);
+    query.fill(0xff);
+    result.fill(0xff);
+    for (int i = 0; i < table.num_seqs; ++i) {
+        const auto& seq = table.seqs[i];
+        const int off = seq.offset;
+        qsa_qk_norm_rope_kv_append(cache, tokens + off * qkv_ld, qw, kw, ids + off,
+                                   seq.length, q + off * out_ld, nullptr, nullptr, seq.block_table);
+        qsa_attention(cache, q + off * out_ld, tokens + off * qkv_ld, ids + off, nullptr, nullptr,
+                      seq.length, nullptr, 0, out + off * out_ld, nullptr, seq.block_table);
+    }
+    auto bytes = [](const DeviceBuffer& src) {
+        std::vector<std::uint8_t> v(src.bytes);
+        src.copy_to_host(v.data(), v.size());
+        return v;
+    };
+    const auto want_q = bytes(query), want_kv = bytes(payload);
+    std::vector<BF> expected(pos.size() * out_ld), got(expected.size());
+    result.copy_to_host(expected.data(), result.bytes);
+    require(std::all_of(expected.begin(), expected.end(), [](BF x) {
+                return std::isfinite(__bfloat162float(x));
+            }), "K8V8 single produced non-finite output");
+    require(std::any_of(expected.begin(), expected.end(), [](BF x) {
+                return __bfloat162float(x) != 0.0f;
+            }), "K8V8 single produced only zeros");
+    payload.fill(0xff);
+    query.fill(0);
+    result.fill(0xff);
+    qsa_qk_norm_rope_kv_append_packed(cache, tokens, qw, kw, ids, table, q, nullptr, nullptr);
+    require(bytes(query) == want_q, "packed K8V8 Q differs");
+    require(bytes(payload) == want_kv, "packed K8V8 cache or scale differs");
+    qsa_attention_packed(cache, q, tokens, ids, nullptr, nullptr, table, nullptr, 0, out, nullptr);
+    result.copy_to_host(got.data(), result.bytes);
+    require(std::memcmp(expected.data(), got.data(), result.bytes) == 0,
+            "packed TP2 K8V8 attention differs from isolated prefill");
+    std::cout << "  [PASS] packed TP2 K8V8 (tokens=" << pos.size() << ")\n";
+}
+
 void test_sparse_pair_cursor(int kv_heads) {
     using BF = __nv_bfloat16;
     constexpr int pages = 64, capacity = pages * 64;
@@ -501,6 +578,150 @@ void test_sparse_pair_cursor(int kv_heads) {
     require(std::memcmp(expected.data(), got.data(), result.bytes) == 0, "K8V4 batched cursor mismatch");
     std::cout << "  [PASS] K8V4 sparse pair cursor (kvh=" << kv_heads << ")\n";
 }
+
+// Two requests share 1,024 zero K/V rows. Only the second V of the second request differs.
+// The first query's gate puts its BF16 output near a rounding boundary if the later
+// token's larger scale is incorrectly used to quantize its probability.
+void test_k8v8_masked_value_scale(int kv_heads) {
+    using BF = __nv_bfloat16;
+    constexpr int prefix = 1024, shared = prefix / kQsaKvPageTokens, stride = shared + 2;
+    constexpr int capacity = (shared + 4) * kQsaKvPageTokens;
+    constexpr auto format = QsaKvFormat::K8V8;
+    constexpr float gate = 117.0f / 128.0f;
+    const int qkv_ld = kv_heads * dims::kQsaQkvRows / 2;
+    const int out_ld = kv_heads * dims::kQsaAttnOut / 2;
+    const int v_ld = kv_heads * dims::kQsaHeadDim;
+    const auto pages = make_permuted_block_table(shared + 4, 859);
+    std::vector<int32_t> map(pages.begin(), pages.begin() + stride);
+    map.insert(map.end(), pages.begin(), pages.begin() + shared);
+    map.insert(map.end(), pages.begin() + stride, pages.end());
+    auto tables = to_device(map);
+    const auto* bt = static_cast<const int32_t*>(tables.p);
+    DeviceBuffer payload(qsa_kv_layer_bytes(format, capacity, kv_heads));
+    const auto cache = qsa_kv_cache_view(format, payload.p, capacity, kv_heads);
+    payload.fill(0);  // Zero codes and zero scales are the K8V8 encoding of the shared prefix.
+    auto weights = to_device(std::vector<float>(dims::kQsaHeadDim, 1.0f));
+    const auto* w = static_cast<const float*>(weights.p);
+    DeviceBuffer ws(qsa_attention_workspace_bytes(2 * 65, kv_heads));
+    for (int n : {2, 17, 64, 65}) {
+        std::vector<int32_t> pos(2 * n);
+        std::vector<BF> host(2 * n * qkv_ld, __float2bfloat16_rn(0.0f));
+        QsaPackedSeqTable table{};
+        table.num_seqs = 2;
+        for (int i = 0; i < 2; ++i) {
+            table.seqs[i] = {i * n, n, prefix, i, bt + i * stride};
+            std::iota(pos.begin() + i * n, pos.begin() + (i + 1) * n, prefix);
+            BF* row = host.data() + i * n * qkv_ld;
+            for (int h = 0; h < 8 * kv_heads; ++h) {
+                std::fill_n(row + (2 * h + 1) * dims::kQsaHeadDim, dims::kQsaHeadDim,
+                            __float2bfloat16_rn(gate));
+            }
+            std::fill_n(row + qkv_ld - v_ld, v_ld, __float2bfloat16_rn(1.0f));
+            std::fill_n(row + 2 * qkv_ld - v_ld, v_ld, __float2bfloat16_rn(1.0f + i / 128.0f));
+        }
+        auto positions = to_device(pos), input = to_device(host);
+        const auto* ids = static_cast<const int32_t*>(positions.p);
+        const auto* qkv = static_cast<const BF*>(input.p);
+        std::vector<BF> values(2 * n * out_ld);
+        DeviceBuffer query(values.size() * sizeof(BF)), result(query.bytes);
+        auto* q = static_cast<BF*>(query.p);
+        auto* out = static_cast<BF*>(result.p);
+        qsa_qk_norm_rope_kv_append_packed(cache, qkv, w, w, ids, table, q, nullptr, nullptr);
+        auto check = [&](const std::string& path) {
+            result.copy_to_host(values.data(), result.bytes);
+            const auto context = path + " kv_heads=" + std::to_string(kv_heads) + " n=" + std::to_string(n);
+            const auto* a = values.data();
+            const auto* b = a + n * out_ld;
+            require(std::all_of(values.begin(), values.end(), [](BF v) {
+                        return std::isfinite(__bfloat162float(v));
+                    }), context + ": missing or nonfinite output");
+            require(std::memcmp(a, b, out_ld * sizeof(BF)) == 0, context + ": future V affected token 0");
+            require(std::memcmp(a + out_ld, b + out_ld, out_ld * sizeof(BF)) != 0,
+                    context + ": token 1 did not see its own V");
+            // Uniform attention over the prefix and one nonzero row. The repeated value
+            // rotates to a single coefficient of 16, encoded as 448 times an FP16 scale.
+            const float s = __half2float(__float2half(16.0f / 448.0f));
+            const auto want = __float2bfloat16_rn(28.0f * s / ((prefix + 1) * (1.0f + std::exp(-gate))));
+            require(std::all_of(a, a + out_ld, [want](BF v) {
+                        return __bfloat162float(v) == __bfloat162float(want);
+                    }), context + ": wrong token 0");
+        };
+        result.fill(0xff);
+        qsa_attention_packed(cache, q, qkv, ids, nullptr, nullptr, table, ws.p, ws.bytes, out, nullptr);
+        check("packed K8V8");
+        result.fill(0xff);
+        for (int i = 0; i < 2; ++i) {
+            const int off = i * n;
+            qsa_attention(cache, q + off * out_ld, qkv + off * qkv_ld, ids + off, nullptr, nullptr,
+                          n, ws.p, ws.bytes, out + off * out_ld, nullptr, table.seqs[i].block_table);
+        }
+        check("isolated K8V8");
+    }
+}
+
+
+// Query 0 selects blocks 1..512. Query 1 either matches or selects 0..511.
+// In a sorted union this shifts the nonzero values at 63 and 64 from slots
+// 59 and 60 onto opposite sides of both 32-key and 64-key tile boundaries.
+void test_k8v8_sparse_order(int kv_heads) {
+    using BF = __nv_bfloat16;
+    constexpr int prefix = 2112, pages = prefix / kQsaKvPageTokens + 1;
+    constexpr int capacity = pages * kQsaKvPageTokens;
+    constexpr auto format = QsaKvFormat::K8V8;
+    const int out_ld = kv_heads * dims::kQsaAttnOut / 2;
+    const int qkv_ld = kv_heads * dims::kQsaQkvRows / 2;
+    const int v_ld = kv_heads * dims::kQsaHeadDim;
+    auto table = to_device(make_permuted_block_table(pages, 864));
+    const auto* bt = static_cast<const int32_t*>(table.p);
+    DeviceBuffer payload(qsa_kv_layer_bytes(format, capacity, kv_heads));
+    const auto cache = qsa_kv_cache_view(format, payload.p, capacity, kv_heads);
+    payload.fill(0);
+    std::vector<int32_t> seed(65);
+    std::iota(seed.begin(), seed.end(), 0);
+    auto ids = to_device(seed);
+    auto k = to_device(std::vector<BF>(65 * v_ld, __float2bfloat16_rn(0.0f)));
+    std::vector<BF> values(65 * v_ld, __float2bfloat16_rn(0.0f));
+    std::fill_n(values.data(), v_ld, __float2bfloat16_rn(1.0f));
+    std::fill_n(values.data() + 63 * v_ld, v_ld, __float2bfloat16_rn(1.0f));
+    std::fill_n(values.data() + 64 * v_ld, v_ld, __float2bfloat16_rn(-129.0f / 128.0f));
+    auto v = to_device(values);
+    qsa_kv_append(cache, static_cast<const BF*>(k.p), static_cast<const BF*>(v.p), v_ld,
+                  static_cast<const int32_t*>(ids.p), 65, nullptr, bt);
+    for (int n : {17, 64}) {
+        QsaPackedSeqTable packed{};
+        packed.num_seqs = 2;
+        std::vector<int32_t> positions(2 * n), selected(2 * n * dims::kIndexerTopBlocks);
+        for (int i = 0; i < 2; ++i) {
+            packed.seqs[i] = {i * n, n, prefix, i, bt};
+            std::iota(positions.begin() + i * n, positions.begin() + (i + 1) * n, prefix);
+        }
+        for (int t = 0; t < 2 * n; ++t) {
+            auto first = selected.begin() + t * dims::kIndexerTopBlocks;
+            std::iota(first, first + dims::kIndexerTopBlocks, t == n + 1 ? 0 : 1);
+        }
+        auto pos = to_device(positions), sel = to_device(selected);
+        auto counts = to_device(std::vector<int32_t>(2 * n, dims::kIndexerTopBlocks));
+        DeviceBuffer q(2 * n * out_ld * sizeof(BF)), qkv(2 * n * qkv_ld * sizeof(BF)), result(q.bytes);
+        q.fill(0);
+        qkv.fill(0);
+        result.fill(0xff);
+        qsa_attention_packed(cache, static_cast<const BF*>(q.p), static_cast<const BF*>(qkv.p),
+                             static_cast<const int32_t*>(pos.p), static_cast<const int32_t*>(sel.p),
+                             static_cast<const int32_t*>(counts.p), packed, nullptr, 0,
+                             static_cast<BF*>(result.p), nullptr);
+        std::vector<BF> out(2 * n * out_ld);
+        result.copy_to_host(out.data(), result.bytes);
+        const BF* a = out.data();
+        const BF* b = a + n * out_ld;
+        require(std::memcmp(a, b, out_ld * sizeof(BF)) == 0, "future selection changed packed attention");
+        for (int j = 0; j < out_ld; ++j) {
+            require(__bfloat162float(a[j]) < 0 && __bfloat162float(a[out_ld + j]) < 0 &&
+                        __bfloat162float(b[out_ld + j]) > 0, "invalid sparse attention control");
+        }
+    }
+}
+
+
 // Reference QSA K8V8 attention on CPU for a single (token, kv_head).
 void cpu_qsa_k8v8_reference(const std::vector<__nv_bfloat16>& h_q,
                             const std::vector<__nv_bfloat16>& h_qkv,
@@ -718,6 +939,58 @@ void test_attention_case(const char* name, int32_t kv_heads, int32_t tokens, int
         return got_out;
     };
     const auto got_out = attend(tokens);
+    if (kv_heads == 1 && tokens > 16) {
+        // TP1 keeps the four-warp tile. Duplicate each physical page and the query/gate
+        // rows so its two local KV heads can independently check the TP2 mapping.
+        using BF = __nv_bfloat16;
+        DeviceBuffer full_kv(qsa_kv_layer_bytes(QsaKvFormat::K8V8, cap_toks, 2));
+        auto full = qsa_kv_cache_view(QsaKvFormat::K8V8, full_kv.p, cap_toks, 2);
+        DeviceBuffer full_q(2 * d_q.bytes), full_qkv(2 * d_qkv.bytes), full_out(2 * d_out.bytes);
+        auto duplicate = [](void* dst, const void* src, int rows, std::size_t width, std::size_t pitch) {
+            for (int h = 0; h < 2; ++h) {
+                CUDA_CHECK(cudaMemcpy2D(static_cast<std::uint8_t*>(dst) + h * width, 2 * pitch,
+                                        src, pitch, width, rows, cudaMemcpyDeviceToDevice));
+            }
+        };
+        constexpr std::size_t codes = kQsaKvPageTokens * dims::kQsaHeadDim;
+        constexpr std::size_t scales = kQsaKvPageTokens * sizeof(__half);
+        duplicate(full.k, cache.k, num_pages, codes, codes);
+        duplicate(full.v, cache.v, num_pages, codes, codes);
+        duplicate(full.k_scale, cache.k_scale, num_pages, scales, scales);
+        duplicate(full.v_scale, cache.v_scale, num_pages, scales, scales);
+        duplicate(full_q.p, d_q.p, tokens, out_ld * sizeof(BF), out_ld * sizeof(BF));
+        full_qkv.fill(0);
+        duplicate(full_qkv.p, d_qkv.p, tokens, 2 * out_ld * sizeof(BF), qkv_ld * sizeof(BF));
+        full_out.fill(0xff);
+        qsa_attention(full, static_cast<const BF*>(full_q.p), static_cast<const BF*>(full_qkv.p),
+                      static_cast<const int32_t*>(d_pos.p), static_cast<const int32_t*>(d_sel.p),
+                      static_cast<const int32_t*>(d_cnt.p), tokens, nullptr, 0,
+                      static_cast<BF*>(full_out.p), nullptr, static_cast<const int32_t*>(d_bt.p));
+        std::vector<BF> reference(2 * got_out.size());
+        full_out.copy_to_host(reference.data(), full_out.bytes);
+        for (int t = 0; t < tokens; ++t) {
+            for (int h = 0; h < 2; ++h) {
+                require(std::memcmp(reference.data() + (2 * t + h) * out_ld,
+                                    got_out.data() + t * out_ld, out_ld * sizeof(BF)) == 0,
+                        std::string(name) + ": TP2 K8V8 differs from TP1 at row " + std::to_string(t));
+            }
+        }
+    }
+    if (kv_heads == 1 && tokens > 16 && pos0 + tokens > dims::kQsaMaxKeys) {
+        QsaPackedSeqTable packed{};
+        packed.num_seqs = 1;
+        packed.seqs[0] = {0, tokens, pos0, 0, static_cast<const int32_t*>(d_bt.p)};
+        d_out.fill(0xff);
+        qsa_attention_packed(cache, static_cast<const __nv_bfloat16*>(d_q.p),
+                             static_cast<const __nv_bfloat16*>(d_qkv.p),
+                             static_cast<const int32_t*>(d_pos.p), static_cast<const int32_t*>(d_sel.p),
+                             static_cast<const int32_t*>(d_cnt.p), packed, d_ws.p, d_ws.bytes,
+                             static_cast<__nv_bfloat16*>(d_out.p), nullptr);
+        std::vector<__nv_bfloat16> got_packed(got_out.size());
+        d_out.copy_to_host(got_packed.data(), d_out.bytes);
+        require(std::memcmp(got_packed.data(), got_out.data(), d_out.bytes) == 0,
+                std::string(name) + ": packed TP2 K8V8 sparse attention differs from isolated prefill");
+    }
     if (kv_heads == 1 && tokens > 1 && tokens <= 16) {
         // The TP=2 draft width must not change any earlier output.
         for (int width = 1; width < tokens; ++width) {
@@ -725,6 +998,61 @@ void test_attention_case(const char* name, int32_t kv_heads, int32_t tokens, int
             const auto prefix = attend(width);
             require(std::memcmp(prefix.data(), got_out.data(), prefix.size() * sizeof(__nv_bfloat16)) == 0,
                     std::string(name) + ": attention changed with width " + std::to_string(width));
+        }
+        // An invalid row has no active splits. A nonfinite gate in this slot
+        // must neither reach the output nor change any of the valid queries.
+        const auto first = h_pos[0];
+        h_pos[0] = -1;
+        const std::size_t row_bytes = qkv_ld * sizeof(__nv_bfloat16);
+        d_qkv.fill(0xff);
+        d_qkv.copy_from_host(h_qkv.data() + qkv_ld, d_qkv.bytes - row_bytes, row_bytes);
+        d_out.fill(0xff);
+        const auto padded = attend(tokens);
+        h_pos[0] = first;
+        d_qkv.copy_from_host(h_qkv.data(), d_qkv.bytes);
+        require(std::all_of(padded.begin(), padded.begin() + out_ld, [](__nv_bfloat16 x) {
+                    return __bfloat162float(x) == 0.0f;
+                }), std::string(name) + ": empty split used the padding gate");
+        require(std::memcmp(padded.data() + out_ld, got_out.data() + out_ld,
+                            (tokens - 1) * out_ld * sizeof(__nv_bfloat16)) == 0,
+                std::string(name) + ": padding changed a live split row");
+    }
+
+    if (tokens > 16 && pos0 >= dims::kQsaMaxKeys) {
+        // Change only the second query's selected blocks in each pair. The first
+        // query must keep its reduction order even when the overlap changes.
+        auto other = h_sel;
+        for (int t = 1; t < tokens; t += 2) {
+            auto first = other.begin() + t * dims::kIndexerTopBlocks;
+            std::iota(first, first + dims::kIndexerTopBlocks, 0);
+        }
+        d_sel.copy_from_host(other.data(), d_sel.bytes);
+        d_out.fill(0xff);
+        const auto altered = attend(tokens);
+        d_sel.copy_from_host(h_sel.data(), d_sel.bytes);
+        const std::size_t row_bytes = out_ld * sizeof(__nv_bfloat16);
+        bool changed = false;
+        for (int t = 0; t < tokens; ++t) {
+            const auto* row = altered.data() + t * out_ld;
+            require(std::all_of(row, row + out_ld, [](__nv_bfloat16 x) {
+                        return std::isfinite(__bfloat162float(x));
+                    }), std::string(name) + ": nonfinite sparse output");
+            const bool differs = std::memcmp(row, got_out.data() + t * out_ld, row_bytes) != 0;
+            if (t & 1) {
+                changed |= differs;
+            } else {
+                require(!differs, std::string(name) + ": future selection affected row " + std::to_string(t));
+            }
+        }
+        require(changed, std::string(name) + ": changing the selection had no effect");
+
+        // End on the first token of a pair without switching the 32/64-key tile.
+        const int width = tokens - 1 - (tokens & 1);
+        if (width > 16 && (width >= 64) == (tokens >= 64)) {
+            d_out.fill(0xff);
+            const auto prefix = attend(width);
+            require(std::memcmp(prefix.data(), got_out.data(), width * row_bytes) == 0,
+                    std::string(name) + ": sparse output changed on truncation");
         }
     }
 
@@ -759,8 +1087,7 @@ void test_attention_case(const char* name, int32_t kv_heads, int32_t tokens, int
             std::string(name) + ": rel_rmse=" + std::to_string(rel_rmse));
     if (tokens >= 2 && pos0 >= 2051) {
         // With full four-key blocks, moving either query to a later block
-        // boundary leaves the key list unchanged. Compare the warp merge of
-        // co-located queries with the general merge for separated positions.
+        // boundary leaves the key list unchanged for either query.
         const int boundary = ((pos0 + tokens + 3) & ~3) - 1;
         require(boundary + 4 < cap_toks, "attention test needs one spare block");
         std::fill(h_pos.begin(), h_pos.end(), boundary);
@@ -989,6 +1316,8 @@ int main(int argc, char** argv) {
     test_indexer_case("million_zero", 4, 1048572, 16384, false, true, false, 11);
 
     // Attention K8V8 correctness tests (dense, sparse, pair & quad paths, odd T, kv_heads=1/2)
+    for (int kv_heads : {1, 2}) test_k8v8_masked_value_scale(kv_heads);
+    for (int kv_heads : {1, 2}) test_k8v8_sparse_order(kv_heads);
     test_attention_case("split_dense_boundary", 1, 8, 1054, 20, true, 1.0f, 23);
     test_attention_case("dense_kvh1", 1, 17, 512, 32, true, 1.0f, 10);
     test_attention_case("cross_dense_limit", 1, 65, 2050, 40, true, 0.50f, 19);
@@ -1001,6 +1330,9 @@ int main(int argc, char** argv) {
     test_attention_case("quad_sparse_kvh1_ov0", 1, 197, 8192, 160, true, 0.0f, 16);
     test_attention_case("quad_sparse_kvh1_ov50", 1, 199, 32768, 544, true, 0.50f, 17);
     test_attention_case("quad_sparse_kvh2_ov80", 2, 195, 8192, 160, true, 0.80f, 18);
+    test_packed_k8v8({17, 59, 63});
+    test_packed_k8v8({64, 65, 139, 190});
+    test_packed_k8v8({63, 64, 59, 257});
     test_sparse_pair_cursor(1);
     test_sparse_pair_cursor(2);
     std::cout << "PASS\n";
