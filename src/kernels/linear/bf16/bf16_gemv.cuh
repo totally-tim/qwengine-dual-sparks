@@ -45,15 +45,54 @@ __device__ __forceinline__ uint4 load_bf16_weight_cg(const __nv_bfloat16* p) {
     return v;
 }
 
+// Fold two router rows across the live token tile in parallel. Each output
+// retains warp_sum's XOR order (16,8,4,2,1) followed by K slices 0 through 7.
+// The lane group holding an output writes its partial directly to shared memory.
+template <int Tokens>
+__device__ __forceinline__ void store_router_logits(const float (&acc)[2][Tokens], OutF32 out,
+                                                     int row, int live, int lane, int warp) {
+    static_assert(Tokens == 4 || Tokens == 8 || Tokens == 16);
+    constexpr int count = 2 * Tokens;
+    constexpr int step = 32 / count;
+    __shared__ float part[8][count];
+    float v[count];
+#pragma unroll
+    for (int i = 0; i < count; ++i) v[i] = acc[i % 2][i / 2];
+#pragma unroll
+    for (int d = 16; d >= step; d >>= 1) {
+        const bool hi = (lane & d) != 0;
+#pragma unroll
+        for (int i = 0; i < d / step; ++i) {
+            const float a = v[i], b = v[i + d / step];
+            v[i] = (hi ? b : a) + __shfl_xor_sync(kFullWarpMask, hi ? a : b, d);
+        }
+    }
+    const float sum = warp_sum<step>(v[0]);
+    if (lane % step == 0) part[warp][lane / step] = sum;
+    __syncthreads();
+    if (warp == 0 && lane < 2 * live) {
+        float total = part[0][lane];
+#pragma unroll
+        for (int s = 1; s < 8; ++s) total += part[s][lane];
+        out.store(row + lane % 2, lane / 2, total);
+    }
+}
+
 // Programmatic dependent (pdl.cuh): each lane's first weight step loads via ld.global.cg before
 // pdl_wait() (pinned above the wait), the activations after it; accumulation order is unchanged.
 template <int Tokens, int RowsPerWarp, int RowWarps, int KSplit, class Output, class RowPolicy,
-          bool PairRows, bool FullTokens = false>
+          bool PairRows, bool FullTokens = false, bool Router = false>
 __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
     std::int32_t n, std::int32_t k, std::int32_t live_tokens, Output output,
     RowPolicy row_policy) {
     if constexpr (FullTokens) live_tokens = Tokens;
+    if constexpr (Router) {
+        static_assert(!PairRows && RowsPerWarp == 2 && RowWarps == 1 && KSplit == 8);
+        static_assert(dims::kHidden == 2048 && dims::kRouterStride % 2 == 0);
+        n = dims::kRouterStride;
+        k = dims::kHidden;
+    }
     constexpr int kStoredPerWarp = PairRows ? RowsPerWarp / 2 : RowsPerWarp;
     using Reduce                 = WarpKSplitReduce<KSplit, RowWarps, RowsPerWarp * Tokens>;
     __shared__ typename Reduce::Storage reduce_storage;
@@ -116,6 +155,10 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
         }
         kk += 256;
         if (kk < k_end) load_weight_packs(kk, wp);
+    }
+
+    if constexpr (Router) {
+        return store_router_logits(acc, output, row_begin, live_tokens, lane, warp);
     }
 
     // Butterfly reduction: every lane holds every total; lane t finishes token t.

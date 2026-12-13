@@ -4,6 +4,7 @@
 #include "core/model_dims.h"
 #include "kernels/common/math.h"
 #include "kernels/linear/linear.h"
+#include "kernels/moe/nvfp4_layout.h"
 #include "model/step_kernels.h"
 
 #include <spdlog/spdlog.h>
@@ -35,6 +36,7 @@ float bf16_to_f32(std::uint16_t bits) {
 // Per-layer NVFP4 expert byte sizes (256 experts, H=2048, I = 512/tp_size).
 struct ExpertLayerLayout {
     std::int32_t inter_dim = kExpertInter;
+    bool tiled = false;
     std::uint64_t w13_codes  = 0;
     std::uint64_t w13_scales = 0;
     std::uint64_t w2_codes   = 0;
@@ -53,6 +55,9 @@ struct ExpertLayerLayout {
     static ExpertLayerLayout for_tp(int tp_size) {
         ExpertLayerLayout L;
         L.inter_dim  = kExpertInter / tp_size;
+#ifdef QWENGINE_GB10
+        L.tiled = tp_size == 2;
+#endif
         L.w13_codes  = std::uint64_t(kExperts) * (2 * L.inter_dim) * (kHidden / 2);
         L.w13_scales = std::uint64_t(kExperts) * (2 * L.inter_dim) * (kHidden / 16);
         L.w2_codes   = std::uint64_t(kExperts) * kHidden * (L.inter_dim / 2);
@@ -81,6 +86,7 @@ kernels::Nvfp4Experts bind_experts(std::uint8_t* base, const ExpertLayerLayout& 
     e.w2_scale        = base + L.off_w2_scales;
     e.w2_factor       = reinterpret_cast<const float*>(base + L.off_w2_f);
     e.inter_dim       = L.inter_dim;
+    e.tiled           = L.tiled;
     return e;
 }
 
@@ -628,6 +634,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
     // 3. Load 40 main layers' NVFP4 routed experts (interleaving gate/up rows into w13).
     {
+        using kernels::detail::copy_expert_row;
         PinnedHostBuffer layer_host(exp_L.total);
         auto* h_layer      = static_cast<std::uint8_t*>(layer_host.data());
         auto* d_exps       = static_cast<std::uint8_t*>(w.experts_.p);
@@ -713,16 +720,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                         std::uint8_t* c_dst = h_w13_c + std::uint64_t(e) * kW13CodeExp;
                         std::uint8_t* s_dst = h_w13_s + std::uint64_t(e) * kW13ScaleExp;
                         for (int row = 0; row < local_inter; ++row) {
-                            std::memcpy(c_dst + std::uint64_t(2 * row) * kGateCodeRow,
-                                        gc.data() + std::uint64_t(row) * kGateCodeRow, kGateCodeRow);
-                            std::memcpy(c_dst + std::uint64_t(2 * row + 1) * kGateCodeRow,
-                                        uc.data() + std::uint64_t(row) * kGateCodeRow, kGateCodeRow);
-                            std::memcpy(s_dst + std::uint64_t(2 * row) * kGateScaleRow,
-                                        gs.data() + std::uint64_t(row) * kGateScaleRow,
-                                        kGateScaleRow);
-                            std::memcpy(s_dst + std::uint64_t(2 * row + 1) * kGateScaleRow,
-                                        us.data() + std::uint64_t(row) * kGateScaleRow,
-                                        kGateScaleRow);
+                            const auto co = row * kGateCodeRow;
+                            const auto so = row * kGateScaleRow;
+                            copy_expert_row<kHidden, 64>(c_dst, 2 * row, gc.data() + co, exp_L.tiled);
+                            copy_expert_row<kHidden, 64>(c_dst, 2 * row + 1, uc.data() + co, exp_L.tiled);
+                            copy_expert_row<kHidden, 8>(s_dst, 2 * row, gs.data() + so, exp_L.tiled);
+                            copy_expert_row<kHidden, 8>(s_dst, 2 * row + 1, us.data() + so, exp_L.tiled);
                         }
 
                         if (tp == 1) {
@@ -738,16 +741,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                             std::uint8_t* w2c_dst = h_w2_c + std::uint64_t(e) * kW2CodeExp;
                             std::uint8_t* w2s_dst = h_w2_s + std::uint64_t(e) * kW2ScaleExp;
                             for (int row = 0; row < kHidden; ++row) {
-                                std::memcpy(
-                                    w2c_dst + std::uint64_t(row) * kLocalW2CodeRow,
-                                    w2c_full.data() + std::uint64_t(row) * kFullW2CodeRow +
-                                        std::uint64_t(r) * kLocalW2CodeRow,
-                                    kLocalW2CodeRow);
-                                std::memcpy(
-                                    w2s_dst + std::uint64_t(row) * kLocalW2ScaleRow,
-                                    w2s_full.data() + std::uint64_t(row) * kFullW2ScaleRow +
-                                        std::uint64_t(r) * kLocalW2ScaleRow,
-                                    kLocalW2ScaleRow);
+                                const auto* c = w2c_full.data() + row * kFullW2CodeRow + r * kLocalW2CodeRow;
+                                const auto* s = w2s_full.data() + row * kFullW2ScaleRow + r * kLocalW2ScaleRow;
+                                copy_expert_row<kExpertInter / 2, 64>(w2c_dst, row, c, exp_L.tiled);
+                                copy_expert_row<kExpertInter / 2, 8>(w2s_dst, row, s, exp_L.tiled);
                             }
                         }
                         h_w2_f[e] =

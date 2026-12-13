@@ -5,6 +5,7 @@
 //   separate gate/up scale_2 per expert, standard SwiGLU, fused shared-expert + 4-stream GR write.
 
 #include "kernels/moe/moe.h"
+#include "kernels/moe/nvfp4_layout.h"
 
 #include "core/device.h"
 #include "kernels/common/l2.cuh"
@@ -370,7 +371,7 @@ __device__ __forceinline__ void mma_step(float (&acc)[TM / 16][2][4], const std:
     }
 }
 
-template <Mode MODE, int K, int TM, int INTER>
+template <Mode MODE, int K, int TM, int INTER, bool Tiled>
 __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     constexpr int KS = K / BK;
     constexpr int NE = MODE == Mode::Up ? 2 * INTER : kHidden;
@@ -418,8 +419,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         for (int i = 0; i < TN * CPR / NT; ++i) {
             const int id = tid + i * NT, row = id / CPR, ch = id % CPR;
             cp_async16(ws + row * C::WSTRIDE + ch * 16,
-                       code_tile + static_cast<std::int64_t>(row) * C::CODE_ROW + chunk * C::WCODE +
-                           ch * 16);
+                       code_tile + detail::expert_byte<K, 64, Tiled>(row, chunk * C::WCODE + ch * 16));
         }
     };
     auto issue = [&](int j) {
@@ -429,8 +429,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 
     for (int id = tid; id < C::SC_BYTES / 4; id += NT) {
         cp_async4(sc_smem + id * 4,
-                  scale_tile + (id * 4 / C::SCALE_ROW) * static_cast<std::int64_t>(C::SCALE_ROW) +
-                      (id * 4) % C::SCALE_ROW);
+                  scale_tile + detail::expert_byte<K, 8, Tiled>(id * 4 / C::SCALE_ROW,
+                                                               id * 4 % C::SCALE_ROW));
     }
 #pragma unroll
     for (int j = 0; j < C::WS - 1; ++j)
@@ -552,13 +552,13 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     }
 }
 
-template <Mode MODE, int K, int TM, int INTER>
+template <Mode MODE, int K, int TM, int INTER, bool Tiled>
 void launch_wgemm(const GemmArgs& g, int grid, cudaStream_t stream) {
     constexpr int SMEM = Cfg<K, TM>::SMEM;
     static const cudaError_t attr = cudaFuncSetAttribute(
-        wgemm_kernel<MODE, K, TM, INTER>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+        wgemm_kernel<MODE, K, TM, INTER, Tiled>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     if (attr != cudaSuccess) throw std::runtime_error("moe_prefill: shared memory attribute failed");
-    wgemm_kernel<MODE, K, TM, INTER><<<grid, NT, SMEM, stream>>>(g);
+    wgemm_kernel<MODE, K, TM, INTER, Tiled><<<grid, NT, SMEM, stream>>>(g);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -728,7 +728,7 @@ struct RegWFrag {
     std::uint16_t s0, s1;
 };
 
-template <Mode MODE, int K, int INTER, int TN_TILE, bool Fp16Mma>
+template <Mode MODE, int K, int INTER, int TN_TILE, bool Tiled, bool Fp16Mma>
 __global__ void __launch_bounds__((TN_TILE / 16) * 32, TN_TILE == 64 ? 6 : 4)
 wgemm_reg_tm16_kernel(const GemmArgs g) {
     static_assert(TN_TILE == 64 || TN_TILE == 128);
@@ -737,8 +737,7 @@ wgemm_reg_tm16_kernel(const GemmArgs g) {
     constexpr int NTHREADS   = WARPS * 32;
     constexpr int NE         = (MODE == Mode::Up) ? (2 * INTER) : kHidden;
     constexpr int NTILES_N   = NE / TN_TILE;
-    constexpr int CB         = K / 2;
-    constexpr int SB         = K / 16;
+    constexpr int stride     = Tiled ? 128 : K;
     constexpr int K_ITERS    = K / 128;
     constexpr int kOutCols   = (MODE == Mode::Up) ? (TN_TILE / 2) : TN_TILE;
     constexpr int kOutStride = kOutCols + 8;  // 16B aligned, bank-conflict-free
@@ -759,10 +758,6 @@ wgemm_reg_tm16_kernel(const GemmArgs g) {
     const bool has_grp1 = (n > 8);
 
     const std::size_t w_row0      = static_cast<std::size_t>(e) * NE + n0 + warp * 16 + g_id;
-    const std::uint8_t* w0_codes  = g.codes + w_row0 * CB;
-    const std::uint8_t* w0_scales = g.scales + w_row0 * SB;
-    const std::uint8_t* w1_codes  = w0_codes + static_cast<std::size_t>(8) * CB;
-    const std::uint8_t* w1_scales = w0_scales + static_cast<std::size_t>(8) * SB;
     const std::uint64_t wpol      = l2::policy<l2::Evict::first>();
 
     const std::uint16_t* xrow0 = nullptr;
@@ -777,10 +772,12 @@ wgemm_reg_tm16_kernel(const GemmArgs g) {
     }
 
     auto load_wfrag = [&](RegWFrag& f, int c) {
-        f.q0 = ld_stream_w(w0_codes + 16 * c, wpol);
-        f.s0 = ld_scale2_w(w0_scales + 2 * c, wpol);
-        f.q1 = ld_stream_w(w1_codes + 16 * c, wpol);
-        f.s1 = ld_scale2_w(w1_scales + 2 * c, wpol);
+        const auto* q = g.codes + detail::expert_byte<K, 64, Tiled>(w_row0, 16 * c);
+        const auto* s = g.scales + detail::expert_byte<K, 8, Tiled>(w_row0, 2 * c);
+        f.q0 = ld_stream_w(q, wpol);
+        f.s0 = ld_scale2_w(s, wpol);
+        f.q1 = ld_stream_w(q + 8 * (stride / 2), wpol);
+        f.s1 = ld_scale2_w(s + 8 * (stride / 16), wpol);
     };
 
     RegWFrag nxt_w;
@@ -888,13 +885,13 @@ wgemm_reg_tm16_kernel(const GemmArgs g) {
     }
 }
 
-template <Mode MODE, int K, int INTER, int TN_TILE>
+template <Mode MODE, int K, int INTER, int TN_TILE, bool Tiled>
 void launch_wgemm_reg_tm16(const GemmArgs& g, int grid, bool fp16_mma, cudaStream_t stream) {
     constexpr int NTHREADS = (TN_TILE / 16) * 32;
     if (fp16_mma) {
-        wgemm_reg_tm16_kernel<MODE, K, INTER, TN_TILE, true><<<grid, NTHREADS, 0, stream>>>(g);
+        wgemm_reg_tm16_kernel<MODE, K, INTER, TN_TILE, Tiled, true><<<grid, NTHREADS, 0, stream>>>(g);
     } else {
-        wgemm_reg_tm16_kernel<MODE, K, INTER, TN_TILE, false><<<grid, NTHREADS, 0, stream>>>(g);
+        wgemm_reg_tm16_kernel<MODE, K, INTER, TN_TILE, Tiled, false><<<grid, NTHREADS, 0, stream>>>(g);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1118,7 +1115,7 @@ constexpr int kFp4ScWBytes = kFp4TN * (kFp4BK / 16);  // 1024 B
 constexpr int kFp4Smem =
     kFp4Stages * (2 * kFp4ABytes + kFp4WBytes + 2 * kFp4ScABytes + kFp4ScWBytes);  // 36864 B (2 CTAs/SM)
 
-template <Mode MODE, int K, int INTER, int Width = kHidden>
+template <Mode MODE, int K, int INTER, bool Tiled, int Width = kHidden>
 __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm2Args g) {
     constexpr int KS        = K / kFp4BK;  // 16 (Up) or 4/2 (Down)
     constexpr int NE        = MODE == Mode::Up ? 2 * INTER : kHidden;
@@ -1180,9 +1177,9 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
         cp_async16(ahis + swz64(ar, ac), g.a_hi + ao, ab);
         cp_async16(alos + swz64(ar, ac), g.a_lo + ao, ab);
         cp_async16(ws_p + swz64(ar, ac),
-                   w_code_tile + static_cast<std::size_t>(ar) * CODE_ROW + koff, 16);
+                   w_code_tile + detail::expert_byte<K, 64, Tiled>(ar, koff), 16);
         cp_async16(ws_p + swz64(wr1, ac),
-                   w_code_tile + static_cast<std::size_t>(wr1) * CODE_ROW + koff, 16);
+                   w_code_tile + detail::expert_byte<K, 64, Tiled>(wr1, koff), 16);
         if (tid < 64) {
             cp_async8(schis + sc_a_r * 8,
                       g.s_hi + static_cast<std::size_t>(sc_a_src) * SCALE_ROW + ks * 8,
@@ -1193,7 +1190,7 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
                       sc_a_r < n ? 8 : 0);
         } else {
             cp_async8(scws + sc_w_r * 8,
-                      w_scale_tile + static_cast<std::size_t>(sc_w_r) * SCALE_ROW + ks * 8, 8);
+                      w_scale_tile + detail::expert_byte<K, 8, Tiled>(sc_w_r, ks * 8), 8);
         }
         cp_commit();
     };
@@ -1323,7 +1320,7 @@ constexpr int kFp4ScW16Bytes = kFp4TN16 * (kFp4BK / 16);  // 1024 B
 constexpr int kFp4Smem16 =
     kFp4Stages * (2 * kFp4A16Bytes + kFp4W16Bytes + 2 * kFp4ScA16Bytes + kFp4ScW16Bytes);  // 23040 B (4 CTAs/SM)
 
-template <Mode MODE, int K, int INTER>
+template <Mode MODE, int K, int INTER, bool Tiled>
 __global__ void __launch_bounds__(256, 4) wgemm_nvfp4_2term_tm16_kernel(const Fp4Gemm2Args g) {
     constexpr int KS        = K / kFp4BK;
     constexpr int NE        = MODE == Mode::Up ? 2 * INTER : kHidden;
@@ -1385,9 +1382,9 @@ __global__ void __launch_bounds__(256, 4) wgemm_nvfp4_2term_tm16_kernel(const Fp
             cp_async16(alos + swz64(ar, ac), g.a_lo + ao, ab);
         }
         cp_async16(ws_p + swz64(ar, ac),
-                   w_code_tile + static_cast<std::size_t>(ar) * CODE_ROW + koff, 16);
+                   w_code_tile + detail::expert_byte<K, 64, Tiled>(ar, koff), 16);
         cp_async16(ws_p + swz64(wr1, ac),
-                   w_code_tile + static_cast<std::size_t>(wr1) * CODE_ROW + koff, 16);
+                   w_code_tile + detail::expert_byte<K, 64, Tiled>(wr1, koff), 16);
         if (tid < 16) {
             cp_async8(schis + sc_a_r * 8,
                       g.s_hi + static_cast<std::size_t>(sc_a_src) * SCALE_ROW + ks * 8,
@@ -1398,7 +1395,7 @@ __global__ void __launch_bounds__(256, 4) wgemm_nvfp4_2term_tm16_kernel(const Fp
                       sc_a_r < n ? 8 : 0);
         } else if (tid >= 128) {
             cp_async8(scws + sc_w_r * 8,
-                      w_scale_tile + static_cast<std::size_t>(sc_w_r) * SCALE_ROW + ks * 8, 8);
+                      w_scale_tile + detail::expert_byte<K, 8, Tiled>(sc_w_r, ks * 8), 8);
         }
         cp_commit();
     };
@@ -1706,14 +1703,14 @@ struct PartialOut {
 // experts for one column range before recycling the same buffer, so the
 // eight-way reduction can read it from L2. K tiles and summation order
 // stay unchanged. The shared expert can run through the first Down launch.
-template <int Width>
+template <int Width, bool Tiled>
 void down_partial(Fp4Gemm2Args args, int max_tiles, int T, PartialOut out, cudaStream_t stream) {
     constexpr int kInter = kMaxInter / 2;
     static_assert(kHidden % Width == 0 && Width % kFp4TN == 0);
     constexpr int kThreads = 128;
     const int blocks        = (T * (Width / 8) + kThreads - 1) / kThreads;
     for (int col = 0; col < kHidden; col += Width) {
-        wgemm_nvfp4_2term_kernel<Mode::Down, kInter, kInter, Width>
+        wgemm_nvfp4_2term_kernel<Mode::Down, kInter, kInter, Tiled, Width>
             <<<(Width / kFp4TN) * max_tiles, 256, kFp4Smem, stream>>>(args);
         CUDA_CHECK(cudaGetLastError());
         if (col == 0 && out.ready) CUDA_CHECK(cudaStreamWaitEvent(stream, out.ready, 0));
@@ -1726,7 +1723,7 @@ void down_partial(Fp4Gemm2Args args, int max_tiles, int T, PartialOut out, cudaS
     }
 }
 
-template <int INTER>
+template <int INTER, bool Tiled = false>
 void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, int max_tiles,
                               const Nvfp4Experts& experts, const MoePrefillWorkspace& ws,
                               cudaStream_t stream, PartialOut out) {
@@ -1754,10 +1751,10 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
                            experts.w13_up_factor, chi, clo, shi, slo, a2, ws,
                            reinterpret_cast<std::uint16_t*>(ws.act)};
         if (use_fp4_tm64) {
-            wgemm_nvfp4_2term_kernel<Mode::Up, kHidden, INTER>
+            wgemm_nvfp4_2term_kernel<Mode::Up, kHidden, INTER, Tiled>
                 <<<(2 * INTER / kFp4TN) * max_tiles, 256, kFp4Smem, stream>>>(fg_up);
         } else {
-            wgemm_nvfp4_2term_tm16_kernel<Mode::Up, kHidden, INTER>
+            wgemm_nvfp4_2term_tm16_kernel<Mode::Up, kHidden, INTER, Tiled>
                 <<<(2 * INTER / kFp4TN16) * max_tiles, 256, kFp4Smem16, stream>>>(fg_up);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1785,15 +1782,15 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
                            reinterpret_cast<std::uint16_t*>(ws.down)};
         if constexpr (INTER == 256) {
             if (out.dst) {
-                if (T <= 1280) return down_partial<256>(fg_dn, max_tiles, T, out, stream);
-                return down_partial<128>(fg_dn, max_tiles, T, out, stream);
+                if (T <= 1280) return down_partial<256, Tiled>(fg_dn, max_tiles, T, out, stream);
+                return down_partial<128, Tiled>(fg_dn, max_tiles, T, out, stream);
             }
         }
         if (use_fp4_tm64) {
-            wgemm_nvfp4_2term_kernel<Mode::Down, INTER, INTER>
+            wgemm_nvfp4_2term_kernel<Mode::Down, INTER, INTER, Tiled>
                 <<<(kHidden / kFp4TN) * max_tiles, 256, kFp4Smem, stream>>>(fg_dn);
         } else {
-            wgemm_nvfp4_2term_tm16_kernel<Mode::Down, INTER, INTER>
+            wgemm_nvfp4_2term_tm16_kernel<Mode::Down, INTER, INTER, Tiled>
                 <<<(kHidden / kFp4TN16) * max_tiles, 256, kFp4Smem16, stream>>>(fg_dn);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1827,21 +1824,21 @@ void launch_moe_prefill_gemms(const __nv_bfloat16* x, std::int32_t T, int tm, in
             up_args.a = reinterpret_cast<const std::uint16_t*>(ws.fp4_buf);
         }
         if (mode == MoeBatchMode::Reg64) {
-            launch_wgemm_reg_tm16<Mode::Up, kHidden, INTER, 64>(
+            launch_wgemm_reg_tm16<Mode::Up, kHidden, INTER, 64, Tiled>(
                 up_args, (2 * INTER / 64) * max_tiles, fp16_mma, stream);
-            launch_wgemm_reg_tm16<Mode::Down, INTER, INTER, 64>(
+            launch_wgemm_reg_tm16<Mode::Down, INTER, INTER, 64, Tiled>(
                 dn_args, (kHidden / 64) * max_tiles, fp16_mma, stream);
         } else {
-            launch_wgemm_reg_tm16<Mode::Up, kHidden, INTER, 128>(
+            launch_wgemm_reg_tm16<Mode::Up, kHidden, INTER, 128, Tiled>(
                 up_args, (2 * INTER / 128) * max_tiles, fp16_mma, stream);
-            launch_wgemm_reg_tm16<Mode::Down, INTER, INTER, 128>(
+            launch_wgemm_reg_tm16<Mode::Down, INTER, INTER, 128, Tiled>(
                 dn_args, (kHidden / 128) * max_tiles, fp16_mma, stream);
         }
         return;
     }
 
-    launch_wgemm<Mode::Up, kHidden, 32, INTER>(up_args, (2 * INTER / TN) * max_tiles, stream);
-    launch_wgemm<Mode::Down, INTER, 32, INTER>(dn_args, (kHidden / TN) * max_tiles, stream);
+    launch_wgemm<Mode::Up, kHidden, 32, INTER, Tiled>(up_args, (2 * INTER / TN) * max_tiles, stream);
+    launch_wgemm<Mode::Down, INTER, 32, INTER, Tiled>(dn_args, (kHidden / TN) * max_tiles, stream);
 }
 
 }  // namespace
@@ -1910,6 +1907,8 @@ static void run_experts(const __nv_bfloat16* x, const float* router_logits, std:
 
     if (experts.inter_dim == 512) {
         launch_moe_prefill_gemms<512>(x, T, tm, max_tiles, experts, ws, stream, out);
+    } else if (experts.tiled) {
+        launch_moe_prefill_gemms<256, true>(x, T, tm, max_tiles, experts, ws, stream, out);
     } else {
         launch_moe_prefill_gemms<256>(x, T, tm, max_tiles, experts, ws, stream, out);
     }

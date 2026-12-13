@@ -870,21 +870,32 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                                    /*y_partial_out=*/tx_ptr);
                 }
             } else {
-                const cudaStream_t aux    = fork_aux(io.pass, T, s);
-                const cudaStream_t shared = aux ? aux : s;
-                dense(mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
-                dense(ws.shared_h, T, w.shared_down,
-                      k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
-                                             dims::kRouterStride),
-                      shared);
-                k::moe_route_decode(ws.router, dims::kRouterStride, T, ws.moe_decode.idx,
-                                    ws.moe_decode.wts, s);
-                k::moe_up_decode(mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true,
-                                 s);
+                const cudaStream_t aux = fork_aux(io.pass, T, s);
+                const bool route_on_aux = aux && k::moe_route_on_aux_tp2(T);
+                auto shared = [&](cudaStream_t stream) {
+                    dense(mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), stream);
+                    dense(ws.shared_h, T, w.shared_down,
+                          k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
+                                                 dims::kRouterStride),
+                          stream);
+                };
+                auto routed = [&](cudaStream_t stream) {
+                    k::moe_route_decode(ws.router, dims::kRouterStride, T, ws.moe_decode.idx,
+                                        ws.moe_decode.wts, stream);
+                    k::moe_up_decode(mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act,
+                                     /*pdl=*/true, stream);
+                };
+                if (route_on_aux) {
+                    routed(aux);
+                    shared(s);
+                } else {
+                    shared(aux ? aux : s);
+                    routed(s);
+                }
                 if (aux) join_aux(s);
                 k::moe_down_combine_decode_partial(ws.moe_decode.act, T, ws.moe_decode.idx,
                                                    ws.moe_decode.wts, exp, ws.y_shared, tx_ptr,
-                                                   /*pdl=*/false, s);
+                                                   /*pdl=*/route_on_aux, s);
             }
             if (T > k::kGrNormDownMaxTokens && next_attn_gr != nullptr && !ablate_mlp) {
                 const comm::GrNormNextParams np{next_attn_gr->hc_norm.data,

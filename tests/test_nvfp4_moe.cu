@@ -5,6 +5,7 @@
 #include "core/model_dims.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "kernels/moe/nvfp4_layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -58,6 +59,61 @@ void require(bool cond, const char* msg) {
     if (!cond) {
         std::cerr << "FAIL: " << msg << "\n";
         std::exit(1);
+    }
+}
+
+// Compare the padded router to the ordinary unpadded BF16 projection at every GEMV width.
+// The first two inputs also test ties spanning all lanes and eight winners in a single lane.
+void test_router_decode() {
+    constexpr int stride = dims::kRouterStride;
+    constexpr int max_t  = kLinearBf16GemvMaxTokens;
+    std::mt19937 rng(481);
+    auto sample = [&] {
+        return __float2bfloat16(std::ldexp(float(int(rng() % 513) - 256), int(rng() % 20) - 19));
+    };
+    std::vector<__nv_bfloat16> x(max_t * kH), w(stride * kH);
+    std::generate(x.begin(), x.end(), sample);
+    std::generate(w.begin(), w.end(), sample);
+    std::fill_n(x.begin(), 2 * kH, __float2bfloat16(0.0f));
+    x[kH] = __float2bfloat16(1.0f);
+    for (int e = 0; e < stride; ++e) {
+        const float score = e >= kE ? 128.0f : e % 32 == 31 ? 0.0f : -128.0f;
+        w[e * kH] = __float2bfloat16(score);
+    }
+    DeviceBuffer dx(x.size() * sizeof(x[0])), dw(w.size() * sizeof(w[0]));
+    CUDA_CHECK(cudaMemcpy(dx.p, x.data(), dx.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dw.p, w.data(), dw.bytes, cudaMemcpyHostToDevice));
+    DeviceBuffer out(max_t * stride * sizeof(float));
+    const auto run = [&](int t, int n) {
+        std::vector<float> logits(t * n);
+        const Bf16Weight weight{static_cast<const __nv_bfloat16*>(dw.p), n, kH};
+        CUDA_CHECK(cudaMemset(out.p, n == stride ? 0x5a : 0xa5, out.bytes));
+        linear_bf16(static_cast<const __nv_bfloat16*>(dx.p), t, weight,
+                    linear_store_f32(static_cast<float*>(out.p)), nullptr, nullptr, 0, nullptr);
+        CUDA_CHECK(cudaMemcpy(logits.data(), out.p, logits.size() * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        return logits;
+    };
+    for (int t = 1; t <= max_t; ++t) {
+        const auto plain  = run(t, kRld);
+        const auto padded = run(t, stride);
+        for (int i = 0; i < t; ++i) {
+            require(std::memcmp(plain.data() + i * kRld, padded.data() + i * stride,
+                                kRld * sizeof(float)) == 0,
+                    "padded BF16 router changed FP32 logits");
+        }
+    }
+
+    DeviceBuffer workspace(moe_decode_workspace_bytes());
+    const auto dec = make_moe_decode_workspace(workspace.p);
+    moe_route_decode(static_cast<const float*>(out.p), stride, 2, dec.idx, dec.wts, nullptr);
+    std::int32_t idx[2 * kTopK];
+    float wts[2 * kTopK];
+    CUDA_CHECK(cudaMemcpy(idx, dec.idx, sizeof(idx), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(wts, dec.wts, sizeof(wts), cudaMemcpyDeviceToHost));
+    for (int j = 0; j < kTopK; ++j) {
+        require(idx[j] == j && idx[kTopK + j] == 31 + 32 * j, "top-8 tie order changed");
+        require(wts[j] == 0.125f && wts[kTopK + j] == 0.125f, "top-8 weights changed");
     }
 }
 
@@ -714,7 +770,7 @@ void test_nvfp4_moe_decode_wide_and_tp2() {
         DeviceBuffer d_ws(moe_decode_workspace_bytes(kMaxM));
         MoeDecodeWorkspace ws = make_moe_decode_workspace(d_ws.p, kMaxM);
 
-        for (int M : {12, 16, 17, 24}) {
+        for (int M : {12, 16, 17, 24, 9, 23, 1, 2, 3, 4, 5, 6, 7, 8}) {
             std::vector<__nv_bfloat16> h_x(std::size_t(M) * kH);
             std::vector<float> h_router(std::size_t(M) * kRld, -50.0f);
             std::vector<float> h_yshared(std::size_t(M) * kH);
@@ -725,6 +781,11 @@ void test_nvfp4_moe_decode_wide_and_tp2() {
             for (int t = 0; t < M; ++t) {
                 for (int e = 0; e < kActiveExperts; ++e) {
                     h_router[std::size_t(t) * kRld + e] = fdist(rng) * 2.0f;
+                }
+                // Force multiple packed tiles per expert on the final width.
+                if (M == 23) {
+                    for (int e = 0; e < 5; ++e)
+                        h_router[std::size_t(t) * kRld + e] = 5.f - 0.1f * e;
                 }
                 h_router[std::size_t(t) * kRld + kE] = 0.25f;
             }
@@ -764,6 +825,40 @@ void test_nvfp4_moe_decode_wide_and_tp2() {
                                   h_partial.size() * sizeof(__nv_bfloat16),
                                   cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaDeviceSynchronize());
+
+            // The same activations projected in four-token slices must match
+            // every output bit, including experts shared across group boundaries.
+            const auto partial_bytes = h_partial.size() * sizeof(__nv_bfloat16);
+            CUDA_CHECK(cudaMemset(d_partial.p, 0xff, partial_bytes));
+            for (int base = 0; base < M; base += 4) {
+                const int slot = base * kTopK;
+                moe_down_combine_decode_partial(
+                    ws.act + slot * inter_dim, std::min(M - base, 4), ws.idx + slot, ws.wts + slot,
+                    exp, static_cast<const float*>(d_yshared.p) + base * kH,
+                    static_cast<__nv_bfloat16*>(d_partial.p) + base * kH, false, nullptr);
+            }
+            std::vector<__nv_bfloat16> sliced(h_partial.size());
+            CUDA_CHECK(cudaMemcpy(sliced.data(), d_partial.p, partial_bytes, cudaMemcpyDeviceToHost));
+            require(std::memcmp(sliced.data(), h_partial.data(), partial_bytes) == 0,
+                    "MoE partial projection changed with width");
+
+            // The serial result above must also hold when up publishes idx
+            // early and the partial kernel is allowed to prefetch its weights.
+            if (inter_dim == 256 && M <= 8) {
+                CUDA_CHECK(cudaMemset(d_partial.p, 0xff, h_partial.size() * sizeof(__nv_bfloat16)));
+                moe_route_decode(static_cast<const float*>(d_router.p), kRld, M, ws.idx, ws.wts,
+                                 nullptr);
+                moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), M, ws.idx, exp, ws.act,
+                              true, nullptr);
+                moe_down_combine_decode_partial(
+                    ws.act, M, ws.idx, ws.wts, exp, static_cast<const float*>(d_yshared.p),
+                    static_cast<__nv_bfloat16*>(d_partial.p), true, nullptr);
+                std::vector<__nv_bfloat16> overlap(h_partial.size());
+                const auto bytes = h_partial.size() * sizeof(__nv_bfloat16);
+                CUDA_CHECK(cudaMemcpy(overlap.data(), d_partial.p, bytes, cudaMemcpyDeviceToHost));
+                require(std::memcmp(overlap.data(), h_partial.data(), bytes) == 0,
+                        "MoE partial projection changed under PDL");
+            }
 
             // Check boundary tokens across all 8-token groups (0, 7, 8, 15, 16, M-1).
             std::vector<int> check_tokens;
@@ -884,6 +979,17 @@ void test_nvfp4_moe_decode_wide_and_tp2() {
 
     run_for_inter(512);
     run_for_inter(256);
+}
+
+template <int K, int Bytes>
+void upload_tiled(const std::vector<uint8_t>& raw, DeviceBuffer& dst) {
+    constexpr int row_bytes = (K / 128) * Bytes;
+    std::vector<uint8_t> tiled(raw.size());
+    for (std::size_t row = 0; row < raw.size() / row_bytes; ++row) {
+        kernels::detail::copy_expert_row<K, Bytes>(tiled.data(), row, raw.data() + row * row_bytes,
+                                                   true);
+    }
+    CUDA_CHECK(cudaMemcpy(dst.p, tiled.data(), tiled.size(), cudaMemcpyHostToDevice));
 }
 
 void test_nvfp4_moe_prefill_tp2_partial() {
@@ -1158,7 +1264,48 @@ void test_nvfp4_moe_prefill_tp2_partial() {
     run_partial_case(512);
     run_partial_case(1079);
     run_partial_case(1281);
-    run_partial_case(2048);
+    run_partial_case(kMaxT);
+
+    // Reuse prefixes of the final fixture. Compare every outgoing BF16 bit before and after
+    // repacking the same allocations, including both Down stripe widths and no-scratch readers.
+    DeviceBuffer d_dec_ws(moe_decode_workspace_bytes());
+    const auto dec = make_moe_decode_workspace(d_dec_ws.p);
+    const auto collect = [&] {
+        std::vector<uint8_t> result;
+        const auto* x = static_cast<const __nv_bfloat16*>(d_x.p);
+        const auto* router = static_cast<const float*>(d_router.p);
+        auto* tx = static_cast<__nv_bfloat16*>(d_partial_noshared.p);
+        for (int t : {1, 3, 5, 8, 9, 12, 16, 17, 24, 25, 129, 256, 257, 259, 511, 512,
+                      1280, 1281, kMaxT}) {
+            const auto bytes = std::size_t(t) * kH * sizeof(*tx);
+            CUDA_CHECK(cudaMemsetAsync(tx, exp.tiled ? 0x5a : 0xa5, bytes, main_stream));
+            if (t <= kMoeDecodeMaxTokens) {
+                moe_route_decode(router, kRld, t, dec.idx, dec.wts, main_stream);
+                moe_up_decode(x, t, dec.idx, exp, dec.act, true, main_stream);
+                moe_down_combine_decode_partial(dec.act, t, dec.idx, dec.wts, exp, nullptr, tx,
+                                                true, main_stream);
+            } else {
+                auto ws = pre_ws;
+                if (t == 129 || t == 259) ws.fp4_buf = nullptr;
+                moe_prefill(x, router, kRld, t, exp, nullptr, nullptr, nullptr, ws, main_stream,
+                            nullptr, tx);
+            }
+            const auto offset = result.size();
+            result.resize(offset + bytes);
+            CUDA_CHECK(cudaMemcpyAsync(result.data() + offset, tx, bytes, cudaMemcpyDeviceToHost,
+                                       main_stream));
+            CUDA_CHECK(cudaStreamSynchronize(main_stream));
+        }
+        return result;
+    };
+    const auto raw = collect();
+    upload_tiled<kH, 64>(h_w13, d_w13);
+    upload_tiled<kH, 8>(h_w13_s, d_w13_s);
+    upload_tiled<kInter, 64>(h_w2, d_w2);
+    upload_tiled<kInter, 8>(h_w2_s, d_w2_s);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    exp.tiled = true;
+    require(raw == collect(), "TP=2 tiled expert weights changed BF16 output");
 
     CUDA_CHECK(cudaEventDestroy(y_shared_ready));
     CUDA_CHECK(cudaEventDestroy(prep_ev));
@@ -1328,6 +1475,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::cout << "[test_nvfp4_moe]\n";
+    test_router_decode();
     test_nvfp4_moe_decode_and_prefill();
     test_nvfp4_moe_prefill_tp2_batched();
     test_nvfp4_moe_decode_wide_and_tp2();

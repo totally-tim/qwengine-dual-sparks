@@ -108,6 +108,24 @@ void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     return launch_gemv_tokens<16, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
 }
 
+#ifdef QWENGINE_GB10
+void launch_router_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                        const LinearEpilogueParams& ep, cudaStream_t stream) {
+    if (tokens < 3) return launch_gemv<2, 1, 8, LinearEpilogue::StoreF32, 1>(x, tokens, w, ep, stream);
+    const auto run = [&]<int Cap>() {
+        using Rows = detail::Bf16IdentityRows;
+        const auto out = EpilogueTraits<LinearEpilogue::StoreF32>::make(ep, dims::kRouterStride);
+        CUDA_CHECK(pdl_launch(
+            detail::bf16_gemv_kernel<Cap, 2, 1, 8, detail::OutF32, Rows, false, false, true>,
+            dim3(dims::kRouterStride / 2), dim3(256), 0, stream, x, w.data, w.n, w.k, tokens,
+            out, Rows{}));
+    };
+    if (tokens <= 4) return run.template operator()<4>();
+    if (tokens <= 8) return run.template operator()<8>();
+    run.template operator()<16>();
+}
+#endif
+
 template <LinearEpilogue Kind>
 void launch_epilogue(const float* acc, std::int32_t tokens, std::int32_t n,
                      const LinearEpilogueParams& ep, cudaStream_t stream) {
@@ -166,7 +184,11 @@ const std::array kEntries{
     // T=1 uses R=1 (257/640 CTAs); T>=2 uses R=2 (129/320 CTAs: 1 wave on 170 SMs, 2x activation
     // reuse, identical KS=8 FP32 reduction).
     Bf16Entry{257, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
+#ifdef QWENGINE_GB10
+    Bf16Entry{dims::kRouterStride, dims::kHidden, F, launch_router_gemv, nullptr},
+#else
     Bf16Entry{260, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
+#endif
     Bf16Entry{64, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
     Bf16Entry{32, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},  // TP=2 gdn.ab
     Bf16Entry{640, 2048, S, launch_gemv<2, 1, 8, S, 1>, nullptr},

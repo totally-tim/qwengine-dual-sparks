@@ -38,12 +38,14 @@ struct Nvfp4Experts {
     const std::uint8_t* w2_scale      = nullptr;  // [256][2048][inter_dim/16]
     const float* w2_factor            = nullptr;  // [256]
     std::int32_t inter_dim            = dims::kExpertInter;  // 512 (TP=1) or 256 (TP=2)
+    bool tiled = false;  // TP=2 only. Codes and scales use 16-row tiles (nvfp4_layout.h).
 };
 
 // ------------------------------------------------------------------------------------- decode
 // Decode/verify (1 <= M <= kMoeDecodeMaxTokens (24), CUDA-graph capturable, deterministic,
-// PDL-capable). M <= 8 uses the single-group fast path; 9..16 and 17..24 reuse each unique
-// expert's NVFP4 weights across 2 or 3 8-token groups without re-reading weights.
+// PDL-capable). M <= 8 uses one group. For wider windows, GB10 TP=2 down
+// projections pack eight assignments of each expert per MMA tile. Other
+// projections group columns by token and share weights across groups.
 
 inline constexpr std::int32_t kMoeDecodeMaxTokens = 24;
 
@@ -70,8 +72,12 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
                              const float* inj, float* X, bool pdl, cudaStream_t stream);
 
+// Short TP=2 verify windows can overlap the routed branch on the auxiliary stream.
+bool moe_route_on_aux_tp2(std::int32_t M) noexcept;
+
 // TP=2 partial output mode: sums routed_partial + y_shared in FP32 and writes BF16 [M][2048]
-// directly to `y_partial_out` without touching X or inj (pdl is forced false before AllReduce).
+// directly to `y_partial_out` without touching X or inj. With pdl, the caller must have
+// published idx before the producer triggers. The outgoing AllReduce remains serialized.
 void moe_down_combine_decode_partial(const __nv_bfloat16* act, std::int32_t M,
                                      const std::int32_t* idx, const float* wts,
                                      const Nvfp4Experts& experts, const float* y_shared,
