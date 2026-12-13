@@ -236,6 +236,13 @@ class ServingChecks(unittest.TestCase):
         self.assertIsNone(summary["all"]["candidate"]["answer_start_p95_s"])
         self.assertEqual(summary["all"]["candidate"]["answer_starts"], 0)
 
+        shifted = copy.deepcopy(right)
+        q = shifted[1]["requests"][0]
+        q["cached"] += 64
+        q["timings"].update(cache_n=q["cached"], prompt_n=q["prompt"] - q["cached"])
+        with self.assertRaisesRegex(ValueError, "cache"):
+            compare(left, shifted, 672, 1)
+
         bad_cases = (("elapsed", 1), ("aggregate_tps", 0), ("ttft_p95", 99),
                      ("model", ""), ("input_sha256", ["b" * 64] * 3),
                      ("driver_sha256", "a" * 64), ("trial", 0), ("wave", 1),
@@ -258,6 +265,13 @@ class ServingChecks(unittest.TestCase):
             compare(left, right, 672, 2)
         with self.assertRaises(ValueError):
             compare(left, right, 512, 1)
+
+    def test_paired_sign_test_counts_restarts_and_drops_ties(self):
+        from compare_sessions import sign_test
+        self.assertEqual(sign_test([0, 0, 0]), 1)
+        self.assertEqual(sign_test([2, 1, -3, -4]), 1)
+        self.assertEqual(sign_test([.1] * 8 + [0]), 2 / 256)
+        self.assertEqual(sign_test([-2] * 7 + [300, 0]), 18 / 256)
 
     def test_require_complete_ordered_stream(self):
         x, y, end, summary = self.rows

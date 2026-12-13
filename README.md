@@ -194,7 +194,9 @@ cat candidate-{1..8}.jsonl > candidate.jsonl
 python3 scripts/compare_sessions.py baseline.jsonl candidate.jsonl --tokens 672 --trials 8
 ```
 
-The comparison checks the client and prompt hashes, token counts, cache hits and timing records. It reports the median throughput change across pairs and the number of wins. It separates the first cold wave from the 17 warm waves. Time to first token includes reasoning. Answer latency covers only streams that started an answer before the token limit. Greedy output hashes measure repeatability. They cannot establish answer quality.
+The comparison checks the client and prompt hashes, token counts, identical cache reuse for each matched prompt and timing records. It reports the median throughput change, wins and a two-sided exact sign test across restart pairs. The test excludes ties. Set the number of pairs before measuring. The first cold wave and the 17 warm waves also have separate results.
+
+Time to first token includes reasoning. Answer latency covers only streams that started an answer before the token limit. Greedy output hashes measure repeatability. They cannot establish answer quality.
 
 ### Check edits during long scans
 

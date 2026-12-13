@@ -85,13 +85,23 @@ def summarize(rows):
                 answer_start_p95_s=percentile(answers, .95) if answers else None)
 
 
+def sign_test(gains):
+    """Two-sided exact sign test on restart pairs, excluding ties."""
+    wins = sum(d > 0 for d in gains)
+    losses = sum(d < 0 for d in gains)
+    n = wins + losses
+    tail = sum(math.comb(n, k) for k in range(min(wins, losses) + 1))
+    return min(1.0, (2 * tail) / (1 << n))
+
+
 def paired(left, right, trials):
     gains = []
     for trial in range(1, trials + 1):
         a, b = [sum(r["elapsed"] for r in rows if r["trial"] == trial) for rows in (left, right)]
         gains.append(100 * (a / b - 1))
     return dict(baseline=summarize(left), candidate=summarize(right), gains_pct=gains,
-                median_gain_pct=median(gains), wins=sum(d > 0 for d in gains))
+                median_gain_pct=median(gains), wins=sum(d > 0 for d in gains),
+                sign_test_p=sign_test(gains))
 
 
 def compare(left, right, tokens, trials):
@@ -103,6 +113,8 @@ def compare(left, right, tokens, trials):
         require(r["driver_sha256"] == s["driver_sha256"] and r["input_sha256"] == s["input_sha256"]
                 and all(a["prompt"] == b["prompt"] for a, b in zip(r["requests"], s["requests"])),
                 "changed benchmark driver, prompts or prompt lengths")
+        require(all(a["cached"] == b["cached"] for a, b in zip(r["requests"], s["requests"])),
+                "different cache reuse for matched prompts")
     greedy = [(x, y) for r, s in zip(left, right) if not r["temperature"]
               for x, y in zip(r["requests"], s["requests"])]
     result = dict(baseline=left[0]["model"], candidate=right[0]["model"],
