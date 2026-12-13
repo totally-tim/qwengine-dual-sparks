@@ -383,6 +383,14 @@ void test_qwen4_frontend_if_present() {
         const auto contraction = tok.encode("'veItem");
         spaced.insert(spaced.end(), contraction.begin(), contraction.end());
         require(tok.encode("\u0085'veItem") == spaced, "NEL before contraction");
+        // A capped encode still validates the codepoint immediately after a number.
+        for (auto invalid : {"1\xff", "\u0661\xc0"}) {
+            try {
+                (void)tok.encode(invalid, {.max_tokens = 1});
+                require(false, "invalid UTF-8 after a capped digit was accepted");
+            } catch (const std::invalid_argument&) {
+            }
+        }
         const std::string source = "\n\n<|im_start|>\n\n";
         const std::size_t splits[] = {1, source.size() - 1};
         const text::ByteSpan literal[] = {{3, 5}}; // partial overlap suppresses the marker

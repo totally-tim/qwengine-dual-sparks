@@ -11,7 +11,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace qwengine::text {
@@ -52,6 +51,15 @@ struct BpeMergeRule {
     int result = -1;
 };
 
+struct BpeByteTable {
+    std::array<int, 256> ids;
+    std::vector<BpeMergeRule> pairs;
+
+    [[nodiscard]] const BpeMergeRule& pair(unsigned char left, unsigned char right) const noexcept {
+        return pairs[left * ids.size() + right];
+    }
+};
+
 struct BpeMergeEntry {
     std::uint64_t key = 0;
     int rank          = 0;
@@ -60,11 +68,8 @@ struct BpeMergeEntry {
 
 // Merge table of the BPE encoder, open addressed with linear probing.
 //
-// Every adjacent symbol pair of every word is looked up here, and the lookup dominates
-// Tokenizer::encode, so the table is stored flat: one power-of-two array of 16-byte entries
-// instead of a bucket array plus one heap node per rule. A hit reads a single cache line
-// rather than following a pointer chase, and the whole structure is smaller than the
-// equivalent std::unordered_map even at a load factor below one half.
+// The byte table handles initial pairs. After each merge, adjacent pairs use
+// this flat table of 16-byte entries to avoid a pointer chase per lookup.
 //
 // The invariant that makes an empty slot recognisable is result < 0. Token ids come from
 // parse_token_id, which rejects anything negative, so a stored rule always has result >= 0.
@@ -102,13 +107,9 @@ public:
     }
 
 private:
-    // splitmix64 finalizer. A key is two token ids packed into one word, so its low bits
-    // alone would cluster badly across a power-of-two slot count.
+    // Take the high product bits so both token ids contribute to a power-of-two bucket.
     static std::uint64_t mix(std::uint64_t key) noexcept {
-        key += 0x9e3779b97f4a7c15ULL;
-        key = (key ^ (key >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-        key = (key ^ (key >> 27U)) * 0x94d049bb133111ebULL;
-        return key ^ (key >> 31U);
+        return (key * 0x9e3779b97f4a7c15ULL) >> 32;
     }
 
     // One empty slot by default, so find() on a default-constructed table terminates.
@@ -159,14 +160,13 @@ private:
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
     std::vector<bool> special_token_ids_;
-    std::unordered_map<std::string, int> vocab_token_to_id_;
+    std::vector<int> word_slots_;
     BpeMergeTable bpe_merge_rules_;
-    std::array<int, 256> byte_token_ids_{};
+    BpeByteTable byte_tokens_;
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
     bool normalize_nfc_ = true;
-    bool ignore_merges_ = false;
 };
 
 } // namespace qwengine::text

@@ -7,14 +7,6 @@
 #include <stdexcept>
 
 namespace qwengine::text::unicode_internal {
-namespace {
-
-bool is_ascii_whitespace(std::int32_t codepoint) noexcept {
-    return codepoint == ' ' || codepoint == '\t' || codepoint == '\n' || codepoint == '\r' ||
-           codepoint == '\v' || codepoint == '\f';
-}
-
-} // namespace
 
 std::string normalize_nfc(std::string_view text) {
     // Every byte below 0x80 is a starter with combining class zero and takes part in no canonical
@@ -79,50 +71,28 @@ std::string codepoint_to_utf8(std::int32_t codepoint) {
     return {reinterpret_cast<const char*>(buffer), static_cast<std::size_t>(length)};
 }
 
-bool is_letter(std::int32_t codepoint) noexcept {
-    switch (utf8proc_category(codepoint)) {
+WordClass non_ascii_word_class(std::int32_t cp) noexcept {
+    if (cp == 0x85) return WordClass::Whitespace;
+    switch (utf8proc_category(cp)) {
     case UTF8PROC_CATEGORY_LU:
     case UTF8PROC_CATEGORY_LL:
     case UTF8PROC_CATEGORY_LT:
     case UTF8PROC_CATEGORY_LM:
     case UTF8PROC_CATEGORY_LO:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool is_mark(std::int32_t codepoint) noexcept {
-    switch (utf8proc_category(codepoint)) {
     case UTF8PROC_CATEGORY_MN:
     case UTF8PROC_CATEGORY_MC:
     case UTF8PROC_CATEGORY_ME:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool is_number(std::int32_t codepoint) noexcept {
-    switch (utf8proc_category(codepoint)) {
+        return WordClass::LetterOrMark;
     case UTF8PROC_CATEGORY_ND:
     case UTF8PROC_CATEGORY_NL:
     case UTF8PROC_CATEGORY_NO:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool is_whitespace(std::int32_t codepoint) noexcept {
-    if (is_ascii_whitespace(codepoint) || codepoint == 0x85) { return true; }
-    switch (utf8proc_category(codepoint)) {
+        return WordClass::Number;
     case UTF8PROC_CATEGORY_ZS:
     case UTF8PROC_CATEGORY_ZL:
     case UTF8PROC_CATEGORY_ZP:
-        return true;
+        return WordClass::Whitespace;
     default:
-        return false;
+        return WordClass::Other;
     }
 }
 

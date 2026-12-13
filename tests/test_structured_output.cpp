@@ -58,7 +58,9 @@ std::string utf8_from_cp(std::uint32_t cp) {
 
 // Builds a self-contained GPT-2 byte-level Tokenizer with all 256 raw byte tokens, common JSON
 // merged BPE tokens, and Qwen4 special tokens (<|im_end|>, <|endoftext|>, <think>, </think>).
-std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(bool merge_close = false) {
+enum class FixtureMode { Default, MergeClose, DirectWords };
+
+std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(FixtureMode mode = FixtureMode::Default) {
     std::array<std::string, 256> b2u;
     std::uint32_t next_cp = 256;
     for (std::uint32_t b = 0; b < 256; ++b) {
@@ -95,7 +97,7 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(bool merge_close
     add_merge("\",", "\"");
     add_merge("\"", "}");
     add_merge("\"", "]");
-    if (merge_close) {
+    if (mode == FixtureMode::MergeClose) {
         add_merge(">", "/");
         add_merge(">", "{");
     }
@@ -138,6 +140,12 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(bool merge_close
     add_merge("\x9f\x98", "\x80");
     add_merge("!", "f");
 
+    if (mode == FixtureMode::DirectWords) {
+        // Direct matches have no merge pairs in this fixture.
+        vocab[to_tok(" café")] = next_id++;
+        vocab[to_tok(std::string_view("\0abc", 4))] = next_id++;
+        vocab[to_tok(" !!\r\n")] = next_id++;
+    }
     const int eos_im_end   = next_id++;
     const int eos_eot      = next_id++;
     const int tok_think_o  = next_id++;
@@ -162,7 +170,8 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(bool merge_close
     Json tok_json = {
         {"version", "1.0"},
         {"added_tokens", added},
-        {"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", merges}}},
+        {"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", merges},
+                   {"ignore_merges", mode == FixtureMode::DirectWords}}},
     };
     auto make_decoder_entry = [](const char* content) {
         return Json{{"content", content},
@@ -183,7 +192,7 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(bool merge_close
          }},
     };
     Json gen_cfg = {{"eos_token_id", Json::array({eos_im_end, eos_eot})}};
-    if (merge_close) {
+    if (mode == FixtureMode::MergeClose) {
         tok_json["added_tokens"].push_back(make_added(next_id, ">!"));
         tok_cfg["added_tokens_decoder"][std::to_string(next_id)] = make_decoder_entry(">!");
     }
@@ -985,7 +994,7 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
     })");
 
     {
-        const auto tokens = make_synthetic_tokenizer(/*merge_close=*/true);
+        const auto tokens = make_synthetic_tokenizer(FixtureMode::MergeClose);
         const auto merged = text::VocabIndex::build(tokens, tokens->default_stop_token_ids());
         text::StructuredOutputMatcher m(merged, schema, true);
         const auto encode = [&](std::string_view piece) {
@@ -2045,6 +2054,56 @@ void test_real_qwen4_vocab_oracle_and_perf() {
 int main() {
     std::cout << "[test_structured_output]\n";
     auto tok   = make_synthetic_tokenizer();
+    {
+        // Raw byte values need not equal their token ids. A special space must
+        // not shadow the ordinary byte-level space when parsing is disabled.
+        const text::Tokenizer sparse({
+            R"({"normalizer":null,"added_tokens":[{"id":900,"content":" ","special":true,
+                "single_word":false,"lstrip":false,"rstrip":false,"normalized":false}],
+                "model":{"type":"BPE","vocab":{"a":71,"b":0,"ab":259,"Ġ":12,"Ġa":311},
+                         "merges":["a b","Ġ a"]}})",
+            R"({"added_tokens_decoder":{}})", R"({"eos_token_id":900})"});
+        require(sparse.encode(" ab") == std::vector<int>{900, 259}, "added space was missed");
+        const text::EncodeOptions ordinary{.parse_added_tokens = false};
+        require(sparse.encode(" ab", ordinary) == std::vector<int>{12, 259}, "sparse byte ids");
+        require(sparse.encode(" a", ordinary) == std::vector<int>{311}, "byte pair across space");
+    }
+    {
+        // "fa" invalidates the earlier position's "!f" pair. Equal-rank "xx"
+        // pairs merge left to right, then combine into larger runs.
+        constexpr std::string_view input = "!falsexxxxxxxxxxx";
+        constexpr std::string_view pieces[] = {"!", "false", "xxxxxxxx", "xx", "x"};
+        const std::size_t breaks[] = {1, 6, 14, 16, 17, 7};
+        const auto result = tok->encode_with_boundaries(input, breaks);
+        require(result.input_ids.size() == std::size(pieces), "stale or missing BPE pair");
+        for (std::size_t i = 0; i < std::size(pieces); ++i) {
+            require(tok->decode_token_bytes(result.input_ids[i]) == pieces[i], "BPE rank or tie order");
+            require(result.boundaries[i].exact_frontier == i + 1, "wrong merged token end");
+            require(result.boundaries[i].stable_frontier == (i + 1 == std::size(pieces) ? i + 1 : 0),
+                    "wrong BPE word frontier");
+        }
+        require(!result.boundaries.back().exact_frontier, "marker inside a merged token");
+        const auto prefix = tok->encode(input, {.max_tokens = 3});
+        require(prefix.size() == 3 && std::equal(prefix.begin(), prefix.end(), result.input_ids.begin()),
+                "limit inside BPE word");
+    }
+    {
+        const text::Tokenizer direct = *make_synthetic_tokenizer(FixtureMode::DirectWords);
+        const std::string nul("\0abc", 4);
+        const std::string input = " cafe\u0301" + nul + " !!\r\n7";
+        const std::size_t breaks[] = {7, 11, 16, 17};
+        const auto result = direct.encode_with_boundaries(input, breaks);
+        require(result.input_ids.size() == 4 && result.input_ids.back() == '7',
+                "direct vocabulary must match normalized raw bytes");
+        require(direct.decode(result.input_ids) == " café" + nul + " !!\r\n7",
+                "direct matches did not round-trip");
+        for (std::size_t i = 0; i < std::size(breaks); ++i)
+            require(result.boundaries[i].exact_frontier == i + 1, "wrong word frontier");
+        require(tok->encode(input).size() > result.input_ids.size(), "unexpected direct matches");
+        const auto unmatched = "xxx !?xxx\nxxx";
+        require(direct.encode(unmatched) == tok->encode(unmatched),
+                "ordinary merges changed after a missed direct match");
+    }
     auto vocab = text::VocabIndex::build(tok, tok->default_stop_token_ids());
     test_22_schemas(vocab);
     test_constraint_intersections(vocab);
