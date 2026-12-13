@@ -1553,6 +1553,8 @@ void test_tool_call_parser_hardening() {
         reject(first.substr(0, first.size() - 1) + head + "ok" + tail, "partial outer close");
         const auto unclosed = first.substr(0, first.find("</tool_call>"));
         reject(unclosed + head + "ok" + tail, "missing outer close");
+        reject(head + "ok\n</parameter>\n</function" + first,
+               "a truncated function close cannot start a second call");
         reject(unclosed.substr(first.find("<function=")) + head + "ok" + tail,
                "unframed first function before a valid call");
         reject("<tool_cal" + first, "adjacent partial opener");
