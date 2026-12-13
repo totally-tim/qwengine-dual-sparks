@@ -167,6 +167,62 @@ class ServingChecks(unittest.TestCase):
             with self.subTest(inputs=inputs), self.assertRaises(ValueError):
                 replay(*inputs)
 
+    def test_paired_sessions(self):
+        def generate(speed):
+            def send(url, model, prompts, effort, temperature, limit):
+                n = len(prompts)
+                cached = 0 if not sent else 20480
+                sent.append(n)
+                timing = dict(predicted_n=limit, prompt_n=21024 - cached, cache_n=cached)
+                r = dict(tokens=limit, thinking=limit // 2, timings=timing, ttft=1 / speed,
+                         elapsed=5 / speed, first_answer=None, max_gap=0.1 / speed,
+                         prompt=21024, cached=cached, decode_tps=(limit - 1) * speed / 3,
+                         sha256="d" * 64)
+                return dict(concurrency=n, effort=effort, temperature=temperature, model=model,
+                            elapsed=r["elapsed"], aggregate_tps=n * limit / r["elapsed"],
+                            ttft_p95=r["ttft"], max_gap=r["max_gap"], p95_gap=r["max_gap"],
+                            decode_median=r["decode_tps"], requests=[dict(r) for _ in prompts])
+
+            sent = []
+            with patch("bench_tp2.wave", send):
+                return list(session_waves("test", "test", 1, 672))
+
+        left = generate(1)
+        right = generate(2)
+        self.assertEqual(len(left[0]["input_sha256"]), 3)
+        self.assertEqual(len(left[0]["driver_sha256"]), 64)
+        self.assertEqual(left[0]["driver_sha256"], right[0]["driver_sha256"])
+        from compare_sessions import compare
+        summary = compare(left, right, 672, 1)
+        self.assertEqual(summary["all"]["median_gain_pct"], 100)
+        self.assertEqual(summary["all"]["wins"], 1)
+        self.assertEqual(summary["warm"]["baseline"]["requests"], 51)
+        self.assertIsNone(summary["all"]["candidate"]["answer_start_p95_s"])
+        self.assertEqual(summary["all"]["candidate"]["answer_starts"], 0)
+
+        bad_cases = (("elapsed", 1), ("aggregate_tps", 0), ("ttft_p95", 99),
+                     ("model", ""), ("input_sha256", ["b" * 64] * 3),
+                     ("driver_sha256", "a" * 64), ("trial", 0), ("wave", 1),
+                     ("concurrency", True), ("max_gap", float("inf")), ("p95_gap", -1))
+        for key, value in bad_cases:
+            bad = [dict(right[0], **{key: value}), *right[1:]]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare(left, bad, 672, 1)
+        for key, value in (("ttft", -1), ("tokens", 16), ("thinking", -1), ("first_answer", 3),
+                           ("sha256", "." * 64), ("prompt", 22001), ("cached", 1),
+                           ("decode_tps", 1), ("max_gap", 5), ("timings", None)):
+            broken = copy.deepcopy(right)
+            broken[1]["requests"][0][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare(left, broken, 672, 1)
+        for missing in (right[1:], right + [right[0]], right[::-1]):
+            with self.assertRaises(ValueError):
+                compare(left, missing, 672, 1)
+        with self.assertRaises(ValueError):
+            compare(left, right, 672, 2)
+        with self.assertRaises(ValueError):
+            compare(left, right, 512, 1)
+
     def test_require_complete_ordered_stream(self):
         x, y, end, summary = self.rows
         for rows in ([x, y, end], [x, end, y, summary], [x, y, end, end, summary],

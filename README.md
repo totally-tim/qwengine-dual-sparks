@@ -162,6 +162,22 @@ The checks cover tool calls, structured output, images, cold and cached retrieva
 
 The benchmarks emit JSON Lines. Aggregate throughput counts completion tokens across the whole wave and includes time to first token. The session workload makes 54 requests against three reusable contexts. The mixed workload measures token gaps while a 128K prompt is loading. For comparisons, alternate which binary runs first and retain the individual runs.
 
+To compare builds across restarts, use the same checkpoint and serving options for both builds. Keep one copy of the benchmark scripts for the whole comparison. Alternate which build goes first. On each fresh launch, run the command below once, setting `trial` to the pair number starting at 1 and `build` to `baseline` or `candidate`.
+
+```bash
+python3 scripts/bench_tp2.py "${server[@]}" --sessions --session-trial "$trial" --tokens 672 > "$build-$trial.jsonl"
+```
+
+After eight pairs, combine the files in trial order and check the recorded requests.
+
+```bash
+cat baseline-{1..8}.jsonl > baseline.jsonl
+cat candidate-{1..8}.jsonl > candidate.jsonl
+python3 scripts/compare_sessions.py baseline.jsonl candidate.jsonl --tokens 672 --trials 8
+```
+
+The comparison checks the client and prompt hashes, token counts, cache hits and timing records. It reports the median throughput change across pairs and the number of wins. It separates the first cold wave from the 17 warm waves. Time to first token includes reasoning. Answer latency covers only streams that started an answer before the token limit. Greedy output hashes measure repeatability. They cannot establish answer quality.
+
 ### Check greedy decoding
 
 The same prompt should produce the same text whether the engine verifies a tree of draft tokens or takes one token per step. Start both ranks with `QWENGINE_SPEC_TREE=off QWENGINE_SPEC_SCHEDULE=32:1` and save a reference.

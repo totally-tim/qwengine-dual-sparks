@@ -15,6 +15,7 @@ import concurrent.futures
 import hashlib
 import json
 import math
+from pathlib import Path
 import random
 import statistics
 import threading
@@ -293,6 +294,7 @@ def session_prompts(trial):
 
 
 def session_waves(url, model, trial, tokens):
+    driver = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     for i, (case, temperature, prompts) in enumerate(session_prompts(trial)):
         row = wave(url, model, prompts, "low", temperature, tokens)
         for req in row["requests"]:
@@ -300,7 +302,8 @@ def session_waves(url, model, trial, tokens):
             cached = req["cached"]
             require(cached == 0 if i == 0 else cached >= 20480 and cached % 64 == 0,
                     f"unexpected session cache state in wave {i}")
-        yield dict(prompt=case, wave=i, trial=trial, **row)
+        yield dict(prompt=case, wave=i, trial=trial, driver_sha256=driver,
+                   input_sha256=[hashlib.sha256(text.encode()).hexdigest() for text in prompts], **row)
 
 
 def prefix_waves(url, model, trial):
@@ -389,6 +392,7 @@ def main():
     parser.add_argument("--temperature", type=float, default=0.0,
                         help="positive temperatures use top_p=0.95, top_k=20, min_p=0")
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--session-trial", type=int, help="first session trial number (starts at 1)")
     load = parser.add_mutually_exclusive_group()
     load.add_argument("--mixed", action="store_true", help="overlap cold 128K retrieval")
     load.add_argument("--burst", action="store_true",
@@ -398,11 +402,14 @@ def main():
     args = parser.parse_args()
     require(args.tokens >= 16 and args.repeat > 0, "need >=16 tokens and a positive repeat count")
     require(math.isfinite(args.temperature) and args.temperature >= 0, "invalid temperature")
+    if args.session_trial is not None and (not args.sessions or args.session_trial < 1):
+        parser.error("--session-trial requires --sessions and a positive trial number")
     info = server_info(args.url, args.model)
     if args.sessions:
         require(info["max_running_requests"] >= max(SESSION_WIDTHS), "need six slots")
-        for i in range(args.repeat):
-            for result in session_waves(args.url, args.model, i + 1, args.tokens):
+        start = args.session_trial or 1
+        for trial in range(start, start + args.repeat):
+            for result in session_waves(args.url, args.model, trial, args.tokens):
                 print(json.dumps(result), flush=True)
         return
     if args.prefix:
