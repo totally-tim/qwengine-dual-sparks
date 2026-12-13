@@ -987,6 +987,12 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
                 continue;
             }
             pending_text_.append(marker_prefix_);
+            // Whitespace resolves "<", "<t" and "</" as prose. A longer
+            // truncated frame still has to veto an adjacent tool call.
+            if (marker_prefix_.size() <= 2 && is_format_whitespace(byte)) {
+                visible.append(pending_text_);
+                pending_text_.clear();
+            }
             marker_prefix_ = {};
         }
 

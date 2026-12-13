@@ -1692,6 +1692,18 @@ void test_tool_call_parser_hardening() {
         check("Write <tool_call>\n" + call, "Write <tool_call>", true);
         check("For x<t \t" + call, "For x<t", true);
         check("Prefix </ \n" + call, "Prefix </", true);
+        for (const std::string prefix : {"<", "<t", "</"}) {
+            for (const char separator : std::string(" \t\r\n")) {
+                text::ToolCallOutputDecoder dec(contract, 128);
+                require(dec.feed("Code " + prefix) == "Code", "hold ambiguous markup");
+                require(dec.feed(std::string(1, separator)) == " " + prefix,
+                        "publish a short literal prefix as soon as whitespace disambiguates it");
+                require(dec.feed(call).empty(), "keep structural markup private");
+                auto term = dec.finish();
+                require(term.content.empty() && term.tool_calls.size() == 1,
+                        "do not duplicate early prose at a tool boundary");
+            }
+        }
         check("<t" + call, "<t" + call, false);
         check("<tool_call \n" + call, "<tool_call \n" + call, false);
         check("</function \t" + call, "</function \t" + call, false);
