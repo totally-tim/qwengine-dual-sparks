@@ -107,6 +107,7 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(FixtureMode mode
     add_merge(":", "\"");
     add_merge(",", "\"");
     add_merge(" ", "\"");
+    add_merge(" ", " ");
     add_merge("t", "r");
     add_merge("tr", "u");
     add_merge("tru", "e");
@@ -855,6 +856,28 @@ void test_22_schemas(const std::shared_ptr<const text::VocabIndex>& vocab) {
     }
 
     std::cout << "  22 complex schemas + differential oracle ok\n";
+}
+
+void test_whitespace_masks(const std::shared_ptr<const text::VocabIndex>& vocab) {
+    const auto schema = text::CompiledSchema::from_json_schema(R"({
+        "type":"object", "properties":{"k":{"items":{"anyOf":[{"enum":[1,12]},{"type":"number"}]}}},
+        "required":["k"], "additionalProperties":false
+    })");
+    // Pure whitespace and mixed tokens (e.g. space + quote) share the same 32-byte gap limit.
+    const std::string gap = std::string(29, ' ') + "\r\n\t";
+    const auto json = gap + "{" + gap + "\"k\"" + gap + ":" + gap + "[" + gap +
+                      "1" + gap + "," + gap + "2" + gap + "]" + gap + "}";
+    require(accepts_json_text(vocab, schema, json, true, "whitespace"),
+            "all gaps must allow the full whitespace budget");
+    for (const auto& prefix : {std::string("{"), std::string(R"({"k":[1)")}) {
+        text::StructuredOutputMatcher m(vocab, schema, false);
+        for (auto id : vocab->tokenizer().encode(prefix + std::string(32, ' '))) {
+            require(m.advance_token(id), "whitespace prefix");
+        }
+        assert_mask_matches_bruteforce(m, *vocab, "whitespace exhausted");
+        require(!m.is_token_allowed(vocab->tokenizer().encode(" ").front()),
+                "no whitespace beyond the gap limit");
+    }
 }
 
 void test_literal_prefix_masks(const std::shared_ptr<const text::VocabIndex>& vocab) {
@@ -2107,6 +2130,7 @@ int main() {
     auto vocab = text::VocabIndex::build(tok, tok->default_stop_token_ids());
     test_22_schemas(vocab);
     test_constraint_intersections(vocab);
+    test_whitespace_masks(vocab);
     test_literal_prefix_masks(vocab);
     test_masked_verification(vocab);
     test_verified_fast_forward(vocab);

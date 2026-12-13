@@ -2527,7 +2527,10 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
     std::vector<TokenId> candidates;
     candidates.reserve(2048);
 
-    bool need_ws              = false;
+    std::size_t ws_room = 0;
+    auto allow_ws = [&](const Frame& frame) {
+        ws_room = std::max<std::size_t>(ws_room, kMaxWsBytes - frame.ws_count);
+    };
     bool need_non_ws[256]     = {};
     bool need_true            = false;
     bool need_false           = false;
@@ -2548,21 +2551,21 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
     auto add_structural_for_frame = [&](const Frame& pf) {
         switch (pf.kind) {
         case Frame::Kind::RootDone:
-            if (!pf.flag && pf.ws_count < kMaxWsBytes) need_ws = true;
+            if (!pf.flag) allow_ws(pf);
             break;
         case Frame::Kind::ObjectAfterKey:
-            if (pf.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(pf);
             need_non_ws[':'] = true;
             break;
         case Frame::Kind::ObjectAfterValue: {
-            if (pf.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(pf);
             const auto ch = object_choices(schema_->node(pf.schema_id), pf.prop_idx, pf.count);
             if (ch.can_close) need_non_ws['}'] = true;
             if (ch.can_emit_any_prop) need_non_ws[','] = true;
             break;
         }
         case Frame::Kind::ArrayAfterItem: {
-            if (pf.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(pf);
             const auto& arr = schema_->node(pf.schema_id);
             if (pf.count >= arr.min_items) need_non_ws[']'] = true;
             if (!arr.max_items || pf.count < *arr.max_items) need_non_ws[','] = true;
@@ -2579,11 +2582,11 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
 
         switch (f.kind) {
         case Frame::Kind::RootDone:
-            if (!f.flag && f.ws_count < kMaxWsBytes) need_ws = true;
+            if (!f.flag) allow_ws(f);
             break;
 
         case Frame::Kind::ExpectValue: {
-            if (f.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(f);
             ExpectedStarts es{};
             collect_expected_starts(f.schema_id, *schema_, es);
             if (es.brace) need_non_ws['{'] = true;
@@ -2598,7 +2601,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
         }
 
         case Frame::Kind::ObjectStart: {
-            if (f.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(f);
             const auto ch = object_choices(schema_->node(f.schema_id), f.prop_idx, f.count);
             if (ch.can_close) need_non_ws['}'] = true;
             if (ch.can_emit_any_prop) need_non_ws['"'] = true;
@@ -2606,7 +2609,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
         }
 
         case Frame::Kind::ObjectAfterKey:
-            if (f.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(f);
             need_non_ws[':'] = true;
             break;
 
@@ -2615,12 +2618,12 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
             break;
 
         case Frame::Kind::ObjectAfterComma:
-            if (f.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(f);
             need_non_ws['"'] = true;
             break;
 
         case Frame::Kind::ArrayStart: {
-            if (f.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(f);
             const auto& arr = schema_->node(f.schema_id);
             if (f.count >= arr.min_items) need_non_ws[']'] = true;
             if (!arr.max_items || f.count < *arr.max_items) {
@@ -2647,7 +2650,7 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
             break;
 
         case Frame::Kind::ArrayAfterComma: {
-            if (f.ws_count < kMaxWsBytes) need_ws = true;
+            allow_ws(f);
             const auto& arr = schema_->node(f.schema_id);
             const std::uint32_t item_schema =
                 (f.count < arr.prefix_item_schema_ids.size())
@@ -2868,7 +2871,14 @@ std::size_t StructuredOutputMatcher::fill_token_mask(std::uint32_t* mask_out,
         }
     };
 
-    if (need_ws) test_span(vocab_->ws_only());
+    // A whitespace-only token stays in the same gap. The union of the
+    // accepting threads is the largest remaining whitespace allowance.
+    if (ws_room) {
+        const auto& tok = vocab_->tokenizer();
+        for (const TokenId id : vocab_->ws_only()) {
+            if (tok.decoded_token(id).bytes.size() <= ws_room) set_bit(mask_out, id);
+        }
+    }
     for (unsigned char ch : {'{', '}', '[', ']', ':', ',', '"'}) {
         if (need_non_ws[ch]) test_span(vocab_->first_non_ws(ch));
     }
