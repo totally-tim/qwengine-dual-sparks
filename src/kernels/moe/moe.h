@@ -98,6 +98,11 @@ struct MoePrefillWorkspace {
     __nv_bfloat16* act       = nullptr;  // [T * 8][512]
     __nv_bfloat16* down      = nullptr;  // [T * 8][2048]
     std::uint8_t* fp4_buf    = nullptr;  // dynamic 2-term NVFP4 activation scratch
+
+    // Only the compact TP=2 TM64 path can consume the shared projection.
+    [[nodiscard]] bool supports_compact_tp2(std::int32_t tokens, std::int32_t inter) const noexcept {
+        return tokens >= 512 && inter == 256 && fp4_buf != nullptr;
+    }
 };
 
 std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens);

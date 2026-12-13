@@ -834,6 +834,7 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
 #ifdef QWENGINE_GB10
             const auto& down = w.shared_down;
             const bool fuse =
+                ws.moe_prefill.supports_compact_tp2(T, exp.inter_dim) &&
                 down.n == dims::kHidden && down.k == dims::kSharedInter / 2 &&
                 (reinterpret_cast<std::uintptr_t>(ws.shared_h) & 15u) == 0 &&
                 (ctx_.fp8_path == k::Fp8LinearPath::A8 ||

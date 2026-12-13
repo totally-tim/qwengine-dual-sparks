@@ -55,6 +55,12 @@ endif()
 
 include(cmake/Dependencies.cmake)
 
+# Host dispatch is shared by every architecture in a fat binary. Use GB10
+# schedules only when the executable cannot also run on an RTX 5090.
+if("121a" IN_LIST CMAKE_CUDA_ARCHITECTURES AND NOT "120a" IN_LIST CMAKE_CUDA_ARCHITECTURES)
+  add_compile_definitions(QWENGINE_GB10=1)
+endif()
+
 add_subdirectory(src)
 add_subdirectory(apps)
 if(QWENGINE_BUILD_TESTS)

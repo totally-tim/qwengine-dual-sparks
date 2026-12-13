@@ -2027,8 +2027,7 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     } else if (inj == nullptr || X == nullptr) {
         throw std::invalid_argument("moe_prefill: inj and X required when y_partial_out is null");
     }
-    const bool compact = T >= 512 && y_partial_out && experts.inter_dim == 256 &&
-                         moe_tile_rows(T, ws.fp4_buf != nullptr) == 64;
+    const bool compact = y_partial_out && ws.supports_compact_tp2(T, experts.inter_dim);
     if (projection) {
         const auto aligned = [](const void* p, std::uintptr_t n) {
             return p && (reinterpret_cast<std::uintptr_t>(p) & (n - 1)) == 0;

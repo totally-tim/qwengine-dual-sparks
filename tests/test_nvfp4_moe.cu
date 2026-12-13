@@ -1362,6 +1362,33 @@ void test_nvfp4_moe_prefill_tp2_partial() {
                 rejected = true;
             }
             require(rejected, "TP=2 shared projection accepted misaligned weights");
+
+            auto bf16 = pre_ws;
+            bf16.fp4_buf = nullptr;
+            require(pre_ws.supports_compact_tp2(t, kInter) &&
+                        !pre_ws.supports_compact_tp2(t - 1, kInter) &&
+                        !pre_ws.supports_compact_tp2(t, 512) &&
+                        !bf16.supports_compact_tp2(t, kInter),
+                    "TP=2 shared projection eligibility");
+            rejected = false;
+            try {
+                moe_prefill(x, router, kRld, t, exp, nullptr, nullptr, nullptr, bf16, main_stream,
+                            nullptr, tx, nullptr, &projection);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected, "TP=2 shared projection accepted BF16 routing");
+
+            // BF16 routing consumes the ordinary shared result after its producer completes.
+            moe_prefill_routed(x, router, kRld, t, exp, bf16, main_stream);
+            moe_prefill_combine(t, y, nullptr, nullptr, bf16, main_stream, nullptr, tx);
+            CUDA_CHECK(cudaMemcpyAsync(expected.data(), tx, bytes, cudaMemcpyDeviceToHost, main_stream));
+            CUDA_CHECK(cudaMemsetAsync(tx, 0x5a, bytes, main_stream));
+            moe_prefill(x, router, kRld, t, exp, y, nullptr, nullptr, bf16, main_stream, nullptr,
+                        tx, y_shared_ready);
+            CUDA_CHECK(cudaMemcpyAsync(actual.data(), tx, bytes, cudaMemcpyDeviceToHost, main_stream));
+            CUDA_CHECK(cudaStreamSynchronize(main_stream));
+            require(expected == actual, "TP=2 BF16 shared fallback changed output");
         }
     }
 
