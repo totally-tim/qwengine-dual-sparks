@@ -178,6 +178,19 @@ python3 scripts/compare_sessions.py baseline.jsonl candidate.jsonl --tokens 672 
 
 The comparison checks the client and prompt hashes, token counts, cache hits and timing records. It reports the median throughput change across pairs and the number of wins. It separates the first cold wave from the 17 warm waves. Time to first token includes reasoning. Answer latency covers only streams that started an answer before the token limit. Greedy output hashes measure repeatability. They cannot establish answer quality.
 
+### Check edits during long scans
+
+Each trial sends 38 warehouse requests. Fifteen pairs change a route and a package quantity while keeping the same 20,480-token prefix. Six more edits arrive during two cold scans. The model must return the correct JSON with an ordinary stop. The client allows 96 tokens and leaves the grammar unconstrained.
+
+Run the first command once per build on a fresh pair. Use the same trial number and client for both runs. Set `build` to `baseline` or `candidate`. Compare the two files after both runs finish.
+
+```bash
+python3 scripts/bench_dispatch.py run "${server[@]}" --trial 1 --out "$build-1.jsonl"
+python3 scripts/bench_dispatch.py compare baseline-1.jsonl candidate-1.jsonl
+```
+
+Compare correct answers per minute and check which edits finished before the cold prompt finished processing. The elapsed time includes all 12 request waves, from release of each wave through its last reply. Calibration, counter reads and server startup are excluded. The comparison rejects mismatched prompts, cache hits or server capacity. It reports shared mistakes as well as differences.
+
 ### Check prompt lookup
 
 Run the following command on a fresh, idle pair for each build. Use the same trial number for both builds and increment it at the next restart. Leave the sampling seed unset.
