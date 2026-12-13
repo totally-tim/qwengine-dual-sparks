@@ -183,6 +183,16 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
         throw;
     }
 
+#ifdef QWENGINE_GB10
+    // Weight uploads have finished. On unified memory, give the mapped PLE
+    // table room to stay resident. Keep an entire file if any shard uses it.
+    for (const auto& file : model.files()) {
+        if (!file_map.contains(file.get())) {
+            (void)::posix_fadvise(file->fd(), 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+#endif
+
     params_.total_rows = params_.shard_rows * kNgramShards;
     auto make_fast_div = [](std::uint64_t d) -> FastDivU64 {
         FastDivU64 fd{d, 0};
