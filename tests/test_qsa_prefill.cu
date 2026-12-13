@@ -576,6 +576,19 @@ void test_sparse_pair_cursor(int kv_heads) {
                           out, nullptr);
     result.copy_to_host(got.data(), result.bytes);
     require(std::memcmp(expected.data(), got.data(), result.bytes) == 0, "K8V4 batched cursor mismatch");
+    // A masked first row does not imply the rest of the sequence is masked.
+    indices[start] = -1;
+    positions.copy_from_host(indices.data(), positions.bytes);
+    result.fill(0xff);
+    qsa_attention_batched(cache, data(q), data(qkv), pos, sel, cnt, bt, pages, 1, tokens, nullptr, 0,
+                          out, nullptr);
+    result.copy_to_host(got.data(), result.bytes);
+    require(std::all_of(got.begin(), got.begin() + out_ld, [](BF x) {
+                return __bfloat162float(x) == 0.0f;
+            }), "K8V4 padding was not zeroed");
+    require(std::all_of(got.begin() + out_ld, got.begin() + 2 * out_ld, [](BF x) {
+                return std::isfinite(__bfloat162float(x));
+            }), "K8V4 dropped the live partner of a masked row");
     std::cout << "  [PASS] K8V4 sparse pair cursor (kvh=" << kv_heads << ")\n";
 }
 
@@ -603,7 +616,7 @@ void test_k8v8_masked_value_scale(int kv_heads) {
     auto weights = to_device(std::vector<float>(dims::kQsaHeadDim, 1.0f));
     const auto* w = static_cast<const float*>(weights.p);
     DeviceBuffer ws(qsa_attention_workspace_bytes(2 * 65, kv_heads));
-    for (int n : {2, 17, 64, 65}) {
+    for (int n : {2, 9, 17, 64, 65}) {
         std::vector<int32_t> pos(2 * n);
         std::vector<BF> host(2 * n * qkv_ld, __float2bfloat16_rn(0.0f));
         QsaPackedSeqTable table{};
@@ -656,6 +669,43 @@ void test_k8v8_masked_value_scale(int kv_heads) {
                           n, ws.p, ws.bytes, out + off * out_ld, nullptr, table.seqs[i].block_table);
         }
         check("isolated K8V8");
+        auto batched = [&] {
+            result.fill(0xff);
+            qsa_attention_batched(cache, q, qkv, ids, nullptr, nullptr, bt, stride, 2, n, ws.p,
+                                  ws.bytes, out, nullptr);
+        };
+        batched();
+        check("batched K8V8");
+        if (n < 9) continue;
+        const auto reference = values;
+        // Poison padding in both halves, a whole pair, and an odd tail.
+        for (int t : {0, 3, 4, 5, n - 1, n + 1}) {
+            pos[t] = -1;
+            CUDA_CHECK(cudaMemset(q + t * out_ld, 0xff, out_ld * sizeof(BF)));
+            CUDA_CHECK(cudaMemset(static_cast<BF*>(input.p) + t * qkv_ld, 0xff, qkv_ld * sizeof(BF)));
+        }
+        positions.copy_from_host(pos.data(), positions.bytes);
+        auto check_padding = [&] {
+            result.copy_to_host(values.data(), result.bytes);
+            for (int t = 0; t < 2 * n; ++t) {
+                const BF* row = values.data() + t * out_ld;
+                if (pos[t] < 0) {
+                    require(std::all_of(row, row + out_ld, [](BF v) {
+                                return __bfloat162float(v) == 0.0f;
+                            }), "K8V8 padded row read a poisoned gate");
+                } else {
+                    require(std::memcmp(row, reference.data() + t * out_ld, out_ld * sizeof(BF)) == 0,
+                            "K8V8 padding changed a live row");
+                }
+            }
+        };
+        batched();
+        check_padding();
+        if (n > 16) {
+            result.fill(0xff);
+            qsa_attention_packed(cache, q, qkv, ids, nullptr, nullptr, table, ws.p, ws.bytes, out, nullptr);
+            check_padding();
+        }
     }
 }
 
@@ -718,6 +768,16 @@ void test_k8v8_sparse_order(int kv_heads) {
             require(__bfloat162float(a[j]) < 0 && __bfloat162float(a[out_ld + j]) < 0 &&
                         __bfloat162float(b[out_ld + j]) > 0, "invalid sparse attention control");
         }
+        std::vector<BF> batch(out.size());
+        result.fill(0xff);
+        qsa_attention_batched(cache, static_cast<const BF*>(q.p), static_cast<const BF*>(qkv.p),
+                              static_cast<const int32_t*>(pos.p), static_cast<const int32_t*>(sel.p),
+                              static_cast<const int32_t*>(counts.p), bt, 0, 2, n, nullptr, 0,
+                              static_cast<BF*>(result.p), nullptr);
+        result.copy_to_host(batch.data(), result.bytes);
+        require(std::memcmp(batch.data(), batch.data() + n * out_ld, out_ld * sizeof(BF)) == 0,
+                "future selection changed batched attention");
+        require(std::memcmp(batch.data(), out.data(), result.bytes) == 0, "K8V8 batched sparse mismatch");
     }
 }
 
