@@ -257,6 +257,16 @@ void head_local_topk_tree(const float* logits, std::int32_t M, std::int32_t V_lo
                           const SpecTreeDesc* tree_dev, LocalTopKEntry* out_topk,
                           cudaStream_t stream);
 
+// Only for speculative verification. Greedy rows may contain one winner and K-1
+// sentinels. Sampling rows retain all K entries. Tree rows share one configuration,
+// linear rows each use one configuration. Each local mask has ceil(local_vocab/32) words.
+void head_verify_topk(const float* logits, std::int32_t rows, std::int32_t local_vocab,
+                      std::int32_t offset, std::int32_t k, const SamplingConfig* cfgs,
+                      LocalTopKEntry* out, void* workspace, std::size_t workspace_bytes,
+                      cudaStream_t stream, const SpecTreeDesc* tree,
+                      const std::int32_t* drafts = nullptr, std::int32_t width = 1,
+                      const std::uint32_t* masks = nullptr, const std::int32_t* mask_rows = nullptr);
+
 // Merges `local_topk[t]` (K) + `peer_topk[t]` (K) into a bit-identical globally sorted Top-K
 // (ties broken deterministically by lower token_id, independent of rank ordering), then applies
 // temperature / top_k / min_p / top_p / greedy argmax with counter-based SplitMix64 RNG keyed by

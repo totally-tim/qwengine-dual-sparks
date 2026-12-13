@@ -200,6 +200,62 @@ void test_masked_head_tiles() {
     }
 }
 
+void test_verify_topk_collisions() {
+    constexpr int vocab = dims::kVocab / 2;
+    constexpr int rows = 4;
+    constexpr int k = 20;
+    // Many of the best entries fall in the same thread of one vocabulary
+    // stripe. Keeping just that thread's first two would lose valid winners.
+    std::vector<float> logits(rows * vocab, -30.0f);
+    for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < 15; ++j) logits[r * vocab + 5 + j * 256] = 18.0f - j / 2;
+        for (int j = 0; j < k; ++j) logits[r * vocab + vocab - 1 - j] = 2.0f - j;
+    }
+    SamplingConfig configs[rows]{};
+    for (int r = 0; r < rows; ++r) {
+        configs[r].temperature = r == 1 ? 0.0f : 0.7f;
+        configs[r].presence_penalty = 2.0f;
+        configs[r].frequency_penalty = 0.25f;
+    }
+    const int drafts[rows] = {vocab + 5, vocab + 5, vocab + 261, vocab + 517};
+    std::vector<std::uint32_t> mask(vocab / 32);
+    mask[0] = 1u << 5;
+    mask.back() = 0x80000000u;
+    const int mask_rows[rows] = {-1, -1, 0, -1};
+    LocalTopKEntry ref[rows * k], got[rows * k];
+    DeviceBuffer xs(logits.size() * sizeof(float)), cs(sizeof(configs)), ds(sizeof(drafts));
+    DeviceBuffer ys(sizeof(got)), ms(mask.size() * sizeof(mask[0])), ids(sizeof(mask_rows));
+    DeviceBuffer ws(sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens));
+    xs.copy_from_host(logits.data(), xs.bytes);
+    cs.copy_from_host(configs, cs.bytes);
+    ds.copy_from_host(drafts, ds.bytes);
+    ids.copy_from_host(mask_rows, ids.bytes);
+    ms.copy_from_host(mask.data(), ms.bytes);
+    auto* scores = static_cast<const float*>(xs.p);
+    auto* cfg = static_cast<const SamplingConfig*>(cs.p);
+    auto* draft = static_cast<const int*>(ds.p);
+    auto* out = static_cast<LocalTopKEntry*>(ys.p);
+    auto* words = static_cast<const std::uint32_t*>(ms.p);
+    auto* indices = static_cast<const int*>(ids.p);
+    head_local_topk_batched(scores, rows, vocab, vocab, k, cfg, nullptr, out, nullptr, draft, rows,
+                            nullptr, words, indices, vocab / 32);
+    ys.copy_to_host(ref, sizeof(ref));
+    require(ref[2 * k].token_id == vocab + 5 && ref[2 * k + 1].token_id == 2 * vocab - 1 &&
+                ref[0].token_id == vocab + 5 && ref[14].token_id == vocab + 5 + 14 * 256,
+            "reference must apply the de-duplicated mask and keep colliding logits");
+    for (const bool scratch : {false, true}) {
+        ys.fill(0x5a);
+        head_verify_topk(scores, rows, vocab, vocab, k, cfg, out, ws.p, scratch ? ws.bytes : 0,
+                         nullptr, nullptr, draft, rows, words, indices);
+        ys.copy_to_host(got, sizeof(got));
+        for (int r = 0; r < rows; ++r) {
+            const auto used = configs[r].temperature > 0.0f ? k : 1;
+            require(std::memcmp(got + r * k, ref + r * k, used * sizeof(*got)) == 0,
+                    "verify top-k changed a masked, penalized or colliding winner");
+        }
+    }
+}
+
 void test_head_local_topk_vectorized_and_split() {
     // Exhaustive bit-exact verification of head_local_topk & head_local_topk_batched across
     // T={1, 8, 24}, V_local=124160, both single-CTA and multi-CTA split_ws, with:
@@ -1129,6 +1185,7 @@ int main() {
     test_filtered_penalty_logits();
     test_replay_sample();
     test_masked_head_tiles();
+    test_verify_topk_collisions();
     test_head_local_topk_vectorized_and_split();
     test_ple_dequant();
     test_ple_gather_dequant_device();

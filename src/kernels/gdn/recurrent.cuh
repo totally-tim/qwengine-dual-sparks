@@ -222,12 +222,24 @@ struct StagedParams {
     std::int32_t batch_size; // B (1 for single-seq)
 };
 
+// An accepted tree path has at most eight four-bit record indices. Keep these
+// local to a CTA without changing the commit layout consumed by the other folds.
+struct FoldPath {
+    static_assert(kSpecTreeMaxNodes <= 16 && kSpecTreeMaxDepth <= 8);
+    std::uint32_t bits = 0;
+
+    __device__ __forceinline__ int column(int depth) const {
+        return static_cast<int>((bits >> (4 * depth)) & 15u);
+    }
+};
+
 // Fold: conv history of the committed prefix, tail3(source history ‖ record[0:commit]).
-template <int TpSize>
+template <int TpSize, bool Tree = false>
 __device__ __forceinline__ void fold_conv_history(const StagedParams& p, std::int32_t batch_idx,
                                                   std::int32_t layer, std::int32_t tile_block,
                                                   int tid, std::int32_t src_slot,
-                                                  std::int32_t dst_slot, std::int32_t commit) {
+                                                  std::int32_t dst_slot, std::int32_t commit,
+                                                  FoldPath path = {}) {
     using G = TpGeometry<TpSize>;
     if (tile_block >= G::kConvC / 128) { return; }
     const std::int32_t channel = tile_block * 128 + tid;
@@ -237,7 +249,8 @@ __device__ __forceinline__ void fold_conv_history(const StagedParams& p, std::in
         p.conv_state + conv_layer_offset<TpSize>(dst_slot, layer) + channel;
     const __nv_bfloat16* record =
         p.conv_record + record_column(batch_idx, layer, 0) * G::kConvC + channel;
-    const auto tap = [&](std::int32_t token) {
+    const auto tap = [&](std::int32_t step) {
+        const int token = Tree ? path.column(step) : step;
         return record[static_cast<std::int64_t>(token) * G::kConvC];
     };
     __nv_bfloat16 h0;
@@ -632,11 +645,12 @@ __device__ __forceinline__ void staged_fold_fast(const StagedParams& p, std::int
 // (batch, layer, value_head), normalizing keys & computing expf(g) ONCE into smem (8x less
 // redundant key/gate traffic) and double-buffering the 8 tile loads/stores with streaming
 // ld.global.cs.L2::256B + st.global.cs for open-page LPDDR5x bursts and zero L2 thrash.
-template <int TpSize>
+template <int TpSize, bool Tree = false>
 __device__ __forceinline__ void staged_fold_head_fast(const StagedParams& p, std::int32_t batch_idx,
                                                       std::int32_t src_slot, std::int32_t dst_slot,
                                                       std::int32_t valid, std::int32_t layer,
-                                                      std::uint32_t value_head) {
+                                                      std::uint32_t value_head,
+                                                      FoldPath path = {}) {
     using G = TpGeometry<TpSize>;
     static_assert(G::kConvC / 128 == 2 * G::kVHeads, "conv channels per value head mismatch");
     if (src_slot < 0 || dst_slot < 0) return;
@@ -650,9 +664,11 @@ __device__ __forceinline__ void staged_fold_head_fast(const StagedParams& p, std
     const std::int64_t head_offset =
         static_cast<std::int64_t>(value_head) * kStateDim * kStateDim;
 
-    __shared__ __align__(16) float s_key[kMaxWidth][kStateDim];
-    __shared__ float s_alpha[kMaxWidth];
-    __shared__ float s_beta[kMaxWidth];
+    constexpr int kRows = Tree ? kSpecTreeMaxDepth : kMaxWidth;
+    __shared__ __align__(16) float s_key[kRows][kStateDim];
+    __shared__ float s_alpha[kRows];
+    __shared__ float s_beta[kRows];
+    __shared__ __align__(16) __nv_bfloat16 s_value[Tree ? kRows : 1][kStateDim];
 
     const __nv_bfloat16* const key_base =
         p.key_record + record_column(batch_idx, layer, 0) * G::kKeyDim +
@@ -662,8 +678,13 @@ __device__ __forceinline__ void staged_fold_head_fast(const StagedParams& p, std
         static_cast<std::int64_t>(value_head) * kStateDim;
 
     for (std::int32_t token = warp; token < valid; token += kNumWarps) {
+        const int column = Tree ? path.column(token) : token;
+        if constexpr (Tree) {
+            store_vec(&s_value[token][dqk_base],
+                      load_vec<uint2>(value_base + column * G::kValueDim + dqk_base));
+        }
         const RawQkLane key_lane =
-            load_raw_qk_lane(key_base + static_cast<std::int64_t>(token) * G::kKeyDim, dqk_base);
+            load_raw_qk_lane(key_base + static_cast<std::int64_t>(column) * G::kKeyDim, dqk_base);
         const float key_factor = head_l2_scale(lane_sumsq(key_lane.value), lane);
         __align__(16) float key[kQkPerLane];
 #pragma unroll
@@ -671,7 +692,7 @@ __device__ __forceinline__ void staged_fold_head_fast(const StagedParams& p, std
         store_vec(&s_key[token][dqk_base], load_vec<float4>(key));
         if (lane == 0) {
             const uint2 gate =
-                p.gate_record[record_column(batch_idx, layer, token) * G::kVHeads + value_head];
+                p.gate_record[record_column(batch_idx, layer, column) * G::kVHeads + value_head];
             s_alpha[token] = expf(__uint_as_float(gate.x));
             s_beta[token]  = __uint_as_float(gate.y);
         }
@@ -704,7 +725,8 @@ __device__ __forceinline__ void staged_fold_head_fast(const StagedParams& p, std
             const float alpha = s_alpha[token];
             const float beta  = s_beta[token];
             const float v_r   = __bfloat162float(
-                value_base[static_cast<std::int64_t>(token) * G::kValueDim + dv_base + owned_row]);
+                Tree ? s_value[token][dv_base + owned_row]
+                     : value_base[static_cast<std::int64_t>(token) * G::kValueDim + dv_base + owned_row]);
             float partial[kDvPerWarp];
             row_partials(cur_state, key, partial);
             const float projection  = gdn_row_sums(partial, lane);
@@ -728,10 +750,11 @@ __device__ __forceinline__ void staged_fold_head_fast(const StagedParams& p, std
         }
     }
 
-    fold_conv_history<TpSize>(p, batch_idx, layer, static_cast<std::int32_t>(value_head) * 2,
-                              thread, src_slot, dst_slot, valid);
-    fold_conv_history<TpSize>(p, batch_idx, layer, static_cast<std::int32_t>(value_head) * 2 + 1,
-                              thread, src_slot, dst_slot, valid);
+    const int channel_pair = static_cast<int>(value_head) * 2;
+    fold_conv_history<TpSize, Tree>(p, batch_idx, layer, channel_pair, thread, src_slot, dst_slot,
+                                    valid, path);
+    fold_conv_history<TpSize, Tree>(p, batch_idx, layer, channel_pair + 1, thread, src_slot, dst_slot,
+                                    valid, path);
     // Guard persistent-CTA reuse of shared s_key/s_alpha/s_beta across head iterations.
     __syncthreads();
 }
@@ -773,6 +796,34 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
         const std::int32_t dst_slot    = cp.dst_slots ? cp.dst_slots[b] : src_slot;
         const std::int32_t valid       = min(max(cp.commit_counts[b], 0), cp.width);
         staged_fold_head_fast<TpSize>(cp, b, src_slot, dst_slot, valid, layer, value_head);
+    }
+}
+
+template <int TpSize>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
+    gdn_fold_head_tree_kernel(const __grid_constant__ StagedParams p) {
+    using G = TpGeometry<TpSize>;
+    pdl_trigger();
+    pdl_wait();
+    const auto& cm = *pdl_coherent(p.tree_commit);
+    const int slot = cm.active_slot;
+    const int count = min(max(cm.count, 0), kSpecTreeMaxDepth);
+    if (slot < 0 || count == 0) return;
+
+    FoldPath path;
+#pragma unroll
+    for (int i = 0; i < kSpecTreeMaxDepth; ++i) {
+        if (i < count) path.bits |= (static_cast<std::uint32_t>(cm.path[i]) & 15u) << (4 * i);
+    }
+    StagedParams cp = p;
+    cp.key_record   = pdl_coherent(p.key_record);
+    cp.value_record = pdl_coherent(p.value_record);
+    cp.gate_record  = pdl_coherent(p.gate_record);
+    cp.conv_record  = pdl_coherent(p.conv_record);
+    const int first = p.layer * G::kVHeads + static_cast<int>(blockIdx.x);
+    for (int gh = first; gh < p.layer_end * G::kVHeads; gh += static_cast<int>(gridDim.x)) {
+        staged_fold_head_fast<TpSize, true>(cp, 0, slot, slot, count, gh / G::kVHeads,
+                                           gh % G::kVHeads, path);
     }
 }
 

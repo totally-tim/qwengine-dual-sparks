@@ -1057,15 +1057,13 @@ void BatchStepRunner::enqueue_verify_step(int32_t B_bucket, int32_t T_bucket, in
 
     fwd.batched_step(bio, s);
 
-    // Exact Top-20 extraction (multi-CTA split-V when M <= 24) + TP=2 RDMA exchange + verify-accept.
+    // The rank exchange stays fixed-width even when greedy rows use one entry.
     const int32_t v_local = dims::kVocab / rt_.tp_size();
     const int32_t v_off   = rt_.tp_rank() * v_local;
     constexpr int32_t kK  = 20;
-    k::head_local_topk_batched(ws.logits, M, v_local, v_off, kK, row_cfgs_dev_, nullptr,
-                               ws.local_topk, s, in_dev_->drafts, T_bucket,
-                               static_cast<unsigned long long*>(ws.sample_ws),
-                               static_cast<const uint32_t*>(logit_masks_dev_.p),
-                               in_dev_->mask_row_idx, static_cast<int32_t>(local_mask_words_));
+    k::head_verify_topk(ws.logits, M, v_local, v_off, kK, row_cfgs_dev_, ws.local_topk,
+                        ws.sample_ws, ws.sample_ws_bytes, s, nullptr, in_dev_->drafts, T_bucket,
+                        static_cast<const uint32_t*>(logit_masks_dev_.p), in_dev_->mask_row_idx);
     if (rt_.tp_size() > 1) {
         comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), 80u,
                                        reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
@@ -1160,8 +1158,8 @@ void BatchStepRunner::enqueue_tree_step(int32_t M_bucket, bool dflash_en, bool s
     const int32_t v_local = dims::kVocab / rt_.tp_size();
     const int32_t v_off   = rt_.tp_rank() * v_local;
     constexpr int32_t kK  = 20;
-    k::head_local_topk_tree(ws.logits, M_bucket, v_local, v_off, kK, seq_cfgs_dev_,
-                            &tree_in_dev_->tree, ws.local_topk, s);
+    k::head_verify_topk(ws.logits, M_bucket, v_local, v_off, kK, seq_cfgs_dev_, ws.local_topk,
+                        ws.sample_ws, ws.sample_ws_bytes, s, &tree_in_dev_->tree);
     if (rt_.tp_size() > 1) {
         comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), 80u,
                                        reinterpret_cast<const comm::TopKPair*>(ws.local_topk),

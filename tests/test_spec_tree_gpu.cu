@@ -361,8 +361,10 @@ void test_gdn_tree_gpu() {
     DeviceBuffer conv1_d(std::size_t(c_ch) * sizeof(__nv_bfloat16));
     DeviceBuffer core1_d(std::size_t(v_dim) * sizeof(__nv_bfloat16));
 
-    std::vector<float> ref_rec_after_15;
-    std::vector<__nv_bfloat16> ref_conv_after_15;
+    k::SpecTreeCommit commit{};
+    commit.active_slot = kSlot;
+    commit.pos0        = 100;
+    DeviceBuffer commit_d(sizeof(commit));
 
     for (int u = 0; u < kM; ++u) {
         h2d(k::gdn_recurrent_state(pool, 0, kLayer), init_rec_h);
@@ -401,32 +403,27 @@ void test_gdn_tree_gpu() {
                         __bfloat16_as_ushort(core1_h[i]),
                     "gdn_recurrent_record_tree bit mismatch at node " + std::to_string(u));
         }
-        if (u == 15) {
-            ref_rec_after_15  = d2h<float>(k::gdn_recurrent_state(pool, 0, kLayer), rec_elems);
-            ref_conv_after_15 = d2h<__nv_bfloat16>(k::gdn_conv_state(pool, 0, kLayer), conv_elems);
-        }
-    }
 
-    // Verify gdn_fold_tree on path root->1->3->7->15 (layer 0 only).
-    k::SpecTreeCommit commit{};
-    commit.active_slot = kSlot;
-    commit.pos0        = 100;
-    commit.count       = 5;
-    for (int d = 0; d < 5; ++d) commit.path[d] = tree.ancestors[15][d];
-    DeviceBuffer commit_d(sizeof(commit));
-    CUDA_CHECK(cudaMemcpy(commit_d.p, &commit, sizeof(commit), cudaMemcpyHostToDevice));
-    k::gdn_fold_tree(pool, rec, static_cast<const k::SpecTreeCommit*>(commit_d.p), kM, nullptr,
-                     /*ctas=*/0, /*layer_begin=*/0, /*layer_end=*/1);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    auto got_rec  = d2h<float>(k::gdn_recurrent_state(pool, kSlot, kLayer), rec_elems);
-    auto got_conv = d2h<__nv_bfloat16>(k::gdn_conv_state(pool, kSlot, kLayer), conv_elems);
-    for (std::size_t i = 0; i < rec_elems; ++i) {
-        require(std::abs(got_rec[i] - ref_rec_after_15[i]) <= 1e-6f,
-                "gdn_fold_tree recurrent state mismatch");
-    }
-    for (std::size_t i = 0; i < conv_elems; ++i) {
-        require(__bfloat16_as_ushort(got_conv[i]) == __bfloat16_as_ushort(ref_conv_after_15[i]),
-                "gdn_fold_tree conv state bit mismatch");
+        const auto ref_rec  = d2h<float>(k::gdn_recurrent_state(pool, 0, kLayer), rec_elems);
+        const auto ref_conv = d2h<__nv_bfloat16>(k::gdn_conv_state(pool, 0, kLayer), conv_elems);
+        commit.count = len;
+        for (int d = 0; d < len; ++d) commit.path[d] = tree.ancestors[u][d];
+        CUDA_CHECK(cudaMemcpy(commit_d.p, &commit, sizeof(commit), cudaMemcpyHostToDevice));
+        for (const int ctas : {0, 12}) {
+            h2d(k::gdn_recurrent_state(pool, kSlot, kLayer), init_rec_h);
+            h2d(k::gdn_conv_state(pool, kSlot, kLayer), init_conv_h);
+            k::gdn_fold_tree(pool, rec, static_cast<const k::SpecTreeCommit*>(commit_d.p), kM,
+                             nullptr, ctas, kLayer, kLayer + 1);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got_rec = d2h<float>(k::gdn_recurrent_state(pool, kSlot, kLayer), rec_elems);
+            const auto got_conv =
+                d2h<__nv_bfloat16>(k::gdn_conv_state(pool, kSlot, kLayer), conv_elems);
+            require(std::memcmp(got_rec.data(), ref_rec.data(), rec_elems * sizeof(float)) == 0,
+                    "gdn_fold_tree recurrent state bit mismatch at node " + std::to_string(u));
+            const auto conv_bytes = conv_elems * sizeof(__nv_bfloat16);
+            require(std::memcmp(got_conv.data(), ref_conv.data(), conv_bytes) == 0,
+                    "gdn_fold_tree conv state bit mismatch at node " + std::to_string(u));
+        }
     }
     std::cout << "[PASS] test_gdn_tree_gpu (TP=2, 3 SMEM checkpoints, 100% bit-exact across 16 nodes + fold)\n";
 }

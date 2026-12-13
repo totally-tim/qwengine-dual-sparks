@@ -344,6 +344,180 @@ __global__ __launch_bounds__(32) void head_sample_from_merged_topk_kernel(
     if (sampled_probs != nullptr) sampled_probs[t] = prob[picked_j];
 }
 
+#ifdef QWENGINE_GB10_VERIFY_TOPK
+using VerifyKey = unsigned long long;
+constexpr int kVerifyVocab = dims::kVocab / 2;
+static_assert(kLocalTopKWarps == 8 && kVerifyVocab % 32 == 0);
+
+// Compare opposite entries of two descending lists, then sort the bitonic survivors.
+__device__ __forceinline__ VerifyKey merge_descending(VerifyKey a, VerifyKey b, int lane) {
+    b = __shfl_xor_sync(0xffffffffu, b, 31);
+    a = a > b ? a : b;
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        VerifyKey other = __shfl_xor_sync(0xffffffffu, a, d);
+        if ((a < other) != ((lane & d) != 0)) a = other;
+    }
+    return a;
+}
+
+__device__ __forceinline__ VerifyKey reduce_verify_warps(VerifyKey x, VerifyKey* shared) {
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    shared[tid] = x;
+    __syncthreads();
+#pragma unroll
+    for (int step = kLocalTopKWarps / 2; step; step >>= 1) {
+        if (w < step) {
+            x = merge_descending(x, shared[tid + step * 32], lane);
+            shared[tid] = x;
+        }
+        __syncthreads();
+    }
+    return x;
+}
+
+struct VerifyRow {
+    const float* p;
+    const SamplingConfig* cfg;
+    const SpecTreeDesc* tree;
+    const int* drafts;
+    const std::uint32_t* mask;
+    int row, col, off;
+    bool penalties;
+    __device__ __forceinline__ VerifyKey load(int v) const {
+        if (mask && !(mask[v >> 5] & (1u << (v & 31)))) return 0ull;
+        const int id = off + v;
+        if (cfg->target_filter.size && !target_token_allowed(cfg->target_filter, id)) return 0ull;
+        float x = p[v];
+        if (::isnan(x))
+            x = -CUDART_INF_F;
+        else if (penalties) {
+            std::uint32_t c = cfg->token_counts ? std::uint32_t(cfg->token_counts[id]) : 0u;
+            for (int j = 0; j < col; ++j)
+                c += (tree ? tree->tokens[tree->ancestors[row][j + 1]] : drafts[row - col + j]) == id;
+            x = apply_token_penalties(x, *cfg, static_cast<int>(c));
+        }
+        return sampling_sort_key(x, id);
+    }
+};
+
+__global__ __launch_bounds__(kLocalTopKThreads) void verify_split_kernel(
+    const float* logits, const SamplingConfig* cfgs, const SpecTreeDesc* tree, const int* drafts,
+    int width, const std::uint32_t* masks, const int* mask_rows, int off, VerifyKey* partial) {
+    pdl_trigger();
+    pdl_wait();
+    const int tid = threadIdx.x, lane = tid & 31, t = blockIdx.y, split = blockIdx.x;
+    const int len = ((kVerifyVocab + int(gridDim.x) - 1) / int(gridDim.x) + 31) & ~31;
+    const int begin = split * len, end = min(kVerifyVocab, begin + len);
+    cfgs = pdl_coherent(cfgs);
+    tree = pdl_coherent(tree);
+    const auto* c = cfgs + (tree ? 0 : t);
+    const int mi = masks ? (mask_rows ? pdl_coherent(mask_rows)[t] : t) : -1;
+    int col = drafts ? t % width : 0;
+    if (tree) {
+        const int depth = t < tree->num_nodes ? tree->depth[t] : 0;
+        col = depth > 0 && depth < kSpecTreeMaxDepth ? depth : 0;
+    }
+    VerifyRow reader{pdl_coherent(logits) + t * kVerifyVocab,
+                     c,
+                     tree,
+                     pdl_coherent(drafts),
+                     mi >= 0 ? pdl_coherent(masks) + mi * (kVerifyVocab / 32) : nullptr,
+                     t,
+                     col,
+                     off,
+                     c->uses_token_counts()};
+    VerifyKey* dst = partial + (t * gridDim.x + split) * kSamplerCandidateCap;
+    __shared__ VerifyKey buf[kLocalTopKThreads], extra[kSamplerCandidateCap], threshold;
+    __shared__ int n;
+    VerifyKey first = 0, second = 0, third = 0;
+    if (!(c->temperature > 0.f)) {
+#pragma unroll 4
+        for (int v = begin + tid; v < end; v += kLocalTopKThreads) {
+            VerifyKey a = reader.load(v);
+            first = a > first ? a : first;
+        }
+        first = sampling_block_max_key(first, buf);
+        if (tid < kSamplerCandidateCap) dst[tid] = tid == 0 ? first : 0;
+        return;
+    }
+#pragma unroll 4
+    for (int v = begin + tid; v < end; v += kLocalTopKThreads) {
+        VerifyKey x = reader.load(v);
+        VerifyKey a = x > first ? first : x;
+        first = x > first ? x : first;
+        VerifyKey b = a > second ? second : a;
+        second = a > second ? a : second;
+        third = b > third ? b : third;
+    }
+    // First select the best key in each thread's stripe. The Kth such key is a
+    // lower bound on the Kth key across the entire split, including exact ties.
+    VerifyKey base = reduce_verify_warps(sampling_warp_sort32_desc(first, lane), buf);
+    if (tid == kSamplerCandidateCap - 1) threshold = base;
+    if (tid == 0) n = 0;
+    __syncthreads();
+    // At most 19 runner-ups can beat the twentieth distinct stripe winner.
+    if (second > threshold) extra[atomicAdd(&n, 1)] = second;
+    // This vote also publishes all the runner-up writes to the first warp.
+    const bool overflow = __syncthreads_or(third > threshold);
+    if (tid < 32 && n) {
+        VerifyKey cand = lane < n ? extra[lane] : 0;
+        base = merge_descending(base, sampling_warp_sort32_desc(cand, lane), lane);
+    }
+    if (overflow) {
+        // Only stripes with a third contender above threshold may have more.
+        VerifyKey rem = 0;
+        if (__any_sync(0xffffffffu, third > threshold)) {
+            for (int k = begin; k < end; k += kLocalTopKThreads) {
+                int v = k + tid;
+                VerifyKey x = (third > threshold && v < end) ? reader.load(v) : 0ull;
+                x = (x > threshold && x < second) ? x : 0ull;
+                if (__any_sync(0xffffffffu, x != 0))
+                    rem = merge_descending(rem, sampling_warp_sort32_desc(x, lane), lane);
+            }
+        }
+        rem = reduce_verify_warps(rem, buf);
+        if (tid < 32) base = merge_descending(base, rem, lane);
+    }
+    if (tid < kSamplerCandidateCap) dst[tid] = base;
+}
+
+__global__ __launch_bounds__(kLocalTopKThreads) void verify_merge_kernel(
+    const VerifyKey* partial, int splits, LocalTopKEntry* out, const SamplingConfig* cfgs, bool tree) {
+    pdl_trigger();
+    pdl_wait();
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = blockIdx.x;
+    partial = pdl_coherent(partial) + t * splits * kSamplerCandidateCap;
+    if (!(pdl_coherent(cfgs)[tree ? 0 : t].temperature > 0.f)) {
+        if (warp == 0) {
+            VerifyKey winner = lane < splits ? partial[lane * kSamplerCandidateCap] : 0ull;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) {
+                VerifyKey other = __shfl_xor_sync(0xffffffffu, winner, d);
+                winner = winner > other ? winner : other;
+            }
+            if (lane < kSamplerCandidateCap)
+                out[t * kSamplerCandidateCap + lane] =
+                    (lane == 0 && winner)
+                        ? LocalTopKEntry{sampling_key_float(winner), sampling_key_index(winner)}
+                        : LocalTopKEntry{-CUDART_INF_F, INT_MAX};
+        }
+        return;
+    }
+    VerifyKey x = 0;
+    for (int i = warp; i < splits; i += kLocalTopKWarps) {
+        VerifyKey y = lane < kSamplerCandidateCap ? partial[i * kSamplerCandidateCap + lane] : 0;
+        x = i == warp ? y : merge_descending(x, y, lane);
+    }
+    __shared__ VerifyKey buf[kLocalTopKThreads];
+    x = reduce_verify_warps(x, buf);
+    if (tid < kSamplerCandidateCap)
+        out[t * kSamplerCandidateCap + tid] =
+            x ? LocalTopKEntry{sampling_key_float(x), sampling_key_index(x)}
+              : LocalTopKEntry{-CUDART_INF_F, INT_MAX};
+}
+#endif
+
 void validate_topk_args(const float* logits, std::int32_t T, std::int32_t V_local,
                         std::int32_t vocab_offset, std::int32_t K, const LocalTopKEntry* out_topk,
                         const char* what) {
@@ -372,6 +546,39 @@ void validate_merge_args(const LocalTopKEntry* local_topk, const LocalTopKEntry*
 }
 
 } // namespace
+
+void head_verify_topk(const float* logits, std::int32_t rows, std::int32_t local_vocab,
+                      std::int32_t offset, std::int32_t k, const SamplingConfig* cfgs,
+                      LocalTopKEntry* out, void* workspace, std::size_t workspace_bytes,
+                      cudaStream_t stream, const SpecTreeDesc* tree, const std::int32_t* drafts,
+                      std::int32_t width, const std::uint32_t* masks, const std::int32_t* mask_rows) {
+    validate_topk_args(logits, rows, local_vocab, offset, k, out, "head_verify_topk");
+    if (rows == 0) return;
+    if (!cfgs || width <= 0 || rows % width != 0)
+        throw std::invalid_argument("head_verify_topk: invalid configuration or width");
+    auto* partial = static_cast<unsigned long long*>(workspace);
+#ifdef QWENGINE_GB10_VERIFY_TOPK
+    constexpr int splits = 32;
+    const auto needed = std::size_t(rows) * splits * kSamplerCandidateCap * sizeof(VerifyKey);
+    if (rows <= 32 && local_vocab == kVerifyVocab && k == kSamplerCandidateCap && partial &&
+        workspace_bytes >= needed) {
+        CUDA_CHECK(pdl_launch(verify_split_kernel, dim3(splits, rows), dim3(kLocalTopKThreads), 0,
+                              stream, logits, cfgs, tree, drafts, width, masks, mask_rows, offset,
+                              partial));
+        CUDA_CHECK(pdl_launch(verify_merge_kernel, dim3(rows), dim3(kLocalTopKThreads), 0, stream,
+                              static_cast<const VerifyKey*>(partial), splits, out, cfgs,
+                              tree != nullptr));
+        return;
+    }
+#endif
+    if (tree) {
+        head_local_topk_tree(logits, rows, local_vocab, offset, k, cfgs, tree, out, stream);
+    } else {
+        if (workspace_bytes < 64 * kSamplerCandidateCap * sizeof(*partial)) partial = nullptr;
+        head_local_topk_batched(logits, rows, local_vocab, offset, k, cfgs, nullptr, out, stream,
+                                drafts, width, partial, masks, mask_rows, div_up(local_vocab, 32));
+    }
+}
 
 void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
                      std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,

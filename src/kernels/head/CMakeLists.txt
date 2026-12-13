@@ -9,3 +9,7 @@ add_library(qwengine_kernels_head STATIC
 qwengine_cuda_target(qwengine_kernels_head)
 qwengine_internal_includes(qwengine_kernels_head)
 target_link_libraries(qwengine_kernels_head PUBLIC qwengine_core)
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "121a")
+  set_source_files_properties(tp2_topk_sample.cu PROPERTIES
+    COMPILE_DEFINITIONS QWENGINE_GB10_VERIFY_TOPK=1)
+endif()
