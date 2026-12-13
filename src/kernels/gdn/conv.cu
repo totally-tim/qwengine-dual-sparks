@@ -310,6 +310,17 @@ void gdn_conv_record_tree(const __nv_bfloat16* qkvz, const float* conv_w, const 
                               records.conv, conv_out, M));
     } else {
         using G = gdn::TpGeometry<2>;
+#ifdef QWENGINE_GB10
+        constexpr int kRows = gdn::kShortTreeWidth;
+        if (M <= kRows) {
+            CUDA_CHECK(pdl_launch(gdn::conv_record_tree_rows_kernel<kRows>,
+                                  dim3(G::kConvC / gdn::kConvChannelTile),
+                                  dim3(kRows * gdn::kConvChannelTile), 0, stream,
+                                  qkvz, conv_w, static_cast<const __nv_bfloat16*>(pool.conv),
+                                  layer, tree_dev, records.conv, conv_out, M));
+            return;
+        }
+#endif
         CUDA_CHECK(pdl_launch(gdn::conv_record_tree_kernel<2>, dim3(G::kConvC / kDecodeThreads),
                               dim3(kDecodeThreads), 0, stream, qkvz, conv_w,
                               static_cast<const __nv_bfloat16*>(pool.conv), layer, tree_dev,

@@ -510,4 +510,55 @@ __global__ void conv_record_tree_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// One warp per token. The CTA shares tap weights and stages 32 channels of
+// the three history rows and up to eight nodes before the ancestor gather.
+template <int Tokens>
+__global__ void conv_record_tree_rows_kernel(const __nv_bfloat16* __restrict__ x,
+                                      const float* __restrict__ weight,
+                                      const __nv_bfloat16* __restrict__ conv_states,
+                                      std::int32_t layer, const SpecTreeDesc* __restrict__ tree,
+                                      __nv_bfloat16* __restrict__ conv_record,
+                                      __nv_bfloat16* __restrict__ out, std::int32_t M) {
+    using G = TpGeometry<2>;
+    static_assert(kConvChannelTile == 32 && Tokens >= 3 && G::kConvC % kConvChannelTile == 0);
+    __shared__ __nv_bfloat16 taps[Tokens + 3][kConvChannelTile];
+    __shared__ float4 weights[kConvChannelTile];
+
+    pdl_trigger();
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int u    = static_cast<int>(threadIdx.x) >> 5;
+    const int c    = static_cast<int>(blockIdx.x) * kConvChannelTile + lane;
+    const int slot = pdl_load_settled(&tree->active_slot);
+    if (slot < 0) {
+        pdl_wait();
+        return;
+    }
+    if (u == 0) weights[lane] = conv_weight(weight, c);
+    if (u < 3) {
+        const auto* init = conv_states + conv_history_offset<2>(slot, layer);
+        taps[u][lane]    = ld_bf16_cg(init + u * G::kConvC + c);
+    }
+
+    pdl_wait();
+    tree         = pdl_coherent(tree);
+    const int n  = min(tree->num_nodes, M);
+    const int d  = u < n ? tree->depth[u] : 0;
+    const int t0 = d < 3 ? d     : 3 + tree->ancestors[u][d - 3];
+    const int t1 = d < 2 ? d + 1 : 3 + tree->ancestors[u][d - 2];
+    const int t2 = d < 1 ? d + 2 : 3 + tree->ancestors[u][d - 1];
+    const int i  = u * G::kConvC + c;
+    __nv_bfloat16 xu = __ushort_as_bfloat16(0);
+    if (u < n) {
+        xu = pdl_coherent(x)[u * G::kQkvzLd + c];
+        taps[u + 3][lane] = xu;
+        conv_record[static_cast<std::int64_t>(layer) * gdn_dims::kMaxRecordWidth * G::kConvC + i] = xu;
+    }
+    __syncthreads();
+    if (u >= M) return;
+    const float4 w = weights[lane];
+    out[i] = u < n ? __float2bfloat16_rn(conv4_silu(w, taps[t0][lane], taps[t1][lane],
+                                                    taps[t2][lane], xu))
+                   : __ushort_as_bfloat16(0);
+}
+
 } // namespace qwengine::kernels::gdn

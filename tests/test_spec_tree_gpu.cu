@@ -336,15 +336,18 @@ void test_gdn_tree_gpu() {
     h2d(g_d.p, g_h);
     h2d(beta_d.p, beta_h);
 
-    k::gdn_conv_record_tree(static_cast<const __nv_bfloat16*>(qkvz_d.p),
-                            static_cast<const float*>(conv_w_d.p), pool, kLayer,
-                            static_cast<const k::SpecTreeDesc*>(tree_d.p), rec, kM,
-                            static_cast<__nv_bfloat16*>(conv_out_tree_d.p), nullptr);
-    k::gdn_recurrent_record_tree(static_cast<const __nv_bfloat16*>(conv_out_tree_d.p),
-                                 static_cast<const float*>(g_d.p),
-                                 static_cast<const float*>(beta_d.p), pool, kLayer,
-                                 static_cast<const k::SpecTreeDesc*>(tree_d.p), rec, kM,
-                                 static_cast<__nv_bfloat16*>(core_tree_d.p), nullptr);
+    auto record = [&](int width) {
+        k::gdn_conv_record_tree(static_cast<const __nv_bfloat16*>(qkvz_d.p),
+                                static_cast<const float*>(conv_w_d.p), pool, kLayer,
+                                static_cast<const k::SpecTreeDesc*>(tree_d.p), rec, width,
+                                static_cast<__nv_bfloat16*>(conv_out_tree_d.p), nullptr);
+        k::gdn_recurrent_record_tree(static_cast<const __nv_bfloat16*>(conv_out_tree_d.p),
+                                     static_cast<const float*>(g_d.p),
+                                     static_cast<const float*>(beta_d.p), pool, kLayer,
+                                     static_cast<const k::SpecTreeDesc*>(tree_d.p), rec, width,
+                                     static_cast<__nv_bfloat16*>(core_tree_d.p), nullptr);
+    };
+    record(kM);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     auto conv_tree_h = d2h<__nv_bfloat16>(conv_out_tree_d.p, std::size_t(kM) * c_ch);
@@ -425,6 +428,68 @@ void test_gdn_tree_gpu() {
                     "gdn_fold_tree conv state bit mismatch at node " + std::to_string(u));
         }
     }
+
+    h2d(k::gdn_recurrent_state(pool, kSlot, kLayer), init_rec_h);
+    h2d(k::gdn_conv_state(pool, kSlot, kLayer), init_conv_h);
+    // A prefix keeps the same ancestor paths even when it needs a different DFS
+    // order. Compare all widths to the sequentially checked full tree, including
+    // one inactive row and the bytes outside the launched width.
+    struct Plane {
+        void* data;
+        std::size_t row;
+        bool pad;
+        std::vector<std::uint8_t> reference;
+    };
+    std::array<Plane, 6> planes{{
+        {conv_out_tree_d.p, std::size_t(c_ch) * sizeof(__nv_bfloat16), true, {}},
+        {core_tree_d.p, std::size_t(v_dim) * sizeof(__nv_bfloat16), true, {}},
+        {rec.conv, std::size_t(c_ch) * sizeof(__nv_bfloat16), false, {}},
+        {rec.key, std::size_t(k::gdn_dims::key_dim(kTp)) * sizeof(__nv_bfloat16), false, {}},
+        {rec.value, std::size_t(v_dim) * sizeof(__nv_bfloat16), false, {}},
+        {rec.gate, std::size_t(v_heads) * 2 * sizeof(float), false, {}},
+    }};
+    for (auto& plane : planes)
+        plane.reference = d2h<std::uint8_t>(plane.data, kM * plane.row);
+    for (int width = 1; width <= kM; ++width) {
+        for (int live = std::max(1, width - 1); live <= width; ++live) {
+            auto prefix      = tree;
+            prefix.num_nodes = live;
+            for (auto& count : prefix.num_children) count = 0;
+            for (int u = 1; u < live; ++u) {
+                const int parent = prefix.parent[u];
+                prefix.children[parent][prefix.num_children[parent]++] = u;
+            }
+            k::spec_tree_finalize(prefix);
+            // Exercise every checkpoint slot, including slot 2 on short trees.
+            if (live < width) {
+                auto reverse_slot = [](std::int8_t& slot) {
+                    if (slot >= 0) slot = static_cast<std::int8_t>(k::kSpecTreeMaxCheckpoints - 1 - slot);
+                };
+                for (int step = 0; step < live; ++step) {
+                    reverse_slot(prefix.dfs_load_slot[step]);
+                    reverse_slot(prefix.dfs_save_slot[step]);
+                }
+            }
+            CUDA_CHECK(cudaMemcpy(tree_d.p, &prefix, sizeof(prefix), cudaMemcpyHostToDevice));
+            for (const auto& plane : planes)
+                CUDA_CHECK(cudaMemset(plane.data, 0xff, plane.reference.size()));
+            record(width);
+            for (const auto& plane : planes) {
+                const auto got = d2h<std::uint8_t>(plane.data, plane.reference.size());
+                const auto used = live * plane.row;
+                const auto wrote = plane.pad ? width * plane.row : used;
+                require(std::memcmp(got.data(), plane.reference.data(), used) == 0,
+                        "GDN tree prefix changed an active row");
+                require(std::all_of(got.begin() + used, got.begin() + wrote,
+                                    [](std::uint8_t v) { return v == 0; }),
+                        "GDN tree failed to zero an inactive row");
+                require(std::all_of(got.begin() + wrote, got.end(),
+                                    [](std::uint8_t v) { return v == 0xff; }),
+                        "GDN tree overwrote a tail row");
+            }
+        }
+    }
+
     std::cout << "[PASS] test_gdn_tree_gpu (TP=2, 3 SMEM checkpoints, 100% bit-exact across 16 nodes + fold)\n";
 }
 

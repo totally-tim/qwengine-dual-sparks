@@ -20,6 +20,7 @@ namespace qwengine::kernels::gdn {
 
 inline constexpr std::int32_t kStateDim  = 128;
 inline constexpr std::int32_t kChunkSize = 64;
+inline constexpr std::int32_t kShortTreeWidth = 8;
 
 // qwengine full (tp_size = 1) geometry (Qwen4-35B-A3B): 16 Q/K heads, 32 value heads, head dim
 // 128; value head h reads Q/K head h / 2.

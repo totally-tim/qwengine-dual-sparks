@@ -1088,6 +1088,132 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 3)
     staged_record_tree_fast<TpSize>(p, tile);
 }
 
+// At most eight nodes. One warp normalizes each Q/K head once for the four
+// warps sharing it. Keep checkpoint zero in registers and the rest in shared
+// memory. DFS restores only values saved by the very same lane.
+template <int Width>
+__global__ void __launch_bounds__(kWarpSize * kNumWarps, 3)
+    gdn_short_tree_kernel(const __grid_constant__ StagedParams p) {
+    using G = TpGeometry<2>;
+    static_assert(kDvPerWarp == 4 && kQkPerLane == 4 && kBlockDv <= kWarpSize);
+    const int lane       = static_cast<int>(threadIdx.x);
+    const int warp       = static_cast<int>(threadIdx.y);
+    const int value_head = static_cast<int>(blockIdx.x);
+    const int state_tile = static_cast<int>(blockIdx.z);
+    const int qk_head    = value_head / G::kGroup;
+    const int tile_dv    = state_tile * kBlockDv;
+    const int dv_base    = tile_dv + warp * kDvPerWarp;
+    const int d          = lane * kQkPerLane;
+
+    struct alignas(4) Step {
+        std::int8_t token, load, save;
+    };
+    __shared__ Step dfs[Width];
+    __shared__ __align__(16) float queries[Width][kStateDim];
+    __shared__ __align__(16) float keys[Width][kStateDim];
+    __shared__ __nv_bfloat16 values[Width][kBlockDv];
+    __shared__ float2 gates[Width];
+    __shared__ float4 ckpt[kSpecTreeMaxCheckpoints - 1][kBlockDv][kWarpSize];
+    float4 first[kDvPerWarp] = {};
+
+    pdl_trigger();
+    const int slot = pdl_load_settled(&p.tree->active_slot);
+    if (slot < 0) {
+        pdl_wait();
+        return;
+    }
+    const float* state_read = p.recurrent + state_layer_offset<2>(slot, p.layer) +
+                              value_head * kStateDim * kStateDim;
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    load_state_tile_cg(state, state_read, dv_base, d);
+    pdl_wait();
+    const auto* tree = pdl_coherent(p.tree);
+    const int n      = min(max(tree->num_nodes, 1), p.width);
+    if (warp == 0 && lane < n) {
+        dfs[lane] = {tree->dfs_order[lane], tree->dfs_load_slot[lane], tree->dfs_save_slot[lane]};
+    }
+    for (int token = warp; token < n; token += kNumWarps) {
+        const int offset = token * p.qkv_ld + qk_head * kStateDim;
+        const RawQkLane q = load_raw_qk_lane(pdl_coherent(p.q) + offset, d);
+        const RawQkLane k = load_raw_qk_lane(pdl_coherent(p.k) + offset, d);
+        const auto record = record_column(0, p.layer, token);
+        if (lane < kBlockDv) {
+            const int v = value_head * kStateDim + tile_dv + lane;
+            const auto x = pdl_coherent(p.v)[token * p.qkv_ld + v];
+            values[token][lane] = x;
+            p.value_record[record * G::kValueDim + v] = x;
+        }
+        if (lane == 0) {
+            const int h      = token * G::kVHeads + value_head;
+            const float g    = pdl_coherent(p.g)[h];
+            const float beta = pdl_coherent(p.beta)[h];
+            gates[token] = make_float2(expf(g), beta);
+            if (state_tile == 0) {
+                p.gate_record[record * G::kVHeads + value_head] =
+                    make_uint2(__float_as_uint(g), __float_as_uint(beta));
+            }
+        }
+        if (state_tile == 0 && value_head % G::kGroup == 0) {
+            store_vec(p.key_record + record * G::kKeyDim + qk_head * kStateDim + d, k.bits);
+        }
+        const float qs = head_l2_scale(lane_sumsq(q.value), lane);
+        const float ks = head_l2_scale(lane_sumsq(k.value), lane);
+        store_vec(queries[token] + d, make_float4(q.value[0] * qs, q.value[1] * qs,
+                                                  q.value[2] * qs, q.value[3] * qs));
+        store_vec(keys[token] + d, make_float4(k.value[0] * ks, k.value[1] * ks,
+                                               k.value[2] * ks, k.value[3] * ks));
+    }
+    __syncthreads();
+
+    const int owned = lane >> 3;
+    const int out   = value_head * kStateDim + dv_base + owned;
+#pragma unroll 1
+    for (int step = 0; step < n; ++step) {
+        const auto [token, load, save] = dfs[step];
+        __align__(16) float key[kQkPerLane], query[kQkPerLane];
+        store_vec(key, load_vec<float4>(keys[token] + d));
+        store_vec(query, load_vec<float4>(queries[token] + d));
+        const auto gate = gates[token];
+        const float v   = __bfloat162float(values[token][warp * kDvPerWarp + owned]);
+        if (load >= 0) {
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                const int row = warp * kDvPerWarp + r;
+                if (load == 0) store_vec(state[r], first[r]);
+                else store_vec(state[r], ckpt[load - 1][row][lane]);
+            }
+        }
+        float partial[kDvPerWarp];
+        row_partials(state, key, partial);
+        const float delta = gdn_delta(gate.y, v, gate.x, gdn_row_sums(partial, lane));
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+            const float dx = __shfl_sync(kFullWarpMask, delta, r * 8);
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) {
+                state[r][c] = gdn_update(gate.x, state[r][c], dx, key[c]);
+            }
+        }
+        if (save >= 0) {
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                const int row = warp * kDvPerWarp + r;
+                const auto x = load_vec<float4>(state[r]);
+                if (save == 0) first[r] = x;
+                else ckpt[save - 1][row][lane] = x;
+            }
+        }
+        row_partials(state, query, partial);
+        const float y = gdn_row_sums(partial, lane);
+        if ((lane & 7) == 0) p.out[token * G::kValueDim + out] = __float2bfloat16_rn(y * kOutputScale);
+    }
+    if ((lane & 7) == 0) {
+        for (int token = n; token < p.width; ++token) {
+            p.out[token * G::kValueDim + out] = __ushort_as_bfloat16(0);
+        }
+    }
+}
+
 template <int TpSize>
 __device__ __forceinline__ void fold_conv_history_tree(const StagedParams& p, std::int32_t layer,
                                                        std::int32_t tile_block, int tid,

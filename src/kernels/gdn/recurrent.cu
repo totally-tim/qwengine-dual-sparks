@@ -444,6 +444,13 @@ void gdn_recurrent_record_tree(const __nv_bfloat16* conv_out, const float* g, co
     if (pool.tp_size == 1) {
         CUDA_CHECK(pdl_launch(gdn::gdn_staged_record_tree_kernel<1>, grid, kBlock, 0, stream, p));
     } else {
+#ifdef QWENGINE_GB10
+        if (M <= gdn::kShortTreeWidth) {
+            CUDA_CHECK(pdl_launch(gdn::gdn_short_tree_kernel<gdn::kShortTreeWidth>, grid, kBlock,
+                                  0, stream, p));
+            return;
+        }
+#endif
         CUDA_CHECK(pdl_launch(gdn::gdn_staged_record_tree_kernel<2>, grid, kBlock, 0, stream, p));
     }
 }
