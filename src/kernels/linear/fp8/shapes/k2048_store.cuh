@@ -36,6 +36,15 @@ void launch_a16_tile(const Fp8Call& call) {
             return launch_fp8_simt<Geometry, kKind, 8, C8>(call);
         }
     }
+    // A long lookup must use the same accumulator order as an eight-row pass.
+    if constexpr (N == 6144 || N == 4608 || N == 8192 || N == 2048) {
+        if (call.gemv_order) {
+            using C16 = Fp8SimtSchedule<2, 2, 16, 16, 1, Fp8SimtActivationAccess::TokenPacked,
+                                        Fp8CodeCache::Streaming, 1,
+                                        Fp8SimtBlockOrder::RowsContiguous, 2, 2>;
+            return launch_fp8_simt<Geometry, kKind, 16, C16>(call);
+        }
+    }
     return launch_fp8_ksplit<Geometry, kKind, 16, Tile16>(call);
 }
 

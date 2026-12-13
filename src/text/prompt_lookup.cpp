@@ -2,6 +2,7 @@
 #include "text/prompt_lookup.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <utility>
 
@@ -22,95 +23,82 @@ constexpr std::size_t kMatchFloor = 8;
 constexpr std::size_t kMatchLimit = 128;
 constexpr double kMatchWeight     = 1.0;
 
-std::uint64_t window_hash(const TokenId* tokens, std::uint32_t length) {
-    std::uint64_t hash = 0x9e3779b97f4a7c15ULL ^ length;
-    for (std::uint32_t i = 0; i < length; ++i) {
-        hash ^= static_cast<std::uint32_t>(tokens[i]);
-        hash *= 0xff51afd7ed558ccdULL;
-        hash ^= hash >> 32;
-    }
-    return hash;
+// Mix each pair once for the 8-, 4- and 2-token windows. The caller
+// checks candidate tokens for equality before accepting a match.
+std::array<std::uint32_t, 3> suffix_hashes(const TokenId* end) {
+    auto pair = [](const TokenId* p) {
+        const auto key = (std::uint64_t(std::uint32_t(p[-2])) << 32) | std::uint32_t(p[-1]);
+        return static_cast<std::uint32_t>((key * 0x9e3779b97f4a7c15ULL) >> 32);
+    };
+    const auto h2 = pair(end);
+    const auto h4 = h2 ^ std::rotl(pair(end - 2), 13);
+    const auto h8 = h4 ^ std::rotl(pair(end - 4), 19) ^ std::rotl(pair(end - 6), 7);
+    return {h8, h4, h2};
+}
+
+std::array<std::uint32_t, 3> short_hashes(std::span<const TokenId> context) {
+    TokenId pad[8]{};
+    std::copy(context.begin(), context.end(), pad + 8 - context.size());
+    return suffix_hashes(pad + 8);
 }
 
 } // namespace
 
-void PromptLookup::WindowTable::insert(std::uint64_t key, std::uint32_t end) {
-    if ((size + 1) * 2 > keys.size()) {
-        std::vector<std::uint64_t> old_keys = std::move(keys);
-        std::vector<std::uint32_t> old_ends = std::move(ends);
-        const std::size_t capacity          = std::max<std::size_t>(4096, old_keys.size() * 2);
-        keys.assign(capacity, 0);
-        ends.assign(capacity, 0);
-        size = 0;
-        for (std::size_t slot = 0; slot < old_keys.size(); ++slot) {
-            if (old_ends[slot] != 0) { insert(old_keys[slot], old_ends[slot] - 1); }
-        }
-    }
-    const std::size_t mask = keys.size() - 1;
-    for (std::size_t slot = key & mask;; slot = (slot + 1) & mask) {
-        if (ends[slot] == 0) {
-            keys[slot] = key;
-            ends[slot] = end + 1;
-            ++size;
-            return;
-        }
-        if (keys[slot] == key) {
-            ends[slot] = end + 1;
-            return;
-        }
-    }
-}
-
-std::uint32_t PromptLookup::WindowTable::find(std::uint64_t key) const noexcept {
-    if (keys.empty()) { return 0; }
-    const std::size_t mask = keys.size() - 1;
-    for (std::size_t slot = key & mask;; slot = (slot + 1) & mask) {
-        if (ends[slot] == 0) { return 0; }
-        if (keys[slot] == key) { return ends[slot]; }
-    }
-}
-
-void PromptLookup::WindowTable::clear() noexcept {
-    std::fill(keys.begin(), keys.end(), 0);
-    std::fill(ends.begin(), ends.end(), 0);
-    size = 0;
-}
-
 void PromptLookup::index_until(std::span<const TokenId> context, std::size_t end) {
-    for (std::size_t position = indexed_; position < end; ++position) {
-        for (std::size_t window = 0; window < kWindows.size(); ++window) {
-            const std::uint32_t length = kWindows[window];
-            if (position + 1 < length) { continue; }
-            tables_[window].insert(window_hash(context.data() + position + 1 - length, length),
-                                   static_cast<std::uint32_t>(position));
+    constexpr std::size_t kMaxBuckets = 65536;
+    if (heads_.empty() || (heads_.size() < kMaxBuckets && end > heads_.size() * 8)) {
+        const auto buckets = std::clamp(std::bit_ceil(end) / 4, std::size_t{64}, kMaxBuckets);
+        heads_.assign(buckets, {});
+        previous_.clear();
+    }
+    if (end > previous_.capacity()) {
+        previous_.reserve(end + std::max<std::size_t>(128, end / 8));
+    }
+    for (std::size_t i = previous_.size(); i < end; ++i) {
+        const auto n = static_cast<std::uint32_t>(i + 1);
+        Links links{};
+        auto insert = [&](std::size_t w, std::uint32_t hash) {
+            links[w] = std::exchange(heads_[hash & (heads_.size() - 1)][w], n);
+        };
+        if (n >= kWindows.front()) {
+            const auto hashes = suffix_hashes(context.data() + n);
+            for (std::size_t w = 0; w < hashes.size(); ++w) insert(w, hashes[w]);
+        } else {
+            const auto hashes = short_hashes(context.first(n));
+            for (std::size_t w = 0; w < hashes.size(); ++w) {
+                if (n >= kWindows[w]) insert(w, hashes[w]);
+            }
         }
+        previous_.push_back(links);
     }
-    if (end > indexed_) {
-        indexed_      = end;
-        indexed_last_ = context[end - 1];
-    }
+    indexed_last_ = context[end - 1];
 }
 
 std::uint32_t PromptLookup::propose(std::span<const TokenId> context, std::span<TokenId> out) {
     proposal_.clear();
     proposal_window_         = -1;
     const std::size_t length = context.size();
-    if (indexed_ > length || (indexed_ != 0 && context[indexed_ - 1] != indexed_last_)) {
-        for (WindowTable& table : tables_) { table.clear(); }
+    const auto indexed       = previous_.size();
+    if (indexed >= length || (indexed && context[indexed - 1] != indexed_last_)) {
+        heads_.clear();
+        previous_.clear();
         estimates_ = {};
-        indexed_   = 0;
     }
-    // Windows ending before the anchor, so a match is an earlier occurrence of the suffix.
-    if (length < 2 || out.empty()) { return 0; }
+    // Never index the anchor itself, even when the caller rewinds one token.
+    if (length <= kWindows.back() || out.empty()) { return 0; }
     index_until(context, length - 1);
+    const auto hashes = length >= kWindows.front() ? suffix_hashes(context.data() + length)
+                                                    : short_hashes(context);
     for (std::size_t window = 0; window < kWindows.size(); ++window) {
         const std::uint32_t size = kWindows[window];
         if (length < size + 1) { continue; }
         const TokenId* suffix    = context.data() + length - size;
-        const std::uint32_t end1 = tables_[window].find(window_hash(suffix, size));
-        if (end1 == 0) { continue; }
+        auto end1 = heads_[hashes[window] & (heads_.size() - 1)][window];
+        while (end1 && !std::equal(suffix, suffix + size, context.data() + end1 - size)) {
+            end1 = previous_[end1 - 1][window];
+        }
+        if (!end1) { continue; }
         const std::size_t end = end1 - 1;
-        if (!std::equal(suffix, suffix + size, context.data() + end + 1 - size)) { continue; }
         std::size_t match = size;
         while (match < kMatchLimit && match <= end &&
                context[end - match] == context[length - 1 - match]) {

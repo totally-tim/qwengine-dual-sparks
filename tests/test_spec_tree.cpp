@@ -546,6 +546,32 @@ void test_step_plan_lookup_roundtrip() {
     require(back == plan, "StepPlan PromptLookup round-trip mismatch");
     require(back.decode_entries[0].lookup_drafts.size() == 7, "lookup_drafts size");
     require(back.decode_entries[0].lookup_confident, "lookup_confident");
+    for (int p = 512; p < 516; ++p) {
+        const int width = (p % 4 == 0 || p % 4 == 3) ? 16 : 14;
+        require(model::wide_lookup_width(p, p + width, width) == width, "exact lookup fit");
+        require(model::wide_lookup_width(p, p + width, width - 1) == 0, "lookup budget");
+        require(model::wide_lookup_width(p, p + width - 1, width) == 0, "lookup capacity");
+        auto& step = plan.decode_entries[0];
+        step.pos = p;
+        step.spec_width = width;
+        step.lookup_drafts.resize(width - 1);
+        for (int i = 0; i < width - 1; ++i) step.lookup_drafts[i] = 100 + i;
+        require(cache::StepPlan::deserialize(plan.serialize()) == plan, "lost lookup suffix");
+
+        // All rows write the ring before the verifier tells us where to resume.
+        std::array<int, dims::kIndexerRawRing> ring{};
+        for (int i = p - dims::kIndexerRawRing; i < p + width; ++i) {
+            ring[i % dims::kIndexerRawRing] = i;
+        }
+        for (int n = 1; n <= width; ++n) {
+            const int next = p + n;
+            for (int i = next - next % dims::kIndexerBlock; i < next; ++i) {
+                require(ring[i % dims::kIndexerRawRing] == i, "rollback lost a partial QSA key");
+            }
+        }
+    }
+    require(model::wide_lookup_width(56, 128, 16) == 0, "lookup crossed an unallocated page");
+    require(model::wide_lookup_width(60, 128, 16) == 16, "lookup already spans two pages");
     std::cout << "[PASS] test_step_plan_lookup_roundtrip\n";
 }
 

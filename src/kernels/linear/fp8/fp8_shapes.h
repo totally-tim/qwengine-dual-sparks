@@ -21,6 +21,7 @@ struct Fp8Call {
     Fp8A8Workspace a8;
     cudaStream_t stream;
     bool skip_quantize = false;
+    bool gemv_order    = false;
 };
 
 using Fp8LaunchFn = void (*)(const Fp8Call&);

@@ -1305,9 +1305,9 @@ void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
     if (total_T > 65535) {
         throw std::invalid_argument("ple_mix_batched: B * T_per_seq must be <= 65535");
     }
-    if (!commit_state && T_per_seq > dims::kMaxStepTokens) {
-        throw std::invalid_argument(
-            "ple_mix_batched: record-only mode needs T_per_seq <= kMaxStepTokens");
+    if (!commit_state && T_per_seq > dims::kMaxStepTokens &&
+        !(B == 1 && (T_per_seq == 14 || T_per_seq == 16))) {
+        throw std::invalid_argument("ple_mix_batched: unsupported record-only width");
     }
     if (workspace_bytes < ple_mix_workspace_bytes(total_T)) {
         throw std::invalid_argument("ple_mix_batched: workspace too small");

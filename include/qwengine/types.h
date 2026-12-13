@@ -67,7 +67,8 @@ enum class SpeculativeBackend : std::uint8_t {
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::Auto;
-    // Upper bounds per source: MTP 1..3 drafts, prompt lookup 1..7 drafts. Zero = source maximum.
+    // Explicit caps are 1..3 MTP drafts and 1..7 lookup drafts. Zero selects the source
+    // maximum, up to 15 for a full single-sequence TP2 lookup chain.
     std::uint32_t max_mtp_drafts    = 0;
     std::uint32_t max_lookup_drafts = 0;
 };

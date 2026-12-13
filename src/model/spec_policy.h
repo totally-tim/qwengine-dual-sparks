@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cache/kv_allocator.h"
+#include "core/model_dims.h"
 #include "kernels/common/spec_tree.h"
 
 #include <algorithm>
@@ -18,6 +20,26 @@ inline bool full_lookup_chain(kernels::SpecTreeMode mode, int max_nodes,
                               bool confident, int count) noexcept {
     return mode == kernels::SpecTreeMode::Auto && max_nodes == kernels::kSpecTreeMaxDepth &&
            confident && count == kernels::kSpecTreeMaxDepth - 1;
+}
+
+// Only B=1 TP2 point-mass lookup may exceed the ordinary eight-row limit.
+inline constexpr int kMaxLinearLookupTokens = 16;
+
+// Only consider this after the scheduler authorizes eight rows. Its KV allocation
+// and page-aligned checkpoints also cover a longer pass ending on that same page.
+inline int wide_lookup_width(std::int64_t pos, int capacity, std::uint32_t budget) noexcept {
+    static_assert(dims::kIndexerBlock == 4 && dims::kIndexerRawRing == 16 &&
+                  kMaxLinearLookupTokens == 16 && dims::kMaxStepTokens == 8);
+    if (pos < 0 || pos > capacity) return 0;
+    // At least the anchor commits. Only phases 1 and 2 can still need keys
+    // preceding it on rollback, at most two of them (see qsa.h).
+    const int phase = static_cast<int>(pos % dims::kIndexerBlock);
+    const int width = (phase == 0 || phase == 3) ? kMaxLinearLookupTokens : 14;
+    if (budget < static_cast<unsigned>(width) || pos + width > capacity ||
+        (pos + width - 1) / cache::kPageSize != (pos + dims::kMaxStepTokens - 1) / cache::kPageSize) {
+        return 0;
+    }
+    return width;
 }
 
 // A further TP2 row costs about 0.9 ms at 200 tokens/s. Price it against

@@ -955,7 +955,7 @@ int main(int argc, char** argv) {
     std::cout << "[test_qsa_prefill]\n";
     // Indexer correctness tests (dense, sparse, permuted block_table, ties, all-zero, >81920 blocks)
     test_mixed_indexer_prefix();
-    for (int width : {1, 3, 4, 8, 16}) test_batched_indexer(width);
+    for (int width : {1, 3, 4, 8, 14, 16}) test_batched_indexer(width);
     test_indexer_case("dense_512", 64, 512, 32, false, false, false, 1);
     test_indexer_case("sparse_8k_id", 256, 32768, 544, false, false, false, 2);
     test_indexer_case("sparse_8k_bt", 256, 32768, 544, true, false, false, 3);

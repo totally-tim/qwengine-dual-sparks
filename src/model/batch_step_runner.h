@@ -10,6 +10,7 @@
 #include "kernels/dflash/dflash.h"
 #include "kernels/head/head.h"
 #include "model/runtime.h"
+#include "model/spec_policy.h"
 #include "model/step_kernels.h"
 
 #include <array>
@@ -35,7 +36,7 @@ struct BatchDecodeEntry {
     bool override_keep_dflash_dists = false;
     std::array<int32_t, kernels::kDflashDraftSlots> override_drafts{};
     std::array<const uint32_t*, kStepMaxTokens> column_masks{};  // per-col local vocab shard bitmasks
-    int32_t spec_width  = 1;        // requested verify width (1..8)
+    int32_t spec_width  = 1;        // 1..8, or a full B=1 wide_lookup
     bool enable_dflash  = false;    // draft next block with DFlash2
     kernels::SamplingConfig sampling{};  // per-seq sampling params (token_counts managed per-slot)
     uint32_t seq_step   = 0;        // optional monotonic RNG counter (0 => runtime.next_seq())
@@ -47,11 +48,14 @@ struct BatchDecodeEntry {
     float lookup_prob                                 = 0.0f;
     float lookup_log_prob                             = 0.0f;
     bool lookup_confident                             = false;
+    // Full proposal in the rank-0 StepPlan, valid until step() returns. The
+    // ordinary seven-token prefix still goes through the compact slot plan.
+    std::span<const int32_t> wide_lookup{};
 };
 
 struct BatchDecodeOutput {
     int32_t active_slot                           = -1;
-    int32_t accepted_tokens[kStepMaxTokens]       = {};
+    int32_t accepted_tokens[kMaxLinearLookupTokens] = {};
     int32_t accepted_count                        = 0;  // 1..spec_width (drafts + 1 bonus/corr)
     int32_t drafts_accepted                       = 0;  // accepted_count - 1
     int32_t drafts_verified                       = 0;  // actual drafts verified on this step
@@ -145,6 +149,14 @@ public:
     [[nodiscard]] bool step_pipeline_enabled() const noexcept { return step_pipeline_enabled_; }
     [[nodiscard]] bool spec_tree_enabled() const noexcept {
         return spec_tree_mode_ != kernels::SpecTreeMode::Off;
+    }
+    [[nodiscard]] bool supports_wide_lookup() const {
+        return rt_.has_dflash() && rt_.options().kv == kernels::QsaKvFormat::K8V8 &&
+               rt_.forward().supports_wide_lookup(kMaxLinearLookupTokens) &&
+               spec_tree_mode_ == kernels::SpecTreeMode::Auto && !spec_tree_force_linear_ &&
+               spec_tree_max_m_ == kStepMaxTokens &&
+               (spec_rule_b1_.tau <= 0.0 ||
+                (spec_rule_b1_.tau <= 0.20 && spec_rule_b1_.kmax == kernels::kDflashDraftSlots));
     }
     void set_tp2_debug_hash(bool enabled) noexcept { tp2_debug_hash_ = enabled; }
     [[nodiscard]] std::span<const int32_t> peek_slot_drafts(int32_t active_slot);

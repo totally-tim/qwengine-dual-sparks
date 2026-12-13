@@ -149,6 +149,23 @@ ResolvedStepLoop resolve_step_loop(const LoopWeights* lw, int32_t depth_override
 
 }  // namespace
 
+bool Forward::supports_wide_lookup(int32_t width) const {
+#ifdef QWENGINE_GB10_WIDE_LOOKUP
+    if (ctx_.tp_size != 2 || ctx_.dense_bf16 || ctx_.fp8_path != k::Fp8LinearPath::Auto ||
+        moe_decode_max_m() < width) {
+        return false;
+    }
+    // A lower A8 threshold bypasses the ordered SIMT projections.
+    for (const int32_t n : {2048, 4608, 6144, 8192}) {
+        if (k::linear_fp8_a8_min_tokens(n, dims::kHidden) <= width) return false;
+    }
+    return true;
+#else
+    (void)width;
+    return false;
+#endif
+}
+
 Forward::Forward(const ForwardContext& ctx) : Forward() {
     ctx_ = ctx;
     if (!ctx_.weights || !ctx_.state || !ctx_.ws || !ctx_.cublas) {
@@ -377,14 +394,15 @@ void Forward::tp2_prefill_attn_proj_and_ar(std::uint32_t slot, const __nv_bfloat
 }
 
 void Forward::dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
-                    const k::LinearEpilogueParams& ep, cudaStream_t s) {
+                    const k::LinearEpilogueParams& ep, cudaStream_t s, bool gemv_order) {
     Workspace& ws = *ctx_.ws;
     if (ctx_.dense_bf16) {
         k::linear_bf16(x, T, {w.bf16, w.n, w.k}, ep, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
     } else {
         const k::Fp8LinearPath path =
             !k::linear_fp8_has_a8(w.n, w.k) ? k::Fp8LinearPath::Auto : ctx_.fp8_path;
-        k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, path);
+        k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, path,
+                      gemv_order && ctx_.tp_size == 2);
     }
 }
 
@@ -1087,13 +1105,13 @@ void Forward::batched_ple(const BatchStepIo& bio, cudaStream_t s) {
     const Pass pass        = bio.is_verify ? Pass::Verify : Pass::Decode;
     const cudaStream_t aux = fork_aux(pass, M, s);
     if (aux) {
-        dense(ws.E, M, w.value, k::linear_store_bf16(ws.V), aux);
+        dense(ws.E, M, w.value, k::linear_store_bf16(ws.V), aux, bio.wide_lookup());
     }
-    dense(ws.E, M, w.key, k::linear_store_bf16(ws.K), s);
+    dense(ws.E, M, w.key, k::linear_store_bf16(ws.K), s, bio.wide_lookup());
     if (aux) {
         join_aux(s);
     } else {
-        dense(ws.E, M, w.value, k::linear_store_bf16(ws.V), s);
+        dense(ws.E, M, w.value, k::linear_store_bf16(ws.V), s, bio.wide_lookup());
     }
     const k::PleMixWeights mw{w.norm_key.data, w.norm_query.data, w.norm_conv.data, w.conv.data};
     k::ple_mix_batched(ws.X, ws.K, ws.V, mw, ctx_.state->ple_conv_state_pool(), ws.c_record,
@@ -1117,7 +1135,7 @@ void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
         dense(ws.mix, M, w.ab, k::linear_store_f32(ws.ab), aux);
         k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, M, aux, tp);
     }
-    dense(ws.mix, M, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
+    dense(ws.mix, M, w.qkvz, k::linear_store_bf16(ws.qkvz), s, bio.wide_lookup());
     if (!aux) dense(ws.mix, M, w.ab, k::linear_store_f32(ws.ab), s);
     if (bio.is_verify) {
         k::gdn_conv_record_batched(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, bio.B,
@@ -1143,7 +1161,7 @@ void Forward::batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
         const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/false, M);
         const auto h             = ctx_.comm->device_handle();
         auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
-        dense(ws.normed, M, w.out, k::linear_store_bf16(tx_ptr), s);
+        dense(ws.normed, M, w.out, k::linear_store_bf16(tx_ptr), s, bio.wide_lookup());
         if (M > k::kGrNormDownMaxTokens && next_mlp_gr != nullptr) {
             const comm::GrNormNextParams np{next_mlp_gr->hc_norm.data, next_mlp_gr->inject.data,
                                             ws.Xn, ws.inj};
@@ -1206,7 +1224,7 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
                                    bio.rope_deltas);
         select(aux);
     }
-    dense(ws.mix, M, w.qkv, k::linear_store_bf16(ws.qkv), s);
+    dense(ws.mix, M, w.qkv, k::linear_store_bf16(ws.qkv), s, bio.wide_lookup());
     if (!aux) dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append_batched(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data,
                                           bio.positions, bio.block_tables, bio.max_pages_per_seq,
@@ -1229,7 +1247,7 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
         const std::uint32_t slot = tp2_ar_slot(l, /*is_mlp=*/false, M);
         const auto h             = ctx_.comm->device_handle();
         auto* tx_ptr             = h.tx_buf_as<__nv_bfloat16>(slot);
-        dense(ws.attn, M, w.o, k::linear_store_bf16(tx_ptr), s);
+        dense(ws.attn, M, w.o, k::linear_store_bf16(tx_ptr), s, bio.wide_lookup());
         if (M > k::kGrNormDownMaxTokens && next_mlp_gr != nullptr) {
             const comm::GrNormNextParams np{next_mlp_gr->hc_norm.data, next_mlp_gr->inject.data,
                                             ws.Xn, ws.inj};

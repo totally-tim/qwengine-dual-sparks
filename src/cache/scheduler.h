@@ -122,7 +122,7 @@ struct StepPlan {
         bool has_override_drafts = false;
         bool override_keep_dflash_dists = false;
         std::vector<TokenId> override_drafts;
-        // Optional Rank-0 PromptLookup suffix proposal for lossless dual-source verify trees.
+        // Optional rank-0 PromptLookup proposal, shared by linear and tree verification.
         std::vector<TokenId> lookup_drafts;
         float lookup_log_prob = 0.0f;
         bool lookup_confident = false;
@@ -239,6 +239,17 @@ public:
 
     // Retire a complete verified terminal batch without advancing KV/GDN or saving a checkpoint.
     void finish_host_terminal(std::span<const DecodeStepResult> results);
+
+    // Request history through the current anchor. Borrow only until the
+    // in-flight decode finishes. A restored KV checkpoint excludes the anchor.
+    [[nodiscard]] std::span<const TokenId> decode_context(const StepPlan::DecodeEntry& entry) const {
+        const auto& tokens = running_.at(entry.request_id).all_tokens;
+        if (tokens.empty() || tokens.size() != std::size_t(entry.pos) + 1 ||
+            tokens.back() != entry.last_token) {
+            return {};
+        }
+        return tokens;
+    }
 
     // Drains recently completed/cancelled request summaries.
     [[nodiscard]] std::vector<CompletedRequestInfo> take_completed();

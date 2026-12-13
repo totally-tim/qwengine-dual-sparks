@@ -1539,10 +1539,11 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
             supp_slots[static_cast<std::size_t>(n_supp_slots++)] = slot;
         }
 
+        const bool wide = T_bucket > kStepMaxTokens;
+        const int32_t* drafts = wide ? e.wide_lookup.data() : sp.drafts;
         const int32_t avail_drafts =
-            (T_bucket > 1 && e.forced_token < 0)
-                ? std::min<int32_t>(sp.avail_drafts, T_bucket - 1)
-                : 0;
+            wide ? T_bucket - 1 : (T_bucket > 1 && e.forced_token < 0)
+                ? std::min<int32_t>(sp.avail_drafts, T_bucket - 1) : 0;
         const int32_t forced_cnt =
             (T_bucket > 1 && e.forced_token < 0 && e.has_override_drafts)
                 ? std::clamp(e.forced_count, 0, avail_drafts)
@@ -1556,7 +1557,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         in_host_->positions[b * T_bucket + 0] = e.position;
         in_host_->drafts[b * T_bucket + 0]    = 0;
         for (int32_t j = 1; j < T_bucket; ++j) {
-            const int32_t tok = (j <= avail_drafts) ? sp.drafts[j - 1] : e.anchor;
+            const int32_t tok = (j <= avail_drafts) ? drafts[j - 1] : e.anchor;
             in_host_->tokens[b * T_bucket + j]       = tok;
             in_host_->drafts[b * T_bucket + (j - 1)] = tok;
             in_host_->positions[b * T_bucket + j]    = e.position + j;
@@ -1567,7 +1568,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         for (int32_t col = 0; col < T_bucket; ++col) {
             // The verifier skips forced prefixes and never reads past the bonus row.
             const bool scored = e.forced_token < 0 && col >= forced_cnt && col <= avail_drafts;
-            const auto* cmask = scored ? e.column_masks[std::size_t(col)] : nullptr;
+            const auto* cmask = scored && !wide ? e.column_masks[std::size_t(col)] : nullptr;
             unrestricted |= scored && !cmask;
             if (cmask != nullptr) {
                 std::memcpy(mask_stage_u32 + std::size_t(num_masked_rows) * local_mask_words_,
@@ -1677,6 +1678,10 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         const bool was_cached = graphs_.count(key) != 0;
         sg_ptr                = &get_or_capture_graph(key, s);
         if (!was_cached) CUDA_CHECK(cudaStreamSynchronize(s));
+        if (!was_cached && T_bucket > kStepMaxTokens) {
+            spdlog::info("[wide-lookup] rank={} captured T={} split_index={}",
+                         rt_.tp_rank(), T_bucket, split_index);
+        }
     }
 
     const auto t_launch = std::chrono::steady_clock::now();
@@ -1807,7 +1812,8 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
                                     !e.has_override_drafts && (in_host_->draft_counts[b] > 0) &&
                                     (in_host_->draft_kind[b] == 0);
         out.seconds               = secs;
-        if (out.accepted_count < 1 || out.accepted_count > T_bucket) {
+        if (out.accepted_count < 1 || out.accepted_count > T_bucket ||
+            out.drafts_accepted != out.accepted_count - 1 || out.drafts_accepted > out.drafts_verified) {
             throw std::runtime_error("BatchStepRunner::step: invalid accepted_count");
         }
         std::memcpy(out.accepted_tokens, out_host_->licensed + b * T_bucket,
@@ -1849,10 +1855,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         }
 
         // Keep host PLE history mirrored for non-VRAM PLE fallback.
-        int32_t committed_in[kStepMaxTokens];
-        for (int32_t i = 0; i < out.accepted_count; ++i) {
-            committed_in[i] = in_host_->tokens[b * T_bucket + i];
-        }
+        const auto* committed_in = in_host_->tokens + b * T_bucket;
         slot_ple_history_[std::size_t(slot)] = slot_ple_history_[std::size_t(slot)].advanced(
             committed_in, out.accepted_count, eos_token_);
     }
@@ -2085,6 +2088,29 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
         }
     }
 
+    // A wide plan reuses the ordinary seven deterministic slots. Only rank 0's
+    // StepPlan carries the suffix. Never index a DFlash distribution beyond slot 6.
+    static_assert(kMaxLinearLookupTokens <= k::gdn_dims::kMaxRecordWidth);
+    static_assert(kMaxLinearLookupTokens <= kMaxBatchTokens);
+    const auto valid_wide_prefix = [&](const SyncedSlotPlan& sp) {
+        return sp.use_lookup == 1 && sp.lookup_confident == 1 && sp.draft_kind == 0 &&
+               sp.avail_drafts == k::kDflashDraftSlots &&
+               std::equal(sp.drafts, sp.drafts + k::kDflashDraftSlots, entries[0]->wide_lookup.begin());
+    };
+    if (entries.size() == 1 && entries[0]->spec_width > kStepMaxTokens) {
+        const auto& e = *entries[0];
+        if (!linear_lookup || !supports_wide_lookup() || B_bucket != 1 ||
+            primary_T != kStepMaxTokens || e.sampling.replay_seed || e.rope_delta != 0 ||
+            e.spec_width != wide_lookup_width(e.position, max_ctx, e.spec_width) ||
+            e.wide_lookup.size() != static_cast<std::size_t>(e.spec_width - 1) ||
+            !std::all_of(e.wide_lookup.begin(), e.wide_lookup.end(),
+                         [](int32_t tok) { return tok >= 0 && tok < dims::kVocab; }) ||
+            !valid_wide_prefix(slot_plans.front())) {
+            throw std::invalid_argument("BatchStepRunner: invalid wide lookup plan");
+        }
+        primary_T = e.spec_width;
+    }
+
     // TP=2 lockstep: Rank 0 is authoritative for tree dispatch, verify width T, lookup/DFlash
     // source selection, draft tokens, and soft verification distributions so both ranks launch
     // identical collectives and accept identical token prefixes.
@@ -2136,6 +2162,10 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
             Tp2GroupHeader hdr{};
             comm->recv_control(&hdr, sizeof(hdr));
             const bool r0_tree = (hdr.use_tree != 0u);
+            if ((primary_T > kStepMaxTokens || hdr.primary_T > kStepMaxTokens) &&
+                (r0_tree || hdr.primary_T != primary_T || hdr.soft_dists != 0u)) {
+                throw std::runtime_error("BatchStepRunner: inconsistent TP=2 wide lookup header");
+            }
             if (r0_tree != can_tree) {
                 spdlog::warn("[tp2-lockstep] tree dispatch mismatch B={}: r0={} vs r1={}; adopting r0",
                              B_actual, r0_tree, can_tree);
@@ -2146,7 +2176,7 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
                 }
                 can_tree = true;
             } else {
-                if (hdr.primary_T < 1 || hdr.primary_T > kStepMaxTokens ||
+                if (hdr.primary_T < 1 ||
                     hdr.count != static_cast<std::uint32_t>(B_actual)) {
                     throw std::runtime_error(
                         "BatchStepRunner: TP=2 lockstep header invalid (T=" +
@@ -2165,7 +2195,8 @@ void BatchStepRunner::step_uniform_group(const std::vector<const BatchDecodeEntr
                     if (slot < 0 || slot >= max_running_ || sp.use_lookup > 1u ||
                         sp.lookup_confident > 1u || sp.draft_kind > 1u ||
                         sp.avail_drafts > static_cast<uint8_t>(k::kDflashDraftSlots) ||
-                        static_cast<int32_t>(sp.avail_drafts) >= hdr.primary_T) {
+                        static_cast<int32_t>(sp.avail_drafts) >= hdr.primary_T ||
+                        (hdr.primary_T > kStepMaxTokens && !valid_wide_prefix(sp))) {
                         throw std::runtime_error(
                             "BatchStepRunner: TP=2 lockstep per-row plan out of bounds");
                     }
@@ -2293,6 +2324,10 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     std::vector<LoopGroup> groups;
     groups.reserve(4);
     for (std::size_t i = 0; i < entries.size(); ++i) {
+        const bool wide = entries[i].spec_width > kStepMaxTokens;
+        if ((wide && entries.size() != 1) || wide != !entries[i].wide_lookup.empty()) {
+            throw std::invalid_argument("BatchStepRunner: mismatched wide lookup geometry");
+        }
         const ResolvedLoopParameters lp = resolve_entry_loop(rt_, entries[i].loop);
         const std::uint64_t key         = lp.cache_key();
         LoopGroup* target               = nullptr;

@@ -150,6 +150,49 @@ void test_replay_sample() {
     }
 }
 
+void test_ordered_lookup_projections() {
+    using BF = __nv_bfloat16;
+    constexpr int k = dims::kHidden;
+    for (const int n : {2048, 4608, 6144, 8192}) {
+        std::mt19937 rng(1945540 + n);
+        std::vector<std::uint8_t> codes(n * k);
+        std::vector<BF> scales(n), inputs(16 * k);
+        for (auto& code : codes) {
+            const auto v = rng();
+            code = static_cast<std::uint8_t>((v % 127) | ((v >> 8) & 128));
+        }
+        for (auto& x : inputs) x = __float2bfloat16((int(rng() % 8193) - 4096) / 32768.f);
+        for (auto& s : scales) s = __float2bfloat16((128 + int(rng() % 128)) / 512.f);
+        DeviceBuffer w(codes.size()), sc(n * sizeof(BF)), x(inputs.size() * sizeof(BF));
+        w.copy_from_host(codes.data(), w.bytes);
+        sc.copy_from_host(scales.data(), sc.bytes);
+        x.copy_from_host(inputs.data(), x.bytes);
+        const Fp8RowWeight weight{static_cast<const std::uint8_t*>(w.p),
+                                  static_cast<const BF*>(sc.p), n, k};
+        DeviceBuffer ws(std::max<std::size_t>(256, linear_fp8_workspace_bytes(n, k, 16)));
+        DeviceBuffer y(16 * n * sizeof(BF));
+        auto project = [&](int start, int count, bool ordered) {
+            linear_fp8(static_cast<const BF*>(x.p) + start * k, count, weight,
+                       linear_store_bf16(static_cast<BF*>(y.p) + start * n), ws.p, ws.bytes,
+                       nullptr, Fp8LinearPath::A16, ordered);
+        };
+        for (int width : {14, 16}) {
+            std::vector<BF> expected(width * n), got(width * n);
+            const auto bytes = expected.size() * sizeof(BF);
+            y.fill(0xff);
+            project(0, 8, false);
+            project(8, width - 8, false);
+            y.copy_to_host(expected.data(), bytes);
+            y.fill(0x55);
+            project(0, width, true);
+            y.copy_to_host(got.data(), bytes);
+            require(std::memcmp(expected.data(), got.data(), bytes) == 0,
+                    "wide lookup changed the BF16 projection");
+            for (BF v : got) require(std::isfinite(__bfloat162float(v)), "invalid projection");
+        }
+    }
+}
+
 void test_masked_head_tiles() {
     constexpr int n = dims::kVocab / 2, k = dims::kHidden, max_rows = 64;
     using BF = __nv_bfloat16;
@@ -979,6 +1022,56 @@ void test_gdn_record_and_fold_head_batched() {
         require(r_ref == r_b && c_ref == c_b, "fold during verification changed committed state");
     }
 
+    // Every B=1 lookup commit length, including partial rejection beyond the narrow window.
+    // The 24 existing input rows cover a 16-row step. Carry the committed state to the next case.
+    {
+        static_assert(kB * kT >= 16);
+        const auto* x = static_cast<const __nv_bfloat16*>(d_qkvz.p);
+        const auto* w = static_cast<const float*>(d_conv_w.p);
+        const auto* g = static_cast<const float*>(d_g.p);
+        const auto* beta = static_cast<const float*>(d_beta.p);
+        auto* conv = static_cast<__nv_bfloat16*>(d_conv_out.p);
+        auto* core = static_cast<__nv_bfloat16*>(d_core_rec.p);
+        DeviceBuffer eager_core(16 * v_dim * sizeof(__nv_bfloat16));
+        std::vector<uint16_t> ref(16 * v_dim);
+        auto state = [&](GdnStatePool pool) {
+            const auto rbytes = rec_elems * sizeof(float);
+            const auto cbytes = conv_elems * sizeof(__nv_bfloat16);
+            std::vector<std::uint8_t> bits(rbytes + cbytes);
+            CUDA_CHECK(cudaMemcpy(bits.data(), gdn_recurrent_state(pool, h_slots[0], kLayer),
+                                  rbytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(bits.data() + rbytes, gdn_conv_state(pool, h_slots[0], kLayer),
+                                  cbytes, cudaMemcpyDeviceToHost));
+            return bits;
+        };
+        for (int32_t width : {14, 16}) {
+            for (int32_t n = 1; n <= width; ++n) {
+                d_commits.copy_from_host(&n, sizeof(n));
+                gdn_conv_record_batched(x, w, pool_a, kLayer, 1, width, slots, recs, conv, nullptr);
+                gdn_recurrent_record_batched(conv, g, beta, pool_a, kLayer, 1, width,
+                                             slots, recs, core, nullptr);
+                gdn_fold_batched(pool_a, recs, 1, width, slots, counts, nullptr, 12, kLayer,
+                                 kLayer + 1);
+                for (int32_t t = 0; t < n; ++t) {
+                    gdn_conv_decode_batched(x + t * qkvz_ld, w, pool_ref, kLayer, 1, slots,
+                                            conv, nullptr);
+                    gdn_recurrent_decode_batched(
+                        conv, g + t * v_heads, beta + t * v_heads, pool_ref, kLayer, 1, slots,
+                        static_cast<__nv_bfloat16*>(eager_core.p) + t * v_dim, nullptr);
+                    // Each call models a separate decode step. The next step preloads
+                    // state before it waits for its own convolution to finish.
+                    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+                }
+                const auto bytes = n * v_dim * sizeof(__nv_bfloat16);
+                eager_core.copy_to_host(ref.data(), bytes);
+                d_core_rec.copy_to_host(h_core_rec_bits.data(), bytes);
+                require(std::memcmp(ref.data(), h_core_rec_bits.data(), bytes) == 0,
+                        "lookup GDN output changed before rejection");
+                require(state(pool_a) == state(pool_ref), "lookup GDN rollback mismatch");
+            }
+        }
+    }
+
     // Full 30-layer persistent-CTA (ctas=12, 40 iterations/CTA) stress test at B=1, T=8, valid=7:
     // exceeds L2 capacity so warp latency skew would immediately trigger any smem WAR race.
     {
@@ -1091,8 +1184,9 @@ void test_qsa_attention_batched() {
 
     // Every supported decode width. T=5, 6 and 7 leave unused scratch
     // rows between groups because a sequence always stays on one launch.
-    for (int32_t T = 1; T <= dims::kMaxStepTokens; ++T) {
-        const int32_t kB = T == 1 ? kMaxBatch : 8;
+    for (int32_t T : {1, 2, 3, 4, 5, 6, 7, 8, 14, 16}) {
+        const bool wide = T > dims::kMaxStepTokens;
+        const int32_t kB = wide ? 1 : (T == 1 ? kMaxBatch : 8);
         const int32_t M = kB * T;
         std::vector<__nv_bfloat16> h_q(std::size_t(M) * kHeads * kD);
         std::vector<__nv_bfloat16> h_qkv(std::size_t(M) * kQkvLd);
@@ -1103,19 +1197,19 @@ void test_qsa_attention_batched() {
         std::vector<int32_t> h_counts(M, 0);
         std::vector<int32_t> h_sel(std::size_t(M) * 512, 0);
         for (int32_t b = 0; b < kB; ++b) {
-            if (b == kB - 1) continue;  // last slot padded (-1)
-            const bool sparse = (b >= 3);
-            const int32_t p0  = sparse ? (2500 + b * 20) : (90 + b * 30);
+            if (!wide && b == kB - 1) continue;  // last slot padded (-1)
+            const bool sparse = wide || (b >= 3);
+            const int32_t p0 = sparse ? (2500 + b * 20 + (T == 14)) : (90 + b * 30);
             for (int32_t t = 0; t < T; ++t) {
                 const int32_t row = b * T + t;
                 h_pos[row]        = p0 + t;
                 if (sparse) {
-                    const int32_t nblk = T == 1 ? 512 : 128;
+                    const int32_t nblk = (wide || T == 1) ? 512 : 128;
                     h_counts[row]      = nblk;
                     // Sorted unique blocks with partial overlap across t=0..T-1.
                     for (int32_t j = 0; j < nblk; ++j) {
                         h_sel[std::size_t(row) * 512 + j] =
-                            T == 1 ? j : j * 3 + (t & 1) * (j == 10 ? 1 : 0);
+                            (wide || T == 1) ? j : j * 3 + (t & 1) * (j == 10 ? 1 : 0);
                     }
                 }
             }
@@ -1143,15 +1237,16 @@ void test_qsa_attention_batched() {
                               static_cast<const int32_t*>(d_bt.p), kMaxPages, kB, T, d_ws.p,
                               d_ws.bytes, static_cast<__nv_bfloat16*>(d_out_batched.p), nullptr);
 
-        // Single-sequence oracle via qsa_attention (uses splits > 1 single-query kernel).
-        for (int32_t b = 0; b < kB; ++b) {
-            const int32_t row0 = b * T;
+        // Independently verify each wide row against single-query attention.
+        const int32_t stride = wide ? 1 : T;
+        for (int32_t row0 = 0; row0 < M; row0 += stride) {
+            const int32_t b = row0 / T;
             qsa_attention(cache,
                           static_cast<const __nv_bfloat16*>(d_q.p) + std::size_t(row0) * kHeads * kD,
                           static_cast<const __nv_bfloat16*>(d_qkv.p) + std::size_t(row0) * kQkvLd,
                           static_cast<const int32_t*>(d_pos.p) + row0,
                           static_cast<const int32_t*>(d_sel.p) + std::size_t(row0) * 512,
-                          static_cast<const int32_t*>(d_cnt.p) + row0, T, d_ws.p, d_ws.bytes,
+                          static_cast<const int32_t*>(d_cnt.p) + row0, stride, d_ws.p, d_ws.bytes,
                           static_cast<__nv_bfloat16*>(d_out_ref.p) + std::size_t(row0) * kOutLd,
                           nullptr, static_cast<const int32_t*>(d_bt.p) + std::size_t(b) * kMaxPages);
         }
@@ -1167,10 +1262,10 @@ void test_qsa_attention_batched() {
         for (std::size_t i = 0; i < h_got.size(); ++i) {
             const float g = __bfloat162float(h_got[i]);
             require(std::isfinite(g), "QSA decode produced NaN/Inf");
-            if (i >= std::size_t(M - T) * kOutLd) require(g == 0.0f, "QSA padded slot not zero");
+            if (!wide && i >= std::size_t(M - T) * kOutLd) require(g == 0.0f, "QSA padded slot not zero");
         }
         std::cout << "  QSA decode (K8V8 B=" << kB << " T=" << T
-                  << " dense+sparse+pad) bit-exact ok\n";
+                  << (wide ? " sparse" : " dense+sparse+pad") << ") bit-exact ok\n";
     }
 }
 
@@ -1184,6 +1279,7 @@ int main() {
     test_tp2_dense_bf16_registry();
     test_filtered_penalty_logits();
     test_replay_sample();
+    test_ordered_lookup_projections();
     test_masked_head_tiles();
     test_verify_topk_collisions();
     test_head_local_topk_vectorized_and_split();

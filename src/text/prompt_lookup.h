@@ -20,8 +20,9 @@ class PromptLookup {
 public:
     static constexpr std::array<std::uint32_t, 3> kWindows{8, 4, 2};
 
-    // Writes up to out.size() tokens and returns how many. The context is indexed incrementally;
-    // one that no longer extends the indexed tokens is indexed again from the start.
+    // Incrementally indexes one request. Extend the context or rewind to a
+    // shorter prefix. Use a fresh instance when changing requests.
+    // Writes up to out.size() tokens and returns how many.
     std::uint32_t propose(std::span<const TokenId> context, std::span<TokenId> out);
 
     // Scores the last proposal against the round's committed tokens.
@@ -36,16 +37,11 @@ public:
     static constexpr float kConfident = 0.96F;
 
 private:
-    // Open-addressed map from a window's 64-bit hash to its latest end position.
-    struct WindowTable {
-        std::vector<std::uint64_t> keys;
-        std::vector<std::uint32_t> ends; // end position + 1; 0 marks an empty slot
-        std::size_t size = 0;
-
-        void insert(std::uint64_t key, std::uint32_t end);
-        [[nodiscard]] std::uint32_t find(std::uint64_t key) const noexcept;
-        void clear() noexcept;
-    };
+    using Links = std::array<std::uint32_t, kWindows.size()>;
+    // Each bucket points to the newest end position plus one. Follow earlier
+    // positions to resolve collisions against the original token IDs.
+    std::vector<Links> heads_;
+    std::vector<Links> previous_;
 
     struct Estimate {
         double hits   = 0.0;
@@ -54,9 +50,7 @@ private:
 
     void index_until(std::span<const TokenId> context, std::size_t end);
 
-    std::array<WindowTable, kWindows.size()> tables_;
     std::array<Estimate, kWindows.size()> estimates_;
-    std::size_t indexed_  = 0; // window end positions [0, indexed_) are in the tables
     TokenId indexed_last_ = 0;
     std::vector<TokenId> proposal_;
     int proposal_window_        = -1;

@@ -10,6 +10,7 @@
 #include "serve/http_transport.h"
 #include "serve/serve_options.h"
 #include "text/frontend.h"
+#include "text/prompt_lookup.h"
 #include "text/tokenizer.h"
 #include "text/image_processor.h"
 
@@ -32,6 +33,43 @@ void require(bool cond, const char* msg) {
     if (!cond) {
         std::cerr << "FAIL: " << msg << "\n";
         std::exit(1);
+    }
+}
+
+void test_prompt_lookup() {
+    text::PromptLookup lookup;
+    std::array<TokenId, 7> got{};
+    std::vector<TokenId> ctx{1, 2, 3, 4};
+    require(lookup.propose(ctx, got) == 0, "no earlier occurrence");
+    ctx.pop_back();
+    require(lookup.propose(ctx, got) == 0, "rewinding must not return the anchor itself");
+    ctx = {1, 2, 3, 4, 5, 6, 7, 8, 41, 5, 6, 7, 8, 42, 7, 8, 43, 1, 2, 3, 4, 5, 6, 7, 8};
+    require(lookup.propose(ctx, got) == got.size() && got[0] == 41,
+            "a longer window beats a more recent short match");
+
+    // Compare each incremental proposal to a backward scan, including
+    // repeated tokens, periodic continuations and many colliding buckets.
+    lookup = {};
+    ctx.clear();
+    std::uint32_t state = 17;
+    for (int step = 0; step < 3000; ++step) {
+        state = state * 1664525u + 1013904223u;
+        ctx.push_back(step < 40 ? 0 : static_cast<TokenId>((state >> 16) % 13));
+        const auto n = lookup.propose(ctx, got);
+        std::size_t period = 0;
+        for (auto width : text::PromptLookup::kWindows) {
+            for (std::size_t j = 1; j + width <= ctx.size(); ++j) {
+                if (std::equal(ctx.end() - width, ctx.end(), ctx.end() - width - j)) {
+                    period = j;
+                    break;
+                }
+            }
+            if (period) break;
+        }
+        require(n == (period ? got.size() : 0), "window lookup disagrees with suffix scan");
+        for (std::size_t j = 0; j < n; ++j) {
+            require(got[j] == ctx[ctx.size() - period + j % period], "wrong periodic continuation");
+        }
     }
 }
 
@@ -602,6 +640,7 @@ void test_sse_transport_coalescing_and_cancel() {
 int main() {
     std::cout << "[test_text_and_spec]\n";
     test_generation_timings();
+    test_prompt_lookup();
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_tool_and_sampling_request();

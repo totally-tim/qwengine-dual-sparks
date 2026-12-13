@@ -92,7 +92,7 @@ struct BatchStepIo {
     const kernels::HeadTiles* head_tiles = nullptr;
     const int32_t* prior_gdn_counts = nullptr;
     int32_t B                      = 0;        // bucketed batch size (1..32)
-    int32_t T_per_seq              = 1;        // tokens per sequence (1, 4, or 8)
+    int32_t T_per_seq              = 1;        // tokens per sequence, including the anchor
     const int32_t* tokens          = nullptr;  // device [B * T_per_seq]
     const int32_t* positions       = nullptr;  // device [B * T_per_seq] (-1 for padded seqs)
     const int32_t* active_slots    = nullptr;  // device [B] (-1 for padded seqs)
@@ -109,6 +109,10 @@ struct BatchStepIo {
     int8_t loop_cd_ref_first       = -1;
     const float* loop_cd_omega_dev = nullptr;
     bool split_index = false;
+
+    [[nodiscard]] bool wide_lookup() const noexcept {
+        return B == 1 && is_verify && T_per_seq > dims::kMaxStepTokens;
+    }
 };
 
 struct TreeStepIo {
@@ -177,6 +181,7 @@ public:
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
 
+    [[nodiscard]] bool supports_wide_lookup(int32_t width) const;
     void set_workspace(Workspace& workspace) noexcept { ctx_.ws = &workspace; }
     void set_ablation(const RuntimeAblation* ablation) noexcept { ctx_.ablation = ablation; }
     void set_gr_read_hook(std::function<void(int32_t layer, int32_t kind, int32_t T)> hook) {
@@ -272,7 +277,7 @@ public:
 private:
     Forward() = default;  // Release any acquired events if a later event creation fails.
     void dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
-               const kernels::LinearEpilogueParams& ep, cudaStream_t s);
+               const kernels::LinearEpilogueParams& ep, cudaStream_t s, bool gemv_order = false);
     void dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void dflash_candidates(int32_t rows, bool use_draft_head, const int32_t* supp_ids,

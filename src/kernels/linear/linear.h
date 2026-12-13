@@ -140,7 +140,8 @@ std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int3
 // linear_fp8_workspace_bytes(n, k, tokens) bytes (may be null when that is zero).
 void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight& weight,
                 const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
-                cudaStream_t stream, Fp8LinearPath path = Fp8LinearPath::Auto);
+                cudaStream_t stream, Fp8LinearPath path = Fp8LinearPath::Auto,
+                bool gemv_order = false);
 
 // ---------------------------------------------------------------------------------------------
 // BF16 weights.

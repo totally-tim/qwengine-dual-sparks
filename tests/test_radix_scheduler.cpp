@@ -925,6 +925,7 @@ void test_6_cancellation_and_preemption_leak_check() {
         cfg.default_spec_width = 4;
         Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
+        std::unordered_map<std::uint64_t, std::vector<TokenId>> histories;
         for (int i = 0; i < 3; ++i) {
             RequestSpec r;
             r.prompt_tokens = make_tokens(static_cast<std::uint32_t>(700 + i), 256);
@@ -933,7 +934,8 @@ void test_6_cancellation_and_preemption_leak_check() {
             r.sampling.temperature = 1.0F;
             r.page_vision_hashes.assign(4, i + 1);
             r.max_new_tokens = 320;
-            sched.submit_request(std::move(r));
+            auto prompt = r.prompt_tokens;
+            histories.emplace(sched.submit_request(std::move(r)), std::move(prompt));
         }
 
         std::uint32_t tok_gen = 1;
@@ -962,18 +964,30 @@ void test_6_cancellation_and_preemption_leak_check() {
                             plan.prefill.tokens.size() - 256, "complete generated history on resume");
                     saw_penalty_history = true;
                 }
-                sched.finish_prefill_chunk(PrefillChunkResult{
-                    plan.prefill.request_id,
-                    plan.prefill.is_final_chunk
-                        ? std::optional<TokenId>(static_cast<TokenId>(10 + (tok_gen++ % 5000)))
-                        : std::nullopt});
+                std::optional<TokenId> first;
+                if (pf.is_final_chunk) {
+                    first = static_cast<TokenId>(10 + (tok_gen++ % 5000));
+                    histories.at(pf.request_id).push_back(*first);
+                }
+                sched.finish_prefill_chunk(PrefillChunkResult{pf.request_id, first});
             } else if (plan.kind == StepPlan::Kind::DecodeBatch) {
                 std::vector<DecodeStepResult> dr;
                 for (const auto& e : plan.decode_entries) {
+                    const auto context = sched.decode_context(e);
+                    auto& history = histories.at(e.request_id);
+                    require(std::ranges::equal(context, history),
+                            "restore must neither duplicate nor omit the current lookup anchor");
+                    auto stale = e;
+                    --stale.pos;
+                    require(sched.decode_context(stale).empty(), "reject stale decode position");
+                    stale = e;
+                    ++stale.last_token;
+                    require(sched.decode_context(stale).empty(), "reject mismatched lookup anchor");
                     std::vector<TokenId> acc;
                     for (int k = 0; k < e.spec_width; ++k) {
                         acc.push_back(static_cast<TokenId>(10 + (tok_gen++ % 5000)));
                     }
+                    history.insert(history.end(), acc.begin(), acc.end());
                     dr.push_back(DecodeStepResult{e.request_id, std::move(acc), false});
                 }
                 (void)sched.finish_decode_step(dr);
