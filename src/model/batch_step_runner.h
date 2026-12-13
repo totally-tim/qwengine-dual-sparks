@@ -169,10 +169,10 @@ public:
     }
 
 private:
-    // (B_bucket, T_bucket, dflash_mode, loop_depth, cd_mode, split_index)
+    // (B_bucket, T_bucket, dflash_mode, loop_depth, cd_mode, index_mode)
     // dflash_mode: 0=off,1=full,2=ctx_only. cd_mode: 0=off,1=first,2=prev.
-    using GraphKey     = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t, bool>;
-    using TreeGraphKey = std::tuple<int32_t, bool, bool>;  // (M_bucket, dflash_en, split_index)
+    using GraphKey     = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t, IndexMode>;
+    using TreeGraphKey = std::tuple<int32_t, bool, IndexMode>;  // (M_bucket, dflash_en, index_mode)
 
     struct SplitGraph {
         std::unique_ptr<DecodeGraphExecutable> verify;
@@ -212,10 +212,10 @@ private:
     void clear_slot_supplement(int32_t active_slot);
     SplitGraph& get_or_capture_graph(const GraphKey& key, cudaStream_t s);
     void enqueue_verify_step(int32_t B_bucket, int32_t T_bucket, int32_t dflash_mode,
-                             int32_t loop_depth, int32_t cd_mode, bool split_index, cudaStream_t s);
+                             int32_t loop_depth, int32_t cd_mode, IndexMode index, cudaStream_t s);
     void enqueue_tail_step(int32_t B_bucket, int32_t T_bucket, int32_t dflash_mode,
                            int32_t loop_depth, cudaStream_t s);
-    void enqueue_tree_step(int32_t M_bucket, bool dflash_en, bool split_index, cudaStream_t s);
+    void enqueue_tree_step(int32_t M_bucket, bool dflash_en, IndexMode index, cudaStream_t s);
     void execute_bucket(const std::vector<const BatchDecodeEntry*>& group,
                         const std::vector<SyncedSlotPlan>& slot_plans, int32_t T_bucket,
                         const std::vector<std::size_t>& orig_indices,

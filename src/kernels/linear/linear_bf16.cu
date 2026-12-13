@@ -3,6 +3,7 @@
 // all FP8-registered matrices in `--dense bf16` validation mode.
 
 #include "core/device.h"
+#include "core/model_dims.h"
 #include "kernels/common/math.h"
 #include "kernels/linear/bf16/bf16_gemv.cuh"
 #include "kernels/linear/linear.h"
@@ -67,7 +68,7 @@ struct GemvConfig {
 using GemvFn = void (*)(const __nv_bfloat16*, std::int32_t, const Bf16Weight&,
                         const LinearEpilogueParams&, cudaStream_t);
 
-template <int Tokens, int R, int RW, int KS, LinearEpilogue Kind>
+template <int Tokens, int R, int RW, int KS, LinearEpilogue Kind, int StoreLd>
 void launch_gemv_tokens(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                         const LinearEpilogueParams& ep, cudaStream_t stream) {
     using Traits         = EpilogueTraits<Kind>;
@@ -78,31 +79,33 @@ void launch_gemv_tokens(const __nv_bfloat16* x, std::int32_t tokens, const Bf16W
     if constexpr (kPair) rows.intermediate = w.n / 2;
     const int stored = kPair ? w.n / 2 : w.n;
     const int blocks = div_up(stored, kStoredPerCta);
+    static_assert(StoreLd == 0 || Kind == LinearEpilogue::StoreBf16);
+    const auto output = Traits::make(ep, StoreLd == 0 ? w.n : StoreLd);
     if (tokens == Tokens) {
         CUDA_CHECK(pdl_launch(
             detail::bf16_gemv_kernel<Tokens, R, RW, KS, typename Traits::Output, Rows, kPair, true>,
             dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data, w.n, w.k, Tokens,
-            Traits::make(ep, w.n), rows));
+            output, rows));
     } else {
         CUDA_CHECK(pdl_launch(
             detail::bf16_gemv_kernel<Tokens, R, RW, KS, typename Traits::Output, Rows, kPair, false>,
             dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data, w.n, w.k, tokens,
-            Traits::make(ep, w.n), rows));
+            output, rows));
     }
 }
 
-template <int R, int RW, int KS, LinearEpilogue Kind, int R1 = R>
+template <int R, int RW, int KS, LinearEpilogue Kind, int R1 = R, int StoreLd = 0>
 void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                  const LinearEpilogueParams& ep, cudaStream_t stream) {
-    if (tokens == 1) return launch_gemv_tokens<1, R1, RW, KS, Kind>(x, tokens, w, ep, stream);
-    if (tokens == 2) return launch_gemv_tokens<2, R, RW, KS, Kind>(x, tokens, w, ep, stream);
-    if (tokens == 3) return launch_gemv_tokens<3, R, RW, KS, Kind>(x, tokens, w, ep, stream);
-    if (tokens == 4) return launch_gemv_tokens<4, R, RW, KS, Kind>(x, tokens, w, ep, stream);
-    if (tokens == 5) return launch_gemv_tokens<5, R, RW, KS, Kind>(x, tokens, w, ep, stream);
-    if (tokens == 6) return launch_gemv_tokens<6, R, RW, KS, Kind>(x, tokens, w, ep, stream);
-    if (tokens == 7) return launch_gemv_tokens<7, R, RW, KS, Kind>(x, tokens, w, ep, stream);
-    if (tokens <= 8) return launch_gemv_tokens<8, R, RW, KS, Kind>(x, tokens, w, ep, stream);
-    return launch_gemv_tokens<16, R, RW, KS, Kind>(x, tokens, w, ep, stream);
+    if (tokens == 1) return launch_gemv_tokens<1, R1, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
+    if (tokens == 2) return launch_gemv_tokens<2, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
+    if (tokens == 3) return launch_gemv_tokens<3, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
+    if (tokens == 4) return launch_gemv_tokens<4, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
+    if (tokens == 5) return launch_gemv_tokens<5, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
+    if (tokens == 6) return launch_gemv_tokens<6, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
+    if (tokens == 7) return launch_gemv_tokens<7, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
+    if (tokens <= 8) return launch_gemv_tokens<8, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
+    return launch_gemv_tokens<16, R, RW, KS, Kind, StoreLd>(x, tokens, w, ep, stream);
 }
 
 template <LinearEpilogue Kind>
@@ -294,6 +297,19 @@ std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEp
                           sizeof(float));
     }
     return bytes;
+}
+
+void linear_indexer_keys(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
+                         __nv_bfloat16* idx, cudaStream_t stream) {
+    constexpr int first = dims::kIndexerRows - dims::kIndexerHeadDim;
+    if (tokens < 1 || tokens > kLinearBf16GemvMaxTokens || weight.n != dims::kIndexerRows ||
+        weight.k != dims::kHidden || !x || !weight.data || !idx || !aligned(x, 16) ||
+        !aligned(weight.data, 16) || !aligned(idx, 16)) {
+        throw std::invalid_argument("linear_indexer_keys: invalid indexer projection");
+    }
+    const Bf16Weight keys{weight.data + first * dims::kHidden, dims::kIndexerHeadDim, weight.k};
+    launch_gemv<2, 1, 8, LinearEpilogue::StoreBf16, 1, dims::kIndexerRows>(
+        x, tokens, keys, linear_store_bf16(idx + first), stream);
 }
 
 void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,

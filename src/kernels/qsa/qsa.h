@@ -155,6 +155,7 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
 // Batched indexer prepare across B sequences (each T_per_seq tokens). `indexer_rings` is
 // `[max_slots][16][128]` indexed by `active_slots[b]` (or `b` if `active_slots == nullptr`).
 // Completed block `blk` of sequence `b` writes `block_keys[(block_tables[b][blk>>4]<<4)|(blk&15)]`.
+// Pass q_idx == nullptr for dense attention to prepare only the keys.
 void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions,
                              const int32_t* active_slots, const int32_t* block_tables,
                              int32_t max_pages_per_seq, int32_t B, int32_t T_per_seq,
@@ -311,6 +312,7 @@ void qsa_qk_norm_rope_tree_append(const QsaKvCache& tree_kv, const __nv_bfloat16
 // Computes q_idx[u] at pos = tree->pos0 + depth[u], saves raw indexer keys into `tree_idx_raw[u]`,
 // and computes up to 2 branch-specific completed block keys `tree_idx_blk[u][0..1]` without
 // mutating `ring_pool` or `block_keys`.
+// Pass q_idx == nullptr for dense attention to prepare only the keys.
 void indexer_prepare_tree(const __nv_bfloat16* idx, const SpecTreeDesc* tree_dev, int32_t M,
                           const float* q_norm, const float* k_norm,
                           const __nv_bfloat16* ring_pool, __nv_bfloat16* tree_idx_raw,

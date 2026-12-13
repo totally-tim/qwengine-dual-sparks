@@ -117,7 +117,7 @@ DeviceBuffer to_device(const std::vector<T>& data) {
 // while the first four sequences continue to select locally on each rank.
 void test_mixed_indexer_prefix() {
     constexpr int pages = 4097, blocks = pages * 16;
-    constexpr int short_pages = 64, long_base = 4 * short_pages, max_rows = 5 * 4;
+    constexpr int short_pages = 385, long_base = 4 * short_pages, max_rows = 5 * 4;
     const auto zero = __float2bfloat16(0.f);
     std::vector<__nv_bfloat16> q(max_rows * 512, zero);
     for (int i = 0; i < max_rows; ++i) q[i * 512] = __float2bfloat16(1.f);
@@ -143,7 +143,8 @@ void test_mixed_indexer_prefix() {
         const int shared_pages = (last + 1 - width) / 64;
         std::vector<int32_t> tables(batch * pages), positions(rows);
         for (int b = 0; b < batch; ++b) {
-            const int pos = b == 4 ? 262144 : b == short_seq ? last + 1 - width : 2304;
+            const int longer = std::max(2304, last + 1);
+            const int pos = b == 4 ? 262144 : b == short_seq ? last + 1 - width : longer;
             for (int t = 0; t < width; ++t) positions[b * width + t] = pos + t;
             for (int p = 0; p < (b == 4 ? pages : short_pages); ++p) {
                 // All private, common prefix, or one divergent page in each 16-page tile.
@@ -185,6 +186,10 @@ void test_mixed_indexer_prefix() {
                         " last=" + std::to_string(last) + " short_seq=" + std::to_string(short_seq) +
                         " layout=" + std::to_string(layout) + " split=" + std::to_string(split));
     };
+    // The two rows require different tiles per CTA. A divergent page
+    // in the second tile must also prevent ownership of the first from
+    // shifting between peers that disagree about the tile interval.
+    for (int shorter : {0, 1}) run(4, 24575, shorter, 2, false);
     for (int width = 1; width <= 4; ++width) {
         for (int last : {2050, 2051}) {
             for (int short_seq : {0, 1}) {
@@ -197,10 +202,10 @@ void test_mixed_indexer_prefix() {
     }
 }
 
-void test_batched_indexer(int width) {
+void test_batched_indexer(int width, bool check_cutoffs = false) {
     constexpr int batch = 11;
-    constexpr int pages = 384;
-    constexpr int blocks = pages * 16;
+    const int pages = check_cutoffs ? 513 : 384;
+    const int blocks = pages * 16;
     const int rows = batch * width;
     std::vector<int32_t> tables(batch * pages);
     std::vector<int32_t> positions(rows);
@@ -221,6 +226,17 @@ void test_batched_indexer(int width) {
         }
     }
 
+    if (check_cutoffs) {
+        // Exercise both sides of each select dispatch, with ties spanning warps.
+        constexpr int lengths[batch] = {513, 1024, 1025, 2048, 2049, 4095,
+                                        4096, 4097, 5382, 6144, 6145};
+        for (int b = 0; b < batch; ++b) {
+            for (int t = 0; t < width; ++t) positions[b * width + t] = 4 * lengths[b] - 1 + t;
+            if (b % 3 == 0) {
+                std::fill_n(q.begin() + b * width * 512, width * 512, __float2bfloat16(0.0f));
+            }
+        }
+    }
     // Rank 0 wins every all-equal tie, including those spanning the split.
     std::fill_n(q.begin(), 512, __float2bfloat16(0.0f));
     auto dq = to_device(q), dk = to_device(keys), dp = to_device(positions), dt = to_device(tables);
@@ -956,6 +972,7 @@ int main(int argc, char** argv) {
     // Indexer correctness tests (dense, sparse, permuted block_table, ties, all-zero, >81920 blocks)
     test_mixed_indexer_prefix();
     for (int width : {1, 3, 4, 8, 14, 16}) test_batched_indexer(width);
+    test_batched_indexer(1, /*check_cutoffs=*/true);
     test_indexer_case("dense_512", 64, 512, 32, false, false, false, 1);
     test_indexer_case("sparse_8k_id", 256, 32768, 544, false, false, false, 2);
     test_indexer_case("sparse_8k_bt", 256, 32768, 544, true, false, false, 3);

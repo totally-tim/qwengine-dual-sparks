@@ -1207,8 +1207,22 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
     const int32_t max_blk   = ctx_.state->max_blocks();
     const Pass pass         = bio.is_verify ? Pass::Verify : Pass::Decode;
     const cudaStream_t aux  = fork_aux(pass, M, s);
-    auto select = [&](cudaStream_t stream) {
-        if (bio.split_index) {
+    const bool keys_only = bio.index_mode == IndexMode::KeysOnly;
+    auto project_index = [&](cudaStream_t stream) {
+        if (keys_only) {
+            k::linear_indexer_keys(ws.mix, M, bf16(w.idx_qk), ws.idx, stream);
+        } else {
+            dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), stream);
+        }
+    };
+    auto prepare_index = [&](cudaStream_t stream) {
+        auto* queries = keys_only ? nullptr : ws.q_idx;
+        k::indexer_prepare_batched(ws.idx, bio.positions, bio.active_slots, bio.block_tables,
+                                   bio.max_pages_per_seq, bio.B, bio.T_per_seq, w.idx_q_norm.data,
+                                   w.idx_k_norm.data, rings, st.block_keys, queries, stream,
+                                   bio.rope_deltas);
+        if (keys_only) return;
+        if (bio.index_mode == IndexMode::Split) {
             return split_index(st, bio.positions, bio.block_tables, bio.max_pages_per_seq,
                                bio.B, bio.T_per_seq, stream);
         }
@@ -1217,28 +1231,21 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
                                       ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, stream);
     };
     if (aux) {
-        dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
-        k::indexer_prepare_batched(ws.idx, bio.positions, bio.active_slots, bio.block_tables,
-                                   bio.max_pages_per_seq, bio.B, bio.T_per_seq, w.idx_q_norm.data,
-                                   w.idx_k_norm.data, rings, st.block_keys, ws.q_idx, aux,
-                                   bio.rope_deltas);
-        select(aux);
+        project_index(aux);
+        prepare_index(aux);
     }
     dense(ws.mix, M, w.qkv, k::linear_store_bf16(ws.qkv), s, bio.wide_lookup());
-    if (!aux) dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    if (!aux) project_index(s);
     k::qsa_qk_norm_rope_kv_append_batched(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data,
                                           bio.positions, bio.block_tables, bio.max_pages_per_seq,
                                           bio.B, bio.T_per_seq, ws.q, ws.k, s, bio.rope_deltas);
     if (aux) {
         join_aux(s);
     } else {
-        k::indexer_prepare_batched(ws.idx, bio.positions, bio.active_slots, bio.block_tables,
-                                   bio.max_pages_per_seq, bio.B, bio.T_per_seq, w.idx_q_norm.data,
-                                   w.idx_k_norm.data, rings, st.block_keys, ws.q_idx, s,
-                                   bio.rope_deltas);
-        select(s);
+        prepare_index(s);
     }
-    k::qsa_attention_batched(st.kv, ws.q, ws.qkv, bio.positions, ws.selected, ws.counts,
+    k::qsa_attention_batched(st.kv, ws.q, ws.qkv, bio.positions,
+                             keys_only ? nullptr : ws.selected, keys_only ? nullptr : ws.counts,
                              bio.block_tables, bio.max_pages_per_seq, bio.B, bio.T_per_seq,
                              ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
     if (tp == 1) {
@@ -2074,8 +2081,21 @@ void Forward::tree_qsa(int32_t l, const TreeStepIo& tio, cudaStream_t s) {
     const int32_t tp        = ctx_.tp_size;
     const int32_t max_blk   = ctx_.state->max_blocks();
     const cudaStream_t aux  = fork_aux(Pass::Verify, M, s);
-    auto select = [&](cudaStream_t stream) {
-        if (tio.split_index) {
+    const bool keys_only = tio.index_mode == IndexMode::KeysOnly;
+    auto project_index = [&](cudaStream_t stream) {
+        if (keys_only) {
+            k::linear_indexer_keys(ws.mix, M, bf16(w.idx_qk), ws.idx, stream);
+        } else {
+            dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), stream);
+        }
+    };
+    auto prepare_index = [&](cudaStream_t stream) {
+        auto* queries = keys_only ? nullptr : ws.q_idx;
+        k::indexer_prepare_tree(ws.idx, tio.tree, M, w.idx_q_norm.data, w.idx_k_norm.data, rings,
+                                ws.qsa_tree.idx_raw[cache], ws.qsa_tree.idx_blk[cache], queries,
+                                stream, tio.rope_delta_dev);
+        if (keys_only) return;
+        if (tio.index_mode == IndexMode::Split) {
             return split_index(st, tio.positions, tio.block_table, ctx_.state->max_pages_per_seq(),
                                1, M, stream, tio.tree, ws.qsa_tree.idx_blk[cache]);
         }
@@ -2084,27 +2104,21 @@ void Forward::tree_qsa(int32_t l, const TreeStepIo& tio, cudaStream_t s) {
                                    ws.score_ws_bytes, ws.selected, ws.counts, stream, tio.block_table);
     };
     if (aux) {
-        dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
-        k::indexer_prepare_tree(ws.idx, tio.tree, M, w.idx_q_norm.data, w.idx_k_norm.data, rings,
-                                ws.qsa_tree.idx_raw[cache], ws.qsa_tree.idx_blk[cache], ws.q_idx,
-                                aux, tio.rope_delta_dev);
-        select(aux);
+        project_index(aux);
+        prepare_index(aux);
     }
     dense(ws.mix, M, w.qkv, k::linear_store_bf16(ws.qkv), s);
-    if (!aux) dense(ws.mix, M, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    if (!aux) project_index(s);
     k::qsa_qk_norm_rope_tree_append(ws.qsa_tree.kv[cache], ws.qkv, w.q_norm.data, w.k_norm.data,
                                     tio.positions, M, ws.q, ws.k, s, tio.rope_delta_dev);
     if (aux) {
         join_aux(s);
     } else {
-        k::indexer_prepare_tree(ws.idx, tio.tree, M, w.idx_q_norm.data, w.idx_k_norm.data, rings,
-                                ws.qsa_tree.idx_raw[cache], ws.qsa_tree.idx_blk[cache], ws.q_idx, s,
-                                tio.rope_delta_dev);
-        select(s);
+        prepare_index(s);
     }
     k::qsa_attention_tree(st.kv, ws.qsa_tree.kv[cache], ws.q, ws.qkv, tio.positions, tio.tree,
-                          ws.selected, ws.counts, M, ws.attn_ws, ws.attn_ws_bytes, ws.attn, s,
-                          tio.block_table);
+                          keys_only ? nullptr : ws.selected, keys_only ? nullptr : ws.counts, M,
+                          ws.attn_ws, ws.attn_ws_bytes, ws.attn, s, tio.block_table);
     if (tp == 1) {
         dense(ws.attn, M, w.o, k::linear_gr_write(ws.X, ws.inj), s);
     } else {

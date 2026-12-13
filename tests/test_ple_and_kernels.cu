@@ -1138,6 +1138,67 @@ void test_gdn_record_and_fold_head_batched() {
     std::cout << "  gdn_record_batched + gdn_fold_head_batched (ctas=0 & 30L ctas=12) bit-exact ok\n";
 }
 
+void test_qsa_dense_keys() {
+    constexpr int m = kLinearBf16GemvMaxTokens;
+    constexpr int h = dims::kHidden, d = dims::kIndexerHeadDim, ld = dims::kIndexerRows;
+    constexpr int block_rows = dims::kIndexerTopBlocks;
+    std::mt19937 rng(17381);
+    std::normal_distribution<float> dist(0.f, 0.2f);
+    auto init = [&](DeviceBuffer& device) {
+        std::vector<__nv_bfloat16> values(device.bytes / sizeof(__nv_bfloat16));
+        for (auto& x : values) x = __float2bfloat16_rn(dist(rng));
+        device.copy_from_host(values.data(), device.bytes);
+    };
+    DeviceBuffer weights(ld * h * 2), input(m * h * 2), idx(m * ld * 2), keys(idx.bytes);
+    init(weights);
+    init(input);
+    const Bf16Weight weight{static_cast<const __nv_bfloat16*>(weights.p), ld, h};
+    const auto* x = static_cast<const __nv_bfloat16*>(input.p);
+    std::vector<uint16_t> ref(m * ld), got(m * ld);
+    std::vector<float> scale(d, 1.f);
+    DeviceBuffer norm(d * sizeof(float)), pos(m * sizeof(int32_t));
+    norm.copy_from_host(scale.data(), norm.bytes);
+    DeviceBuffer ring(dims::kIndexerRawRing * d * 2), blocks(block_rows * d * 2);
+    DeviceBuffer query(m * (ld - d) * 2);
+    std::vector<uint16_t> expected((ring.bytes + blocks.bytes) / 2), actual(expected.size());
+
+    for (int rows = 1; rows <= m; ++rows) {
+        idx.fill(0xff);
+        keys.fill(0xff);
+        linear_bf16(x, rows, weight, linear_store_bf16(static_cast<__nv_bfloat16*>(idx.p)),
+                    nullptr, nullptr, 0, nullptr);
+        linear_indexer_keys(x, rows, weight, static_cast<__nv_bfloat16*>(keys.p), nullptr);
+        idx.copy_to_host(ref.data(), idx.bytes);
+        keys.copy_to_host(got.data(), keys.bytes);
+        for (int i = 0; i < m * ld; ++i) {
+            const bool key = i / ld < rows && i % ld >= ld - d;
+            require(!key || (ref[i] & 0x7f80u) != 0x7f80u, "nonfinite index key");
+            require(got[i] == (key ? ref[i] : 0xffffu), "wrong key projection or output stride");
+        }
+
+        // End at the final dense position. A later sparse step needs exactly
+        // the same completed blocks and the same last 16 raw keys.
+        std::vector<int32_t> positions(rows);
+        std::iota(positions.begin(), positions.end(), dims::kQsaMaxKeys - rows);
+        pos.copy_from_host(positions.data(), rows * sizeof(int32_t));
+        auto prepare = [&](const DeviceBuffer& src, __nv_bfloat16* queries,
+                           std::vector<uint16_t>& state) {
+            ring.fill(0);
+            blocks.fill(0xff);
+            const auto* mult = static_cast<const float*>(norm.p);
+            indexer_prepare_batched(
+                static_cast<const __nv_bfloat16*>(src.p), static_cast<const int32_t*>(pos.p),
+                nullptr, nullptr, 0, 1, rows, mult, mult, static_cast<__nv_bfloat16*>(ring.p),
+                static_cast<__nv_bfloat16*>(blocks.p), queries, nullptr);
+            ring.copy_to_host(state.data(), ring.bytes);
+            blocks.copy_to_host(state.data() + ring.bytes / 2, blocks.bytes);
+        };
+        prepare(idx, static_cast<__nv_bfloat16*>(query.p), expected);
+        prepare(keys, nullptr, actual);
+        require(expected == actual, "dense indexer history changed");
+    }
+}
+
 void test_qsa_attention_batched() {
     constexpr int32_t kKvHeads = 1;  // TP=2
     constexpr int32_t kHeads   = 8;  // kGroup=8
@@ -1288,6 +1349,7 @@ int main() {
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
     test_gdn_record_and_fold_head_batched();
+    test_qsa_dense_keys();
     test_qsa_attention_batched();
     std::cout << "PASS\n";
     return 0;

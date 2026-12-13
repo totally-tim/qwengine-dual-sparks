@@ -7,6 +7,7 @@
 #include "core/model_dims.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "kernels/linear/linear.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
 
@@ -31,6 +32,24 @@ namespace {
 // Only very long histories repay a 512-pair exchange per verification row.
 // Base the choice on the shared step plan so both ranks replay the same collectives.
 constexpr int kSplitIndexTokens = 262144;
+
+#ifdef QWENGINE_GB10
+constexpr bool kDenseIndex = true;
+#else
+constexpr bool kDenseIndex = false;
+#endif
+
+constexpr IndexMode index_mode(int32_t tp, int32_t rows, int32_t width, int32_t max_position) {
+    if (tp != 2 || rows > k::kIndexerQueryChunk) return IndexMode::Local;
+    if (max_position >= kSplitIndexTokens) return IndexMode::Split;
+    // A dense query uses every causal key. Keep updating the raw ring and
+    // normalized block keys in case the next step crosses the sparse boundary.
+    if (kDenseIndex && rows <= k::kLinearBf16GemvMaxTokens && max_position >= 0 &&
+        max_position <= dims::kQsaMaxKeys - width) {
+        return IndexMode::KeysOnly;
+    }
+    return IndexMode::Local;
+}
 
 constexpr std::size_t kAlign = 256;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
@@ -954,7 +973,7 @@ std::vector<std::pair<int32_t, int32_t>> BatchStepRunner::recommended_warmup_pai
 
 BatchStepRunner::SplitGraph& BatchStepRunner::get_or_capture_graph(const GraphKey& key,
                                                                    cudaStream_t s) {
-    const auto [B_bucket, T_bucket, mode, loop_depth, cd_mode, split_index] = key;
+    const auto [B_bucket, T_bucket, mode, loop_depth, cd_mode, index] = key;
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second;
 
@@ -962,7 +981,7 @@ BatchStepRunner::SplitGraph& BatchStepRunner::get_or_capture_graph(const GraphKe
     {
         DecodeGraphDefinition def;
         def.capture(s, [&] {
-            enqueue_verify_step(B_bucket, T_bucket, mode, loop_depth, cd_mode, split_index, s);
+            enqueue_verify_step(B_bucket, T_bucket, mode, loop_depth, cd_mode, index, s);
         });
         sg.verify = std::make_unique<DecodeGraphExecutable>();
         sg.verify->instantiate(def);
@@ -993,26 +1012,34 @@ void BatchStepRunner::warmup_graph_pairs(std::span<const std::pair<int32_t, int3
         if (B < 1 || B > max_running_) continue;
         if (T < 1 || T > kStepMaxTokens) continue;
         if (T > 1 && df_mode == 0) continue;
-        (void)get_or_capture_graph({B, T, df_mode, eff_depth, eff_cd, false}, s);
+        (void)get_or_capture_graph({B, T, df_mode, eff_depth, eff_cd, IndexMode::Local}, s);
+        if (index_mode(rt_.tp_size(), B * T, T, 0) == IndexMode::KeysOnly) {
+            (void)get_or_capture_graph({B, T, df_mode, eff_depth, eff_cd, IndexMode::KeysOnly}, s);
+        }
     }
     if (spec_tree_enabled() && df_mode != 0 && eff_depth <= 1) {
         for (const int32_t M : kTreeBuckets) {
             if (M < spec_tree_min_m_ || M > spec_tree_max_m_) continue;
-            const TreeGraphKey tkey{M, true, false};
-            if (tree_graphs_.count(tkey)) continue;
-            DecodeGraphDefinition def;
-            def.capture(s, [&] { enqueue_tree_step(M, true, false, s); });
-            auto g = std::make_unique<DecodeGraphExecutable>();
-            g->instantiate(def);
-            g->upload(s);
-            tree_graphs_.emplace(tkey, std::move(g));
+            for (const auto index : {IndexMode::Local, IndexMode::KeysOnly}) {
+                if (index == IndexMode::KeysOnly && index_mode(rt_.tp_size(), M, M, 0) != index) {
+                    continue;
+                }
+                const TreeGraphKey tkey{M, true, index};
+                if (tree_graphs_.count(tkey)) continue;
+                DecodeGraphDefinition def;
+                def.capture(s, [&] { enqueue_tree_step(M, true, index, s); });
+                auto g = std::make_unique<DecodeGraphExecutable>();
+                g->instantiate(def);
+                g->upload(s);
+                tree_graphs_.emplace(tkey, std::move(g));
+            }
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
 void BatchStepRunner::enqueue_verify_step(int32_t B_bucket, int32_t T_bucket, int32_t dflash_mode,
-                                          int32_t loop_depth, int32_t cd_mode, bool split_index,
+                                          int32_t loop_depth, int32_t cd_mode, IndexMode index,
                                           cudaStream_t s) {
     Forward& fwd   = rt_.forward();
     Workspace& ws  = rt_.ws();
@@ -1037,7 +1064,7 @@ void BatchStepRunner::enqueue_verify_step(int32_t B_bucket, int32_t T_bucket, in
     bio.active_slots      = in_dev_->active_slots;
     bio.block_tables      = batch_block_tables_dev_;
     bio.max_pages_per_seq = st.max_pages_per_seq();
-    bio.split_index       = split_index;
+    bio.index_mode        = index;
     bio.ple_history_dev   = st.ple_history_dev();
     bio.rope_deltas       = in_dev_->rope_deltas;
     bio.ple_rows          = rt_.ple_in_vram() ? nullptr : rt_.ple_staging_device();
@@ -1131,7 +1158,7 @@ void BatchStepRunner::enqueue_tail_step(int32_t B_bucket, int32_t T_bucket, int3
     }
 }
 
-void BatchStepRunner::enqueue_tree_step(int32_t M_bucket, bool dflash_en, bool split_index,
+void BatchStepRunner::enqueue_tree_step(int32_t M_bucket, bool dflash_en, IndexMode index,
                                         cudaStream_t s) {
     Forward& fwd   = rt_.forward();
     Workspace& ws  = rt_.ws();
@@ -1143,7 +1170,7 @@ void BatchStepRunner::enqueue_tree_step(int32_t M_bucket, bool dflash_en, bool s
 
     TreeStepIo tio;
     tio.M               = M_bucket;
-    tio.split_index     = split_index;
+    tio.index_mode      = index;
     tio.tree            = &tree_in_dev_->tree;
     tio.tokens          = tree_in_dev_->tree.tokens;
     tio.positions       = tree_in_dev_->positions;
@@ -1396,14 +1423,15 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
     }
 
     const bool dflash_en = e.enable_dflash && rt_.has_dflash();
-    const bool split_index = rt_.tp_size() == 2 && e.position >= kSplitIndexTokens;
-    const TreeGraphKey tkey{M_bucket, dflash_en, split_index};
+    // Every tree path contains at most M_bucket nodes.
+    const auto index = index_mode(rt_.tp_size(), M_bucket, M_bucket, e.position);
+    const TreeGraphKey tkey{M_bucket, dflash_en, index};
     DecodeGraphExecutable* graph_ptr = nullptr;
     if (use_graphs_) {
         auto it = tree_graphs_.find(tkey);
         if (it == tree_graphs_.end()) {
             DecodeGraphDefinition def;
-            def.capture(s, [&] { enqueue_tree_step(M_bucket, dflash_en, split_index, s); });
+            def.capture(s, [&] { enqueue_tree_step(M_bucket, dflash_en, index, s); });
             auto g = std::make_unique<DecodeGraphExecutable>();
             g->instantiate(def);
             g->upload(s);
@@ -1417,7 +1445,7 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
     if (graph_ptr != nullptr) {
         graph_ptr->launch(s);
     } else {
-        enqueue_tree_step(M_bucket, dflash_en, split_index, s);
+        enqueue_tree_step(M_bucket, dflash_en, index, s);
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
     const double secs =
@@ -1666,21 +1694,19 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
         dbg.h_ple_hist  = hp;
     }
 
-    const bool split_index =
-        rt_.tp_size() == 2 && B_bucket * T_bucket <= k::kIndexerQueryChunk &&
-        std::any_of(group.begin(), group.end(), [](const auto* e) {
-            return e->position >= kSplitIndexTokens;
-        });
+    int32_t max_position = -1;
+    for (const auto* entry : group) max_position = std::max(max_position, entry->position);
+    const auto index = index_mode(rt_.tp_size(), B_bucket * T_bucket, T_bucket, max_position);
     SplitGraph* sg_ptr = nullptr;
     if (use_graphs_) {
         const int32_t gmode = rt_.has_dflash() ? dflash_mode : 0;
-        const GraphKey key{B_bucket, T_bucket, gmode, loop_cfg.depth, cd_mode, split_index};
+        const GraphKey key{B_bucket, T_bucket, gmode, loop_cfg.depth, cd_mode, index};
         const bool was_cached = graphs_.count(key) != 0;
         sg_ptr                = &get_or_capture_graph(key, s);
         if (!was_cached) CUDA_CHECK(cudaStreamSynchronize(s));
         if (!was_cached && T_bucket > kStepMaxTokens) {
             spdlog::info("[wide-lookup] rank={} captured T={} split_index={}",
-                         rt_.tp_rank(), T_bucket, split_index);
+                         rt_.tp_rank(), T_bucket, index == IndexMode::Split);
         }
     }
 
@@ -1705,7 +1731,7 @@ void BatchStepRunner::execute_bucket(const std::vector<const BatchDecodeEntry*>&
             CUDA_CHECK(cudaEventRecord(tail_done_, s));
         }
     } else {
-        enqueue_verify_step(B_bucket, T_bucket, dflash_mode, loop_cfg.depth, cd_mode, split_index, s);
+        enqueue_verify_step(B_bucket, T_bucket, dflash_mode, loop_cfg.depth, cd_mode, index, s);
         if (do_defer || debug_hash) CUDA_CHECK(cudaEventRecord(verify_done_, s));
         if (debug_hash) {
             CUDA_CHECK(cudaEventSynchronize(verify_done_));

@@ -88,6 +88,8 @@ struct StepIo {
     const float* loop_cd_omega_dev      = nullptr;
 };
 
+enum class IndexMode : uint8_t { Local, KeysOnly, Split };
+
 struct BatchStepIo {
     const kernels::HeadTiles* head_tiles = nullptr;
     const int32_t* prior_gdn_counts = nullptr;
@@ -108,7 +110,7 @@ struct BatchStepIo {
     float loop_cd_omega            = -1.0f;
     int8_t loop_cd_ref_first       = -1;
     const float* loop_cd_omega_dev = nullptr;
-    bool split_index = false;
+    IndexMode index_mode = IndexMode::Local;
 
     [[nodiscard]] bool wide_lookup() const noexcept {
         return B == 1 && is_verify && T_per_seq > dims::kMaxStepTokens;
@@ -125,7 +127,7 @@ struct TreeStepIo {
     const int32_t* rope_delta_dev      = nullptr;  // optional device [1]
     const uint8_t* ple_rows            = nullptr;  // host-mapped PLE fallback when PLE not in VRAM
     bool capture_dflash                = false;    // capture 5 target taps for all M nodes
-    bool split_index = false;
+    IndexMode index_mode = IndexMode::Local;
 };
 
 struct PackedPrefillSeq {

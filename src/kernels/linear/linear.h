@@ -171,6 +171,11 @@ bool linear_bf16_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilo
 std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEpilogue epilogue,
                                         std::int32_t max_tokens);
 
+// Project only the last 128 rows of qsa.idx_qk for up to kLinearBf16GemvMaxTokens.
+// The result retains the full [tokens][640] stride. Query columns are untouched.
+void linear_indexer_keys(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
+                         __nv_bfloat16* idx, cudaStream_t stream);
+
 // out = epilogue(x [tokens][k] . W^T). `cublas` may be null when tokens <= 16.
 void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
                  const LinearEpilogueParams& epilogue, CublasLtContext* cublas, void* workspace,

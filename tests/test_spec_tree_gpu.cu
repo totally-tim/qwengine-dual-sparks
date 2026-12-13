@@ -614,6 +614,10 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
                                     static_cast<const int32_t*>(tpos_d.p), kM,
                                     static_cast<__nv_bfloat16*>(tq_d.p),
                                     static_cast<__nv_bfloat16*>(tk_d.p), nullptr);
+    CUDA_CHECK(cudaMemset(tree_scratch.idx_raw[0], 0xff,
+                          kM * dims::kIndexerHeadDim * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemset(tree_scratch.idx_blk[0], 0xff,
+                          2 * kM * dims::kIndexerHeadDim * sizeof(__nv_bfloat16)));
     k::indexer_prepare_tree(static_cast<const __nv_bfloat16*>(tidx_d.p),
                             static_cast<const k::SpecTreeDesc*>(tree_d.p), kM,
                             static_cast<const float*>(iqn_d.p),
@@ -652,6 +656,37 @@ void test_qsa_tree_regime(k::QsaKvFormat fmt, int32_t p0, const std::string& lab
     }
     auto tsel_h = d2h<int32_t>(tsel_d.p, std::size_t(kM) * 512);
     auto tcnt_h = d2h<int32_t>(tcnt_d.p, kM);
+    if (p0 + kM <= dims::kQsaMaxKeys) {
+        DeviceBuffer alt_raw(kM * dims::kIndexerHeadDim * sizeof(__nv_bfloat16));
+        DeviceBuffer alt_blk(2 * alt_raw.bytes);
+        alt_raw.fill(0xff);
+        alt_blk.fill(0xff);
+        k::indexer_prepare_tree(static_cast<const __nv_bfloat16*>(tidx_d.p),
+                                static_cast<const k::SpecTreeDesc*>(tree_d.p), kM,
+                                static_cast<const float*>(iqn_d.p),
+                                static_cast<const float*>(ikn_d.p),
+                                static_cast<const __nv_bfloat16*>(idx_ring_d.p),
+                                static_cast<__nv_bfloat16*>(alt_raw.p),
+                                static_cast<__nv_bfloat16*>(alt_blk.p), nullptr, nullptr);
+        require(d2h<std::uint8_t>(alt_raw.p, alt_raw.bytes) ==
+                    d2h<std::uint8_t>(tree_scratch.idx_raw[0], alt_raw.bytes),
+                label + ": dense tree raw keys");
+        require(d2h<std::uint8_t>(alt_blk.p, alt_blk.bytes) ==
+                    d2h<std::uint8_t>(tree_scratch.idx_blk[0], alt_blk.bytes),
+                label + ": dense tree block keys");
+        DeviceBuffer dense_out(tout_d.bytes);
+        dense_out.fill(0xff);
+        k::qsa_attention_tree(kv, tree_scratch.kv[0], static_cast<const __nv_bfloat16*>(tq_d.p),
+                              static_cast<const __nv_bfloat16*>(tqkv_d.p),
+                              static_cast<const int32_t*>(tpos_d.p),
+                              static_cast<const k::SpecTreeDesc*>(tree_d.p), nullptr, nullptr, kM,
+                              attn_ws_d.p, attn_ws_b, static_cast<__nv_bfloat16*>(dense_out.p),
+                              nullptr, static_cast<const int32_t*>(bt_d.p));
+        // The prefix checks have reused tout_d. Compare every row with the saved full tree.
+        const auto dense_h = d2h<__nv_bfloat16>(dense_out.p, tout_h.size());
+        require(std::memcmp(dense_h.data(), tout_h.data(), tout_h.size() * sizeof(__nv_bfloat16)) == 0,
+                label + ": dense tree attention");
+    }
 
     // Verify kv_buf, idx_ring_d, idx_blk_d were not mutated before commit.
     auto ring_after = d2h<__nv_bfloat16>(idx_ring_d.p, 16 * 128);
