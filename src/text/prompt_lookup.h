@@ -11,8 +11,8 @@
 namespace qwengine::text {
 
 // Prompt-lookup proposals for DFlash2 verify trees. A proposal continues the context (whose last
-// token is the round's anchor) with the tokens that followed the most recent earlier occurrence of
-// its longest indexed suffix window (8, 4 or 2 tokens). Each window length keeps its own estimate
+// token is the round's anchor) after the newest match found in a bounded search of the longest
+// indexed suffix window (8, 4 or 2 tokens). Each window length keeps its own estimate
 // of the probability that a proposed token is committed given that the previous one was, learned
 // from how far earlier proposals matched the committed tokens; a suffix that matches its earlier
 // occurrence well beyond the longest window raises the estimate of that proposal.

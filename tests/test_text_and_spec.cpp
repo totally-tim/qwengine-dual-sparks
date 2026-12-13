@@ -48,6 +48,17 @@ void test_prompt_lookup() {
     require(lookup.propose(ctx, got) == got.size() && got[0] == 41,
             "a longer window beats a more recent short match");
 
+    // The pair hash shares its low 16 bits when the first token changes by 65536.
+    // A very old match beyond a chain of collisions should defer to normal drafting.
+    lookup = {};
+    ctx = {1, 42, 19};
+    for (int i = 0; i < 128; ++i) ctx.insert(ctx.end(), {65537, 42});
+    ctx.insert(ctx.end(), {55, 1, 42});
+    require(lookup.propose(ctx, got) == 0, "unbounded prompt lookup bucket");
+    ctx.insert(ctx.end(), {37, 1, 42});
+    require(lookup.propose(ctx, got) == got.size() && got[0] == 37,
+            "recent exact match survives a long bucket");
+
     // Compare each incremental proposal to a backward scan, including
     // repeated tokens, periodic continuations and many colliding buckets.
     lookup = {};

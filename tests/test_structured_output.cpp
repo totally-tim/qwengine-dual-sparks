@@ -1690,6 +1690,12 @@ void test_tool_call_parser_hardening() {
         check("<tool_call><tool_call>" + call, "", true);
         check("Use \"<tool_call>\".\n<tool_call>" + call, "Use \"<tool_call>\".", true);
         check("Write <tool_call>\n" + call, "Write <tool_call>", true);
+        check("For x<t \t" + call, "For x<t", true);
+        check("Prefix </ \n" + call, "Prefix </", true);
+        check("<t" + call, "<t" + call, false);
+        check("<tool_call \n" + call, "<tool_call \n" + call, false);
+        check("</function \t" + call, "</function \t" + call, false);
+        check("</tool_call> \n" + call, "</tool_call> \n" + call, false);
         check("Example <tool_call> body.\n" + call, "Example <tool_call> body.", true);
         check("Bad <tool_call><function=oops>\n" + call, "Bad <tool_call><function=oops>", true);
         check("No call <tool_call><tool_call>", "No call <tool_call><tool_call>", false);

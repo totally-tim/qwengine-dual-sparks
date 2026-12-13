@@ -22,6 +22,8 @@ constexpr double kMaximum     = 0.97;
 constexpr std::size_t kMatchFloor = 8;
 constexpr std::size_t kMatchLimit = 128;
 constexpr double kMatchWeight     = 1.0;
+// Cap work on the decode thread. A miss can still use a shorter window or DFlash.
+constexpr std::size_t kMaxProbes = 64;
 
 // Mix each pair once for the 8-, 4- and 2-token windows. The caller
 // checks candidate tokens for equality before accepting a match.
@@ -94,10 +96,13 @@ std::uint32_t PromptLookup::propose(std::span<const TokenId> context, std::span<
         if (length < size + 1) { continue; }
         const TokenId* suffix    = context.data() + length - size;
         auto end1 = heads_[hashes[window] & (heads_.size() - 1)][window];
-        while (end1 && !std::equal(suffix, suffix + size, context.data() + end1 - size)) {
+        std::size_t probes = 0;
+        while (end1 && probes < kMaxProbes) {
+            if (std::equal(suffix, suffix + size, context.data() + end1 - size)) break;
             end1 = previous_[end1 - 1][window];
+            ++probes;
         }
-        if (!end1) { continue; }
+        if (!end1 || probes == kMaxProbes) continue;
         const std::size_t end = end1 - 1;
         std::size_t match = size;
         while (match < kMatchLimit && match <= end &&

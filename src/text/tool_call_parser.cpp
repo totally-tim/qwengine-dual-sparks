@@ -877,13 +877,16 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
                                                  bool model_eos) {
     std::size_t search_pos = text.find(kToolOpen);
     if (search_pos == std::string::npos) { return fallback(text); }
-    // A partial opener or orphan closer adjacent to the first complete marker
-    // can indicate a damaged parallel reply. Keep the whole reply literal.
-    const auto lead = trim_format_whitespace(std::string_view(text).substr(0, search_pos));
+    // Keep a damaged parallel reply literal. A space separates prose such as
+    // "x<t " or "</ " from the call, but cannot repair a truncated frame.
+    const auto prefix_text = std::string_view(text).substr(0, search_pos);
+    const auto lead = trim_format_whitespace(prefix_text);
     if (const auto lt = lead.rfind('<'); lt != std::string_view::npos) {
         const auto tag = lead.substr(lt);
-        if (tag.size() > 1 && std::any_of(kFrameMarkers.begin(), kFrameMarkers.end(),
-                                         [&](auto marker) { return marker.starts_with(tag); })) {
+        const bool fragment = tag.size() == 2 && !prefix_text.ends_with(tag);
+        if (tag.size() > 1 && !fragment &&
+            std::any_of(kFrameMarkers.begin(), kFrameMarkers.end(),
+                        [&](auto marker) { return marker.starts_with(tag); })) {
             return fallback(text, {.marker_seen = true,
                                    .fallback_reason = FallbackReason::MalformedStructure});
         }
