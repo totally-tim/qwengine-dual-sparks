@@ -58,6 +58,11 @@ target_link_libraries(test_dflash2 PRIVATE
   CUDA::cudart)
 add_test(NAME dflash2 COMMAND test_dflash2)
 
+add_executable(test_workspace test_workspace.cpp)
+qwengine_internal_includes(test_workspace)
+target_link_libraries(test_workspace PRIVATE qwengine_model CUDA::cudart)
+add_test(NAME workspace COMMAND test_workspace)
+
 add_executable(test_loop test_loop.cu)
 qwengine_internal_includes(test_loop)
 target_link_libraries(test_loop PRIVATE

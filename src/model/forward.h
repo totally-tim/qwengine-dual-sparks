@@ -228,6 +228,7 @@ public:
     // Continuous-batching multi-sequence decode/verify forward (CUDA-graph capturable).
     // Runs embed + all 40 layers + final_mixer + lm_head -> ws.logits [B*T][V_local].
     void batched_step(const BatchStepIo& bio, cudaStream_t s);
+    void batched_ple(const BatchStepIo& bio, cudaStream_t s);
 
     // Packed multi-request short prefill across K text-only sequences (M_total = sum(T_k)).
     // Final rows are sorted by position and gathered into ws.X_mtp in that order.
@@ -296,7 +297,6 @@ private:
              cudaStream_t s, const GrWeights* next_mlp_gr = nullptr, bool cache_only = false);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
              const GrWeights* next_attn_gr = nullptr);
-    void batched_ple(const BatchStepIo& bio, cudaStream_t s);
     void batched_gdn(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass = 0,
                      const GrWeights* next_mlp_gr = nullptr);
     void split_index(const QsaLayerState& state, const int32_t* positions, const int32_t* tables,

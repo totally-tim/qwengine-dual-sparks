@@ -762,19 +762,9 @@ void profile_batch_matrix(ModelRuntime& rt, int32_t ctx_pos, int iters) {
                                                     ws.core, s);
                 }
             });
-            us["01d_lm_head"] += timer.measure_us(s, [&] {
+            us["01d_ple_batched"] += timer.measure_us(s, [&] { fwd.batched_ple(bio, s); });
+            us["01e_lm_head"] += timer.measure_us(s, [&] {
                 fwd.lm_head(ws.mix, M, ws.logits, s);
-            });
-            us["01e_ple_gather_mix"] += timer.measure_us(s, [&] {
-                const PleWeights& pw = wts.ple();
-                if (fwd.context().ple_device_table.data != nullptr) {
-                    k::ple_gather_dequant_batched(fwd.context().ple_device_table, bio.tokens, B, T,
-                                                  bio.ple_history_dev, ws.E, s, bio.active_slots);
-                }
-                const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data,
-                                          pw.conv.data};
-                k::ple_mix_batched(ws.X, ws.K, ws.V, mw, st.ple_conv_state_pool(), ws.c_record,
-                                   bio.active_slots, B, T, false, ws.ple_ws, ws.ple_ws_bytes, s);
             });
             us["02_head_local_topk"] += timer.measure_us(s, [&] {
                 k::head_local_topk_batched(ws.logits, M, v_local, v_off, 20,

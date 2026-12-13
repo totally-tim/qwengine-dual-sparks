@@ -160,7 +160,8 @@ Workspace carve(const WorkspaceOptions& raw_o, unsigned char* base, std::size_t*
     w.inj = c.take<float>(T * dims::kStreams);
     w.r   = c.take<__nv_bfloat16>(T * dims::kGrLowRankPadded);
     w.mix = c.take<__nv_bfloat16>(T * dims::kHidden);
-    w.emb = c.take<__nv_bfloat16>(T * dims::kHidden);
+    // ModelRuntime disables MTP on TP2. X_mtp still stages packed rows and ablations.
+    if (tp == 1) w.emb = c.take<__nv_bfloat16>(T * dims::kHidden);
 
     // GDN and QSA scratch share one region.
     const std::size_t mixer_base = c.off;
@@ -192,30 +193,60 @@ Workspace carve(const WorkspaceOptions& raw_o, unsigned char* base, std::size_t*
     }
     c.off = std::max({c.off, gdn_end, qsa_end});
 
-    w.router   = c.take<float>(T * dims::kRouterStride);
-    w.shared_h = c.take<__nv_bfloat16>(T * std::size_t(dims::kSharedInter / tp));
-    w.y_shared = c.take<float>(T * dims::kHidden);
-    {
-        void* p = c.bytes(kernels::moe_decode_workspace_bytes(kernels::kMoeDecodeMaxTokens));
-        if (base) w.moe_decode = kernels::make_moe_decode_workspace(p, kernels::kMoeDecodeMaxTokens);
-    }
-    {
-        void* p = c.bytes(kernels::moe_prefill_workspace_bytes(o.max_tokens));
-        if (base) w.moe_prefill = kernels::make_moe_prefill_workspace(p, o.max_tokens);
-    }
+    // The score matrix dies after index selection and any split merge. These phases
+    // are serialized by the existing stream dependencies. Preserve independent
+    // storage if a smaller context cannot fit an entire phase. Each phase keeps its
+    // internal offsets. No persistent, cross-layer or background-fold data goes here.
+    const bool reuse = tp == 2 && o.has_dflash && !o.has_loop && !o.dense_bf16 &&
+                       o.kv_format == kernels::QsaKvFormat::K8V8;
+    w.score_ws_bytes = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
+    const auto score_begin = c.off;
+    if (reuse && w.score_ws_bytes) w.score_ws = c.bytes(w.score_ws_bytes);
+    const auto phase = [&](auto assign) {
+        if (reuse) {
+            Carver measure{};
+            assign(measure);
+            if (measure.off <= w.score_ws_bytes) {
+                Carver scratch{base, score_begin};
+                assign(scratch);
+                return;
+            }
+        }
+        assign(c);
+    };
 
-    w.E        = c.take<__nv_bfloat16>(T * dims::kHidden);
-    w.K        = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
-    w.V        = c.take<__nv_bfloat16>(T * dims::kHidden);
+    phase([&](Carver& a) {
+        w.router   = a.take<float>(T * dims::kRouterStride);
+        w.shared_h = a.take<__nv_bfloat16>(T * std::size_t(dims::kSharedInter / tp));
+        w.y_shared = a.take<float>(T * dims::kHidden);
+        {
+            void* p = a.bytes(kernels::moe_decode_workspace_bytes(kernels::kMoeDecodeMaxTokens));
+            if (a.base) w.moe_decode = kernels::make_moe_decode_workspace(p, kernels::kMoeDecodeMaxTokens);
+        }
+        {
+            void* p = a.bytes(kernels::moe_prefill_workspace_bytes(o.max_tokens));
+            if (a.base) w.moe_prefill = kernels::make_moe_prefill_workspace(p, o.max_tokens);
+        }
+    });
+
+    phase([&](Carver& a) {
+        w.E        = a.take<__nv_bfloat16>(T * dims::kHidden);
+        w.K        = a.take<__nv_bfloat16>(T * dims::kStreamHidden);
+        w.V        = a.take<__nv_bfloat16>(T * dims::kHidden);
+    });
     w.c_record = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
 
     w.X_mtp = c.take<float>(T * dims::kStreamHidden);
-    w.hid_n = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
-    w.h     = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
-    w.e     = c.take<__nv_bfloat16>(T * dims::kHidden);
-    w.emb_n = c.take<__nv_bfloat16>(T * dims::kHidden);
+    if (tp == 1) {
+        w.hid_n = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
+        w.h     = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
+        w.e     = c.take<__nv_bfloat16>(T * dims::kHidden);
+        w.emb_n = c.take<__nv_bfloat16>(T * dims::kHidden);
+    }
 
-    w.logits     = c.take<float>(std::size_t(o.logit_rows) * std::size_t(vocab_loc));
+    phase([&](Carver& a) {
+        w.logits     = a.take<float>(std::size_t(o.logit_rows) * std::size_t(vocab_loc));
+    });
     w.local_topk = c.take<kernels::LocalTopKEntry>(std::size_t(o.max_decode_tokens) * 32u);
     w.peer_topk  = c.take<kernels::LocalTopKEntry>(std::size_t(o.max_decode_tokens) * 32u);
 
@@ -240,8 +271,10 @@ Workspace carve(const WorkspaceOptions& raw_o, unsigned char* base, std::size_t*
         w.dflash_attn_out = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
         w.dflash_sub_out  = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
         w.dflash_mlp_h    = c.take<__nv_bfloat16>(B * 6144);
-        w.dflash_attn_ws  = static_cast<float*>(
-            c.bytes(kernels::dflash_attn_workspace_bytes_batched(o.max_running)));
+        phase([&](Carver& a) {
+            w.dflash_attn_ws  = static_cast<float*>(
+                a.bytes(kernels::dflash_attn_workspace_bytes_batched(o.max_running)));
+        });
         w.dflash_topk_ws = static_cast<unsigned long long*>(
             c.bytes(kernels::dflash_topk_workspace_bytes_batched(o.max_running)));
         w.dflash_topk_vals   = c.take<float>(S * kernels::kDflashSelectorTopK);
@@ -272,12 +305,13 @@ Workspace carve(const WorkspaceOptions& raw_o, unsigned char* base, std::size_t*
 
     w.linear_ws_bytes = linear_ws_bytes(o);
     w.linear_ws       = w.linear_ws_bytes ? c.bytes(w.linear_ws_bytes) : nullptr;
-    w.gdn_ws_bytes    = kernels::gdn_prefill_workspace_bytes(o.max_tokens, tp);
-    w.gdn_ws          = w.gdn_ws_bytes ? c.bytes(w.gdn_ws_bytes) : nullptr;
+    phase([&](Carver& a) {
+        w.gdn_ws_bytes    = kernels::gdn_prefill_workspace_bytes(o.max_tokens, tp);
+        w.gdn_ws          = w.gdn_ws_bytes ? a.bytes(w.gdn_ws_bytes) : nullptr;
+    });
     w.ple_ws_bytes    = kernels::ple_mix_workspace_bytes(o.max_tokens);
     w.ple_ws          = w.ple_ws_bytes ? c.bytes(w.ple_ws_bytes) : nullptr;
-    w.score_ws_bytes  = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
-    w.score_ws        = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
+    if (!reuse) w.score_ws = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
     w.attn_ws_bytes   = kernels::qsa_attention_workspace_bytes(o.max_tokens, kv_heads);
     w.attn_ws         = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
     w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
