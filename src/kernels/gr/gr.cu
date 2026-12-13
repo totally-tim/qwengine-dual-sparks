@@ -227,6 +227,33 @@ __global__ __launch_bounds__(kFuseThreads) void gr_norm_stream_kernel(
     store_vec(xn + offset, normalized_pack(v, h, sum));
 }
 
+// Lanes start with 32 partial dots each. At every XOR stage keep the half
+// indexed by the current lane bit, adding its counterpart from the peer.
+// This leaves the sum for (row = lane / 8, token = lane % 8) in each lane
+// with the same 16, 8, 4, 2, 1 reduction order as warp_sum4.
+__device__ __forceinline__ float reduce_gr_tile(float (&v)[32], int lane) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const bool hi = (lane & d) != 0;
+#pragma unroll
+        for (int i = 0; i < d; ++i) {
+            const float a = v[i], b = v[i + d];
+            v[i] = (hi ? b : a) + __shfl_xor_sync(kFullWarpMask, hi ? a : b, d);
+        }
+    }
+    return v[0];
+}
+
+__device__ __forceinline__ void decode_gr_inject(uint4 p, float (&w)[kFuseValues]) {
+    const std::uint32_t words[4] = {p.x, p.y, p.z, p.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 pair = bf16x2_bits_to_float2(words[i]);
+        w[2 * i] = pair.x;
+        w[2 * i + 1] = pair.y;
+    }
+}
+
 // Cluster rank s = stream s. Warp w / lane l own the eight values at s*kHidden + w*256 + l*8 of every
 // row; every lane keeps the FuseRows rows' code packs in registers for all tokens.
 template <bool Inject, int Tokens, int FuseRows>
@@ -328,37 +355,59 @@ gr_norm_down_kernel(const float* __restrict__ x, const float* __restrict__ hc_no
         }
     }
 
-    auto write_partials = [&](int row, const float (&w)[kFuseValues]) {
+    if constexpr (kSplitNorm<Tokens> && Inject && Tokens > 8) {
+        static_assert(FuseRows == 8);
 #pragma unroll
-        for (int base = 0; base < Tokens; base += 4) {
-            float a[4] = {};
+        for (int base = 0; base < Tokens; base += 8) {
 #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                if (base + u < Tokens) a[u] = dot8(w, xb[base + u]);
+            for (int group4 = 0; group4 < 3; ++group4) {
+                if (group4 == 2 && !owner) continue;
+                float sums[32] = {};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float w[kFuseValues];
+                    if (group4 == 2) {
+                        decode_gr_inject(iw[i], w);
+                    } else {
+                        decode_e4m3x8(wq[4 * group4 + i], w);
+                    }
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        if (base + u < Tokens) sums[8 * i + u] = dot8(w, xb[base + u]);
+                    }
+                }
+                const float v = reduce_gr_tile(sums, lane);
+                const int t = base + (lane & 7);
+                if (t < Tokens) s_part[warp][4 * group4 + lane / 8][t] = v;
             }
-            const float v = warp_sum4(a[0], a[1], a[2], a[3], lane);
-            if ((lane & 7) == 0 && base + (lane >> 3) < Tokens)
-                s_part[warp][row][base + (lane >> 3)] = v;
         }
-    };
+    } else {
+        auto write_partials = [&](int row, const float (&w)[kFuseValues]) {
 #pragma unroll
-    for (int j = 0; j < FuseRows; ++j) {
-        float w[kFuseValues];
-        decode_e4m3x8(wq[j], w);
-        write_partials(j, w);
-    }
-    if (Inject && owner) {
+            for (int base = 0; base < Tokens; base += 4) {
+                float a[4] = {};
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const uint4 iwq              = iw[q];
-            const std::uint32_t words[4] = {iwq.x, iwq.y, iwq.z, iwq.w};
-            float w[kFuseValues];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = bf16x2_bits_to_float2(words[i]);
-                w[2 * i] = f.x, w[2 * i + 1] = f.y;
+                for (int u = 0; u < 4; ++u) {
+                    if (base + u < Tokens) a[u] = dot8(w, xb[base + u]);
+                }
+                const float v = warp_sum4(a[0], a[1], a[2], a[3], lane);
+                if ((lane & 7) == 0 && base + (lane >> 3) < Tokens)
+                    s_part[warp][row][base + (lane >> 3)] = v;
             }
-            write_partials(FuseRows + q, w);
+        };
+#pragma unroll
+        for (int j = 0; j < FuseRows; ++j) {
+            float w[kFuseValues];
+            decode_e4m3x8(wq[j], w);
+            write_partials(j, w);
+        }
+        if (Inject && owner) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float w[kFuseValues];
+                decode_gr_inject(iw[q], w);
+                write_partials(FuseRows + q, w);
+            }
         }
     }
     __syncthreads();
