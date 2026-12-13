@@ -283,6 +283,8 @@ struct alignas(16) TreeStepInDev {
   uint32_t seq_step;                              // RNG counter for DFlash2
   int32_t rope_delta;                             // vision 3D mRoPE delta
   kernels::SamplingConfig cfg;
+  int32_t supp_ids[kernels::kDflashMaxSupplement];
+  int32_t supp_count;
 };
 
 struct alignas(16) TreeStepOutDev {

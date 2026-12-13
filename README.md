@@ -176,7 +176,7 @@ Restart both ranks with their usual DFlash settings and the same weights, tokeni
 python3 scripts/check_spec.py "${server[@]}" --reference reference.jsonl
 ```
 
-The check streams nine 512-token answers one request at a time. It compares SHA-256 digests of the answer bytes and checks the server counters for both runs. It fails on cache hits, competing requests, or missing work. Use the same positive `--trial` number on both commands to vary the prompts. This check covers greedy decoding at concurrency one.
+The check streams twelve 512-token answers one request at a time. It compares SHA-256 digests of the answer bytes and checks the server counters for both runs. It fails on cache hits, competing requests, or missing work. Use the same positive `--trial` number on both commands to vary the prompts. This check covers greedy decoding at concurrency one.
 
 ## Endpoints
 

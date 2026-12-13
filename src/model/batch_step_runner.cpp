@@ -747,7 +747,9 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
             &d_init->active_slot, &d_init->anchor, &d_init->pos0, nullptr, &d_init->seq,
             &d_init->cfg, spec_tree_max_m_, spec_tree_greedy_temp_, spec_tree_sampled_scale_,
             spec_tree_sampled_cut_, &tree_out_dev_->next_tree, tmp_tree_dists_dev_,
-            tree_out_dev_->next_spine_drafts, rt_.options().dflash_use_draft_head, stream);
+            tree_out_dev_->next_spine_drafts, rt_.options().dflash_use_draft_head,
+            supp_enabled_ ? d_init->supp_ids : nullptr,
+            supp_enabled_ ? &d_init->supp_count : nullptr, stream);
         step_scatter_slot_tree_dists(&d_init->active_slot, nullptr, &tree_out_dev_->next_tree,
                                      tmp_tree_dists_dev_, slot_tree_dists_dev_,
                                      slot_draft_dists_dev_, stream);
@@ -1188,7 +1190,9 @@ void BatchStepRunner::enqueue_tree_step(int32_t M_bucket, bool dflash_en, bool s
                               spec_tree_greedy_temp_, spec_tree_sampled_scale_,
                               spec_tree_sampled_cut_, &tree_out_dev_->next_tree,
                               tmp_tree_dists_dev_, tree_out_dev_->next_spine_drafts,
-                              rt_.options().dflash_use_draft_head, s);
+                              rt_.options().dflash_use_draft_head,
+                              supp_enabled_ ? tree_in_dev_->supp_ids : nullptr,
+                              supp_enabled_ ? &tree_in_dev_->supp_count : nullptr, s);
         step_scatter_slot_tree_dists(&tree_in_dev_->tree.active_slot, &tree_in_dev_->enable_dflash,
                                      &tree_out_dev_->next_tree, tmp_tree_dists_dev_,
                                      slot_tree_dists_dev_, slot_draft_dists_dev_, s);
@@ -1374,6 +1378,7 @@ void BatchStepRunner::execute_tree_step(const BatchDecodeEntry& e, BatchDecodeOu
     tree_in_host_->seq_step      = e.seq_step != 0 ? e.seq_step : rt_.next_seq();
     tree_in_host_->rope_delta    = e.rope_delta;
     tree_in_host_->cfg           = e.sampling;
+    tree_in_host_->supp_count    = fill_batch_supplement({&slot, 1}, tree_in_host_->supp_ids);
     for (int32_t u = 0; u < k::kSpecTreeMaxNodes; ++u) {
         tree_in_host_->positions[u] = (u < tree.num_nodes) ? (e.position + tree.depth[u]) : -1;
     }

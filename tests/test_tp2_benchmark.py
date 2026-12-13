@@ -69,7 +69,7 @@ class ServingChecks(unittest.TestCase):
             return rows
 
         ref, run = sample(False), sample(True)
-        self.assertEqual(len(set(prompts(1) + prompts(2))), 18)
+        self.assertEqual(len(set(prompts(1) + prompts(2))), 24)
         verify(ref, 1)
         verify(run, 1, ref)
         with self.assertRaises(ValueError):

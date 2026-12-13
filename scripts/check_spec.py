@@ -41,6 +41,14 @@ TASKS = (
     "Generate a valid JSON array covering 160 instrument rentals for a fictional music school, "
     "ordered by an integer rental_id beginning with 934. For each provide the instrument, "
     "student, integer weeks, weekly price, and a short inspection note. Only print JSON.",
+    "川沿いの古い駅を地域の図書館に改修する計画について、日本語で六千字の報告書を書いてください。"
+    "保存する建具、採光、雨の日の動線、子どもの読書室の設計を具体的に説明してください。",
+    "বাংলায় তিন হাজার শব্দের একটি ভ্রমণকাহিনি লেখো। বর্ষার শুরুতে নদীপথে ঢাকা থেকে "
+    "বরিশাল যাওয়ার সময় নৌকার মাঝি, একজন শিক্ষক ও একজন ফেরিওয়ালার চোখে দেখা "
+    "দৃশ্য আর তাঁদের কথোপকথন তুলে ধরো।",
+    "اكتب بالعربية مقالا من ثلاثة آلاف كلمة عن تاريخ صناعة الورق في المدن المطلة "
+    "على البحر المتوسط. تتبع مراحل صنع الورق يدويا وقدم أمثلة على الأدوات التي "
+    "استخدمها الحرفيون وعلى طرق حفظ المخطوطات.",
 )
 
 

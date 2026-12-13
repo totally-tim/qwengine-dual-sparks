@@ -260,7 +260,8 @@ public:
                            float sampled_temp_scale_override, float sampled_cut_override,
                            kernels::SpecTreeDesc* tree_out,
                            kernels::DraftDistribution* node_dists_out, int32_t* spine_drafts_out,
-                           bool use_draft_head, cudaStream_t s);
+                           bool use_draft_head, const int32_t* supp_ids, const int32_t* supp_count,
+                           cudaStream_t s);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP/DFlash2 drafts).
     cudaStream_t fork_background(cudaStream_t s);
@@ -274,6 +275,8 @@ private:
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
+    void dflash_candidates(int32_t rows, bool use_draft_head, const int32_t* supp_ids,
+                           const int32_t* supp_count, cudaStream_t s);
     void gr_front(const float* X, int32_t T, const float* hc_norm, const __nv_bfloat16* inject,
                   const Fp8Weight& down, cudaStream_t s);
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s,

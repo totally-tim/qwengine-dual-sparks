@@ -1787,6 +1787,45 @@ void Forward::dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
     }
 }
 
+void Forward::dflash_candidates(int32_t rows, bool use_draft_head, const int32_t* supp_ids,
+                                const int32_t* supp_count, cudaStream_t s) {
+    auto& ws           = *ctx_.ws;
+    const auto& draft  = ctx_.weights->draft_head();
+    const auto& full   = ctx_.weights->full_lm_head();
+    const bool reduced = ctx_.tp_size > 1 || (use_draft_head && draft.codes);
+    const bool supplement = reduced && supp_ids && supp_count && full.codes;
+    const int32_t vocab   = reduced ? draft.n : dims::kVocab;
+    const int32_t* id_map = reduced ? ctx_.weights->draft_vocab() : nullptr;
+
+    // Both output heads use A16 and leave the linear workspace available to
+    // the selector. Only the supplement must finish before merging candidates.
+    const auto aux = fork_aux(Pass::Decode, std::min(rows, 128), s);
+    auto selector = [&](cudaStream_t stream) {
+        dense(ws.dflash_n, rows, ctx_.dflash->selector().hidden_projection,
+              k::linear_store_f32(ws.dflash_g), stream);
+        if (!supplement) return;
+        if (ctx_.dense_bf16 && full.bf16) {
+            k::dflash_score_supplement_bf16(ws.dflash_n, rows, full.bf16, supp_ids, supp_count,
+                                            ws.dflash_supp_logits, stream);
+        } else {
+            k::dflash_score_supplement_fp8(ws.dflash_n, rows, full.codes, full.scales, supp_ids,
+                                           supp_count, ws.dflash_supp_logits, stream);
+        }
+    };
+    if (aux) selector(aux);
+    if (reduced) {
+        draft_head(ws.dflash_n, rows, ws.logits, s);
+    } else {
+        lm_head(ws.dflash_n, rows, ws.logits, s);
+    }
+    if (!aux) selector(s);
+    if (aux && supplement) join_aux(s);
+    k::dflash_topk16(ws.logits, rows, vocab, id_map, ws.dflash_topk_ws, ws.dflash_topk_vals,
+                     ws.dflash_topk_ids, s, supplement ? ws.dflash_supp_logits : nullptr,
+                     supplement ? supp_ids : nullptr, supplement ? supp_count : nullptr);
+    if (aux && !supplement) join_aux(s);
+}
+
 void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_dev,
                                  const int32_t* add_count_dev, const uint32_t* seq_dev,
                                  const k::SamplingConfig* sampling_cfg, int32_t* drafts_out,
@@ -1839,57 +1878,8 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                           last_layer ? 1 : 0, cfg.rms_norm_eps, ws.dflash_n, s);
     }
 
-    const bool use_short = (ctx_.tp_size > 1) ||
-                           (use_draft_head && ctx_.weights->draft_head().codes != nullptr);
-    const int32_t* supp_ids   = supp_ids_dev ? supp_ids_dev : ws.dflash_supp_ids;
-    const int32_t* supp_count = supp_count_dev ? supp_count_dev : ws.dflash_supp_count;
-    const bool use_supp       = use_short && (supp_ids != nullptr) && (supp_count != nullptr) &&
-                                (ctx_.weights->full_lm_head().codes != nullptr);
-    if (use_short && ctx_.weights->draft_head().codes == nullptr) {
-        throw std::logic_error("dflash_draft_block: TP=2 requires replicated draft_head");
-    }
-    const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
-    const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
-
-    const cudaStream_t aux = fork_aux(Pass::Decode, S, s);
-    auto launch_supp       = [&](cudaStream_t st_s) {
-        const auto& flm = ctx_.weights->full_lm_head();
-        if (ctx_.dense_bf16 && flm.bf16) {
-            k::dflash_score_supplement_bf16(ws.dflash_n, S, flm.bf16, supp_ids, supp_count,
-                                            ws.dflash_supp_logits, st_s);
-        } else {
-            k::dflash_score_supplement_fp8(ws.dflash_n, S, flm.codes, flm.scales, supp_ids,
-                                           supp_count, ws.dflash_supp_logits, st_s);
-        }
-    };
-    if (aux) {
-        dense(ws.dflash_n, S, df.selector().hidden_projection, k::linear_store_f32(ws.dflash_g),
-              aux);
-        if (use_supp) launch_supp(aux);
-    }
-    if (use_short) {
-        draft_head(ws.dflash_n, S, ws.logits, s);
-        if (!aux) {
-            dense(ws.dflash_n, S, df.selector().hidden_projection,
-                  k::linear_store_f32(ws.dflash_g), s);
-            if (use_supp) launch_supp(s);
-        } else {
-            join_aux(s);
-        }
-        k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                         ws.dflash_topk_ids, s, use_supp ? ws.dflash_supp_logits : nullptr,
-                         use_supp ? supp_ids : nullptr, use_supp ? supp_count : nullptr);
-    } else {
-        lm_head(ws.dflash_n, S, ws.logits, s);
-        k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                         ws.dflash_topk_ids, s);
-        if (aux) {
-            join_aux(s);
-        } else {
-            dense(ws.dflash_n, S, df.selector().hidden_projection,
-                  k::linear_store_f32(ws.dflash_g), s);
-        }
-    }
+    dflash_candidates(S, use_draft_head, supp_ids_dev ? supp_ids_dev : ws.dflash_supp_ids,
+                       supp_count_dev ? supp_count_dev : ws.dflash_supp_count, s);
     k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                 df.selector().predecessor_codebook,
                                 df.selector().successor_codebook, anchor_dev, ws.dflash_frontier,
@@ -1986,51 +1976,7 @@ void Forward::batched_dflash_draft(int32_t B, const int32_t* active_slots,
                                                   last_layer ? (1 + slots) : -1);
     }
 
-    const bool use_short = (ctx_.tp_size > 1) ||
-                           (use_draft_head && ctx_.weights->draft_head().codes != nullptr);
-    const bool use_supp  = use_short && (supp_ids_dev != nullptr) && (supp_count_dev != nullptr) &&
-                           (ctx_.weights->full_lm_head().codes != nullptr);
-    if (use_short && ctx_.weights->draft_head().codes == nullptr) {
-        throw std::logic_error("batched_dflash_draft: replicated draft_head is required");
-    }
-    const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
-    const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
-
-    // draft_head & lm_head are kFp8AutoNeverA8 (A16 only, never touch cublas/ws.linear_ws), so
-    // selector.hidden_projection and 512-token supplement scoring safely overlap on aux_stream.
-    const cudaStream_t aux = fork_aux(Pass::Decode, std::min<int32_t>(M_slots, 128), s);
-    auto launch_supp       = [&](cudaStream_t st_s) {
-        const auto& flm = ctx_.weights->full_lm_head();
-        if (ctx_.dense_bf16 && flm.bf16) {
-            k::dflash_score_supplement_bf16(ws.dflash_n, M_slots, flm.bf16, supp_ids_dev,
-                                            supp_count_dev, ws.dflash_supp_logits, st_s);
-        } else {
-            k::dflash_score_supplement_fp8(ws.dflash_n, M_slots, flm.codes, flm.scales,
-                                           supp_ids_dev, supp_count_dev, ws.dflash_supp_logits,
-                                           st_s);
-        }
-    };
-    if (aux) {
-        dense(ws.dflash_n, M_slots, df.selector().hidden_projection,
-              k::linear_store_f32(ws.dflash_g), aux);
-        if (use_supp) launch_supp(aux);
-    }
-    if (use_short) {
-        draft_head(ws.dflash_n, M_slots, ws.logits, s);
-    } else {
-        lm_head(ws.dflash_n, M_slots, ws.logits, s);
-    }
-    if (!aux) {
-        dense(ws.dflash_n, M_slots, df.selector().hidden_projection,
-              k::linear_store_f32(ws.dflash_g), s);
-        if (use_supp) launch_supp(s);
-    } else if (use_supp) {
-        join_aux(s);
-    }
-    k::dflash_topk16(ws.logits, M_slots, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                     ws.dflash_topk_ids, s, use_supp ? ws.dflash_supp_logits : nullptr,
-                     use_supp ? supp_ids_dev : nullptr, use_supp ? supp_count_dev : nullptr);
-    if (aux && !use_supp) join_aux(s);
+    dflash_candidates(M_slots, use_draft_head, supp_ids_dev, supp_count_dev, s);
     k::dflash_select_candidates_batched(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                         df.selector().predecessor_codebook,
                                         df.selector().successor_codebook, anchor_dev,
@@ -2244,7 +2190,8 @@ void Forward::dflash_draft_tree(const int32_t* active_slot_dev, const int32_t* a
                                 int32_t max_nodes, float greedy_tree_temp,
                                 float sampled_temp_scale_override, float sampled_cut_override,
                                 k::SpecTreeDesc* tree_out, k::DraftDistribution* node_dists_out,
-                                int32_t* spine_drafts_out, bool use_draft_head, cudaStream_t s) {
+                                int32_t* spine_drafts_out, bool use_draft_head,
+                                const int32_t* supp_ids, const int32_t* supp_count, cudaStream_t s) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("dflash_draft_tree: DFlash2 is not loaded");
     }
@@ -2295,32 +2242,7 @@ void Forward::dflash_draft_tree(const int32_t* active_slot_dev, const int32_t* a
                                                   ws.dflash_n, s, last_layer ? kBlk : -1);
     }
 
-    const bool use_short = (ctx_.tp_size > 1) ||
-                           (use_draft_head && ctx_.weights->draft_head().codes != nullptr);
-    if (use_short && ctx_.weights->draft_head().codes == nullptr) {
-        throw std::logic_error("dflash_draft_tree: replicated draft_head is required");
-    }
-    const int32_t vocab  = use_short ? ctx_.weights->draft_head().n : dims::kVocab;
-    const int32_t* idmap = use_short ? ctx_.weights->draft_vocab() : nullptr;
-
-    const cudaStream_t aux = fork_aux(Pass::Decode, kSlots, s);
-    if (aux) {
-        dense(ws.dflash_n, kSlots, df.selector().hidden_projection,
-              k::linear_store_f32(ws.dflash_g), aux);
-    }
-    if (use_short) {
-        draft_head(ws.dflash_n, kSlots, ws.logits, s);
-    } else {
-        lm_head(ws.dflash_n, kSlots, ws.logits, s);
-    }
-    if (!aux) {
-        dense(ws.dflash_n, kSlots, df.selector().hidden_projection,
-              k::linear_store_f32(ws.dflash_g), s);
-    }
-    k::dflash_topk16(ws.logits, kSlots, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                     ws.dflash_topk_ids, s);
-    if (aux) join_aux(s);
-
+    dflash_candidates(kSlots, use_draft_head, supp_ids, supp_count, s);
     k::dflash_select_tree(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                           df.selector().predecessor_codebook, df.selector().successor_codebook,
                           anchor_dev, ws.dflash_frontier, seq_dev, cfg_dev, 1, kSlots, max_nodes,
