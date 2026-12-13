@@ -1601,11 +1601,17 @@ StepPlan Scheduler::next_step() {
         next = std::find_if(prefilling_.begin(), prefilling_.end(), [&](std::uint64_t id) {
             return running_.at(id).prefill_class == PrefillClass::Short;
         });
-        // A warm continuation just over the short threshold can otherwise
-        // wait behind every slice of an unrelated scan. Lend it one capped
-        // turn, then honor the active decoder and the older prefill.
-        const bool can_promote_warm = decoding_.empty() || consecutive_decode_steps_ > 0;
-        if (next == prefilling_.end() && prefilling_.size() > 1 && can_promote_warm) {
+        // When an active scan can spare two decoder turns, spend one
+        // either side of the bypass. Keep the first short batch immediate
+        // when there is no unfinished scan.
+        const bool can_promote = decoding_.empty() || consecutive_decode_steps_ > 0;
+        if (!can_promote && config_.decode_priority_ratio > 1 &&
+            next != prefilling_.end() && next != prefilling_.begin() &&
+            running_.at(prefilling_.front()).has_run_any_step) {
+            next = prefilling_.end();
+        }
+        // Lend a warm continuation one capped turn behind an unrelated scan.
+        if (next == prefilling_.end() && prefilling_.size() > 1 && can_promote) {
             const auto& head = running_.at(prefilling_.front());
             const auto left = head.prompt_tokens.size() - head.prefill_pos;
             if (left > static_cast<std::size_t>(config_.prefill_chunk_size)) {
@@ -1625,10 +1631,10 @@ StepPlan Scheduler::next_step() {
         decode_due_ = false;
         return build_decode_step();
     }
-    // Count the decoder turn before a promoted warm chunk toward the
-    // older scan's quota. Leave at least one turn for the stream after it.
-    const bool warm = fast && running_.at(*next).prefill_class == PrefillClass::Warm;
-    consecutive_decode_steps_ = warm && !decoding_.empty() && config_.decode_priority_ratio > 1 ? 1 : 0;
+    // A turn before an overtaking prefill counts toward the scan's quota.
+    // Always leave a turn for the active stream after the bypass.
+    const bool credit = fast && next != prefilling_.begin() && consecutive_decode_steps_ > 0;
+    consecutive_decode_steps_ = credit && !decoding_.empty() && config_.decode_priority_ratio > 1 ? 1 : 0;
     decode_due_ = fast && !decoding_.empty();
     deferred_prefill_ = fast && next != prefilling_.begin() ? prefilling_.front() : 0;
     if (next != prefilling_.end() && next != prefilling_.begin()) {

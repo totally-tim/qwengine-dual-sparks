@@ -1529,6 +1529,70 @@ void test_bounded_short_prefill() {
             "no resources held after burst cancellation");
 }
 
+void test_short_bypass_during_scan() {
+    KvBlockAllocator kv(512);
+    ActiveSlotPool active(4);
+    GdnCheckpointPool gdn(64);
+    DFlashTipCache tips(4);
+    RadixTree tree(kv, gdn, &tips, 2048);
+    SchedulerConfig cfg;
+    cfg.max_running = 4;
+    cfg.prefill_chunk_size = cfg.checkpoint_interval = 2048;
+    cfg.mixed_prefill_chunk_size = 256;
+    cfg.short_prefill_threshold = 512;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    auto request = [](int seed, int n, int limit = 1) {
+        RequestSpec r;
+        r.prompt_tokens = make_tokens(seed, n);
+        r.max_new_tokens = limit;
+        return r;
+    };
+    (void)run_single_request_to_completion(sched, request(4901, 3904 + 5));
+    const auto stream = sched.submit_request(request(4902, 69, 64));
+    const auto first = sched.next_step();
+    require(first.kind == StepPlan::Kind::PrefillChunk && first.prefill.request_id == stream,
+            "start the stream");
+    sched.finish_prefill_chunk({stream, 123});
+    auto decode = [&] {
+        const auto step = sched.next_step();
+        require(step.kind == StepPlan::Kind::DecodeBatch && step.decode_entries.size() == 1 &&
+                    step.decode_entries.front().request_id == stream,
+                "a short bypass must leave a decode between consecutive prefills");
+        const std::vector<DecodeStepResult> tokens{{stream, {124}, false}};
+        (void)sched.finish_decode_step(tokens);
+    };
+    const auto scan = sched.submit_request(request(4903, 12288));
+    auto advance_scan = [&] {
+        const auto step = sched.next_step();
+        require(step.kind == StepPlan::Kind::PrefillChunk && step.prefill.request_id == scan &&
+                    step.prefill.tokens.size() == 256,
+                "the ongoing scan must keep its turn after two decodes");
+        sched.finish_prefill_chunk({scan, std::nullopt});
+    };
+    decode();
+    decode();
+    advance_scan();
+    const auto hit = sched.submit_request(request(4901, 3904 + 512));
+    unsigned pos = 3904;
+    while (pos < 3904 + 512) {
+        decode();
+        const auto step = sched.next_step();
+        const auto& pf = step.prefill;
+        require(step.kind == StepPlan::Kind::PrefillChunk && pf.request_id == hit &&
+                    pf.start_pos == pos && !pf.tokens.empty(),
+                "the short continuation must get the next prefill turn");
+        pos += static_cast<unsigned>(pf.tokens.size());
+        require(pf.is_final_chunk == (pos == 3904 + 512), "complete the short continuation");
+        sched.finish_prefill_chunk({hit, pf.is_final_chunk ? std::optional<TokenId>(125)
+                                                          : std::nullopt});
+        decode();
+        advance_scan();
+    }
+    require(sched.cancel_request(scan) && sched.cancel_request(stream), "cancel mixed load");
+    require(sched.next_step().kind == StepPlan::Kind::Idle && sched.empty(), "drain mixed load");
+    sched.validate_invariants();
+}
+
 void test_warm_prefill_fairness() {
     for (bool enabled : {false, true}) {
         KvBlockAllocator kv(4096);
@@ -2699,6 +2763,7 @@ int main() {
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
     test_bounded_short_prefill();
+    test_short_bypass_during_scan();
     test_warm_prefill_fairness();
     test_split_under_pressure();
     test_pack_medium_tails();
