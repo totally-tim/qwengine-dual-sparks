@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/linear/fp8/fp8_a8.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
 #include "kernels/moe/nvfp4_layout.h"
@@ -1084,7 +1085,7 @@ void test_nvfp4_moe_prefill_tp2_partial() {
             for (int e = 0; e < kActiveExperts; ++e) {
                 h_router[std::size_t(t) * kRld + e] = fdist(rng) * 2.0f;
             }
-            h_router[std::size_t(t) * kRld + kE] = 0.25f;
+            h_router[std::size_t(t) * kRld + kE] = float(t % 29 - 14) * 0.25f;
         }
         for (auto& v : h_yshared) v = fdist(rng) * 0.25f;
 
@@ -1306,6 +1307,63 @@ void test_nvfp4_moe_prefill_tp2_partial() {
     CUDA_CHECK(cudaDeviceSynchronize());
     exp.tiled = true;
     require(raw == collect(), "TP=2 tiled expert weights changed BF16 output");
+
+    // Reuse a contiguous prefix of x for the [T,256] shared hidden activations.
+    // The full-width oracle runs the registered A8 projection with its FP32 store.
+    const auto* x      = static_cast<const __nv_bfloat16*>(d_x.p);
+    const auto* router = static_cast<const float*>(d_router.p);
+    auto* y            = static_cast<float*>(d_yshared.p);
+    auto* tx           = static_cast<__nv_bfloat16*>(d_partial_shared.p);
+    std::vector<uint8_t> codes(kH * kInter);
+    std::vector<__nv_bfloat16> scales(kH);
+    for (auto& v : codes) {
+        const auto bits = rng();
+        v = uint8_t((bits & 128u) | ((bits >> 8) % 127u));
+    }
+    for (auto& v : scales) v = __float2bfloat16((1 + rng() % 31) * 0.000025f);
+    DeviceBuffer d_codes(codes.size()), d_scales(kH * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpy(d_codes.p, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_scales.p, scales.data(), kH * sizeof(__nv_bfloat16),
+                          cudaMemcpyHostToDevice));
+    const Fp8RowWeight weight{static_cast<const uint8_t*>(d_codes.p),
+                              static_cast<const __nv_bfloat16*>(d_scales.p), kH, kInter};
+    const auto scratch_bytes = linear_fp8_workspace_bytes(kH, kInter, kMaxT);
+    DeviceBuffer scratch(scratch_bytes);
+    for (int t : {512, 1079, 1280, 1281, kMaxT}) {
+        const auto bytes = std::size_t(t) * kH * sizeof(*tx);
+        std::vector<uint8_t> expected(bytes), actual(bytes);
+        linear_fp8(x, t, weight, linear_shared_scale(y, router + kE, kRld), scratch.p,
+                   scratch_bytes, main_stream, Fp8LinearPath::A8);
+        moe_prefill_routed(x, router, kRld, t, exp, pre_ws, main_stream);
+        moe_prefill_combine(t, y, nullptr, nullptr, pre_ws, main_stream, nullptr, tx);
+        CUDA_CHECK(cudaMemcpyAsync(expected.data(), tx, bytes, cudaMemcpyDeviceToHost, main_stream));
+
+        CUDA_CHECK(cudaMemsetAsync(tx, 0x5a, bytes, main_stream));
+        CUDA_CHECK(cudaMemsetAsync(scratch.p, 0xff, scratch_bytes, main_stream));
+        CUDA_CHECK(cudaEventRecord(prep_ev, main_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(bg_stream, prep_ev, 0));
+        const auto a8 = detail::fp8_a8_workspace(scratch.p, scratch_bytes, t, kInter);
+        detail::launch_fp8_a8_quantize(x, t, kInter, a8, bg_stream);
+        CUDA_CHECK(cudaEventRecord(y_shared_ready, bg_stream));
+        const MoeSharedProjection projection{a8.codes, a8.scales, weight};
+        moe_prefill(x, router, kRld, t, exp, nullptr, nullptr, nullptr, pre_ws, main_stream,
+                    nullptr, tx, y_shared_ready, &projection);
+        CUDA_CHECK(cudaMemcpyAsync(actual.data(), tx, bytes, cudaMemcpyDeviceToHost, main_stream));
+        CUDA_CHECK(cudaStreamSynchronize(main_stream));
+        require(expected == actual, "TP=2 fused shared projection changed BF16 output");
+        if (t == 512) {
+            auto invalid = projection;
+            ++invalid.weight.codes;
+            bool rejected = false;
+            try {
+                moe_prefill(x, router, kRld, t, exp, nullptr, nullptr, nullptr, pre_ws, main_stream,
+                            nullptr, tx, nullptr, &invalid);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected, "TP=2 shared projection accepted misaligned weights");
+        }
+    }
 
     CUDA_CHECK(cudaEventDestroy(y_shared_ready));
     CUDA_CHECK(cudaEventDestroy(prep_ev));

@@ -8,6 +8,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
+#include "kernels/linear/fp8/fp8_a8.h"
 #include "kernels/loop/loop_ops.h"
 #include "kernels/mtp/mtp.h"
 #include "kernels/ple/ple.h"
@@ -829,17 +830,38 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                 (bg_fork_ != nullptr) && (ov_env == nullptr || std::strcmp(ov_env, "0") != 0);
             const auto shared = overlap_shared ? fork_background(s) : s;
             dense(mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
-            dense(ws.shared_h, T, w.shared_down,
-                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
-                                         dims::kRouterStride),
-                  shared);
+            k::MoeSharedProjection projection{};
+#ifdef QWENGINE_GB10
+            const auto& down = w.shared_down;
+            const bool fuse =
+                down.n == dims::kHidden && down.k == dims::kSharedInter / 2 &&
+                (reinterpret_cast<std::uintptr_t>(ws.shared_h) & 15u) == 0 &&
+                (ctx_.fp8_path == k::Fp8LinearPath::A8 ||
+                 (ctx_.fp8_path == k::Fp8LinearPath::Auto &&
+                  T >= k::linear_fp8_a8_min_tokens(down.n, down.k)));
+#else
+            constexpr bool fuse = false;
+#endif
+            if (fuse) {
+                // Routed work uses separate storage. The next dense op on s runs after combine.
+                const auto a8 = k::detail::fp8_a8_workspace(ws.linear_ws, ws.linear_ws_bytes, T,
+                                                            w.shared_down.k);
+                k::detail::launch_fp8_a8_quantize(ws.shared_h, T, w.shared_down.k, a8, shared);
+                projection = {a8.codes, a8.scales, fp8(w.shared_down)};
+            } else {
+                dense(ws.shared_h, T, w.shared_down,
+                      k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
+                                             dims::kRouterStride),
+                      shared);
+            }
             if (overlap_shared) {
                 check(cudaEventRecord(bg_join_, shared), "shared bg_join record");
                 bg_pending_ = false;
             }
-            k::moe_prefill(mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared,
-                           nullptr, nullptr, ws.moe_prefill, s, nullptr, tx_ptr,
-                           overlap_shared ? bg_join_ : nullptr);
+            k::moe_prefill(mix, ws.router, dims::kRouterStride, T, exp,
+                           projection.codes ? nullptr : ws.y_shared, nullptr, nullptr,
+                           ws.moe_prefill, s, nullptr, tx_ptr, overlap_shared ? bg_join_ : nullptr,
+                           projection.codes ? &projection : nullptr);
             const auto stripe_T    = effective_prefill_stripe_t(T);
             const bool partitioned = next_attn_gr && partition_residuals(io, l);
             const auto split = prefill_split(T, stripe_T);

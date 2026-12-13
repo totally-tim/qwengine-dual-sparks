@@ -12,6 +12,8 @@
 #include "kernels/common/math.h"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/score_id_order.cuh"
+#include "kernels/linear/fp8/fp8_config.h"
+#include "kernels/linear/fp8/fp8_a8_schedule.cuh"
 #include <cstring>
 #include <cstdlib>
 #include <string_view>
@@ -1652,16 +1654,8 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
 
 // TP=2 partial combine: sum_{k=0..7} wts[t,k] * down[t,k] + y_shared[t] -> BF16 [T][2048].
 template <int Width>
-__global__ void __launch_bounds__(kHidden / 8)
-prefill_combine_partial_bf16_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
-                                    const float* __restrict__ y_shared,
-                                    __nv_bfloat16* __restrict__ y_partial_out, int T) {
-    const int vec = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int t   = vec / (Width / 8);
-    if (t >= T) return;
-    const int tid = vec % (Width / 8);
-    const int d0  = tid * 8;
-    float acc[8]  = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+__device__ __forceinline__ void reduce_routed(const uint4* down, const float* wts, int t, int tid,
+                                               float (&acc)[8]) {
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
         const uint4 d  = down[(static_cast<std::size_t>(t) * kTopK + k) * (Width / 8) + tid];
@@ -1675,6 +1669,27 @@ prefill_combine_partial_bf16_kernel(const uint4* __restrict__ down, const float*
         acc[6] = fmaf(bf_lo(d.w), wk, acc[6]);
         acc[7] = fmaf(bf_hi(d.w), wk, acc[7]);
     }
+}
+
+__device__ __forceinline__ void store_partial(__nv_bfloat16* y_partial_out, int t, int d0,
+                                               const float (&acc)[8]) {
+    const uint4 packed = make_uint4(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]),
+                                    pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
+    *reinterpret_cast<uint4*>(y_partial_out + static_cast<std::size_t>(t) * kHidden + d0) = packed;
+}
+
+template <int Width>
+__global__ void __launch_bounds__(kHidden / 8)
+prefill_combine_partial_bf16_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
+                                    const float* __restrict__ y_shared,
+                                    __nv_bfloat16* __restrict__ y_partial_out, int T) {
+    const int vec = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t   = vec / (Width / 8);
+    if (t >= T) return;
+    const int tid = vec % (Width / 8);
+    const int d0  = tid * 8;
+    float acc[8]  = {};
+    reduce_routed<Width>(down, wts, t, tid, acc);
     if (y_shared != nullptr) {
         const float* yp = y_shared + static_cast<std::size_t>(t) * kHidden + d0;
         const float4 y0 = *reinterpret_cast<const float4*>(yp);
@@ -1688,16 +1703,62 @@ prefill_combine_partial_bf16_kernel(const uint4* __restrict__ down, const float*
         acc[6] += y1.z;
         acc[7] += y1.w;
     }
-    const uint4 packed = make_uint4(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]),
-                                    pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
-    *reinterpret_cast<uint4*>(y_partial_out + static_cast<std::size_t>(t) * kHidden + d0) = packed;
+    store_partial(y_partial_out, t, d0, acc);
 }
+
+template <int Width>
+struct SharedDownCombine {
+    const uint4* down;
+    const float* wts;
+    const float* gate;
+    int stride;
+    __nv_bfloat16* dst;
+
+    __device__ __forceinline__ void store8(int row, int token, const float (&v)[8]) const {
+        const float g = sigmoid(gate[static_cast<std::size_t>(token) * stride]);
+        float acc[8]  = {};
+        reduce_routed<Width>(down, wts, token, row / 8, acc);
+        // Keep the FP32 rounding of the old y_shared store before addition.
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += __fmul_rn(g, v[j]);
+        store_partial(dst, token, row, acc);
+    }
+};
 
 struct PartialOut {
     const float* shared;
     __nv_bfloat16* dst;
     cudaEvent_t ready;
+    const MoeSharedProjection* projection;
+    const float* gate;
+    int stride;
 };
+
+template <int Width>
+void launch_shared_combine(const Fp4Gemm2Args& args, PartialOut out, int col, int T,
+                           cudaStream_t stream) {
+    constexpr int kInter = kMaxInter / 2;
+    using Geometry       = detail::Fp8Geometry<Width, kInter>;
+    using Tile = detail::Fp8MmaSchedule<32, 64, 128, 2, 2, 2, 3, Cache::cg, Cache::cg,
+                                       detail::Fp8MmaFragmentPipeline::PingPong,
+                                       detail::Fp8MmaRaster::TokenFast>;
+    using Rows = detail::Fp8MmaIdentityRows;
+    using Out  = SharedDownCombine<Width>;
+    static_assert(Tile::kSharedBytes <= 48 * 1024 && Width % Tile::kBlockRows == 0);
+    const int blocks =
+        (Width / Tile::kBlockRows) * ((T + Tile::kBlockTokens - 1) / Tile::kBlockTokens);
+    const auto& p = *out.projection;
+    const Out ep{reinterpret_cast<const uint4*>(args.out), args.w.wts, out.gate, out.stride,
+                 out.dst + col};
+    const auto run = [&]<bool Full>() {
+        detail::fp8_mma_kernel<Geometry, Tile, Full, Out, Rows, false>
+            <<<blocks, Tile::kThreads, Tile::kSharedBytes, stream>>>(
+                p.codes, p.scales, p.weight.codes + col * kInter, p.weight.scales + col, T, ep,
+                Rows{});
+    };
+    if (T % Tile::kBlockTokens == 0) return run.template operator()<true>();
+    run.template operator()<false>();
+}
 
 // The full [T, 8, 2048] intermediate is 64 MiB at T=2048. Finish all
 // experts for one column range before recycling the same buffer, so the
@@ -1714,9 +1775,13 @@ void down_partial(Fp4Gemm2Args args, int max_tiles, int T, PartialOut out, cudaS
             <<<(Width / kFp4TN) * max_tiles, 256, kFp4Smem, stream>>>(args);
         CUDA_CHECK(cudaGetLastError());
         if (col == 0 && out.ready) CUDA_CHECK(cudaStreamWaitEvent(stream, out.ready, 0));
-        prefill_combine_partial_bf16_kernel<Width><<<blocks, kThreads, 0, stream>>>(
-            reinterpret_cast<const uint4*>(args.out), args.w.wts,
-            out.shared ? out.shared + col : nullptr, out.dst + col, T);
+        if (out.projection) {
+            launch_shared_combine<Width>(args, out, col, T, stream);
+        } else {
+            prefill_combine_partial_bf16_kernel<Width><<<blocks, kThreads, 0, stream>>>(
+                reinterpret_cast<const uint4*>(args.out), args.w.wts,
+                out.shared ? out.shared + col : nullptr, out.dst + col, T);
+        }
         CUDA_CHECK(cudaGetLastError());
         args.w_codes  += Width * (kInter / 2);
         args.w_scales += Width * (kInter / 16);
@@ -1952,7 +2017,7 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
                  const MoeNextGrNorm* next_gr, __nv_bfloat16* y_partial_out,
-                 cudaEvent_t y_shared_ready) {
+                 cudaEvent_t y_shared_ready, const MoeSharedProjection* projection) {
     if (T <= 0) return;
     if (y_partial_out != nullptr) {
         if (X != nullptr || next_gr != nullptr) {
@@ -1962,10 +2027,24 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     } else if (inj == nullptr || X == nullptr) {
         throw std::invalid_argument("moe_prefill: inj and X required when y_partial_out is null");
     }
-    if (T >= 512 && y_partial_out && experts.inter_dim == 256 &&
-        moe_tile_rows(T, ws.fp4_buf != nullptr) == 64) {
+    const bool compact = T >= 512 && y_partial_out && experts.inter_dim == 256 &&
+                         moe_tile_rows(T, ws.fp4_buf != nullptr) == 64;
+    if (projection) {
+        const auto aligned = [](const void* p, std::uintptr_t n) {
+            return p && (reinterpret_cast<std::uintptr_t>(p) & (n - 1)) == 0;
+        };
+        const auto& w = projection->weight;
+        if (!compact || y_shared || !router_logits || router_ld <= kExperts ||
+            !aligned(projection->codes, 16) || !aligned(projection->scales, alignof(float)) ||
+            !aligned(w.codes, 16) || !aligned(w.scales, 4) || w.n != kHidden ||
+            w.k != kMaxInter / 2) {
+            throw std::invalid_argument("moe_prefill: invalid compact shared projection");
+        }
+    }
+    if (compact) {
         return run_experts(x, router_logits, router_ld, T, experts, ws, stream,
-                           {y_shared, y_partial_out, y_shared_ready});
+                           {y_shared, y_partial_out, y_shared_ready, projection,
+                            projection ? router_logits + kExperts : nullptr, router_ld});
     }
     moe_prefill_routed(x, router_logits, router_ld, T, experts, ws, stream);
     if (y_shared_ready != nullptr) {

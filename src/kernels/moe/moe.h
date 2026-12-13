@@ -20,6 +20,7 @@
 //   w2_fac        f32  [256]              down_proj.weight_scale_2 per expert
 
 #include "core/model_dims.h"
+#include "kernels/linear/linear.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -111,16 +112,26 @@ struct MoeNextGrNorm {
     float* inj_out              = nullptr;  // FP32 [T][4] (may alias `inj`)
 };
 
+// TP=2 shared Down, quantized once and consumed with each routed column range.
+// Keep both A8 buffers alive until the last reduction on the caller's stream.
+struct MoeSharedProjection {
+    const std::uint8_t* codes;  // [T][256], 16-byte aligned
+    const float* scales;        // [4][T]
+    Fp8RowWeight weight;        // [2048][256]
+};
+
 // When `y_partial_out != nullptr` (requires `X == nullptr` and `next_gr == nullptr`), writes
 // BF16 [T][2048] (`routed_partial + y_shared`) directly to `y_partial_out` for TP=2 AllReduce.
-// Wait on `y_shared_ready`, if supplied, just before the first reduction reads `y_shared`.
+// For compact TP=2 at T >= 512, projection can replace y_shared. The shared gate is
+// router_logits[t][kExperts]. Wait on y_shared_ready before reading either input.
 // TP=2 prefill can reduce a column range at a time and recycle `ws.down` between ranges.
 // Zero host syncs; CUDA-graph capturable (used for batched decode M = 9..256 as well as prefill).
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
                  const MoeNextGrNorm* next_gr = nullptr, __nv_bfloat16* y_partial_out = nullptr,
-                 cudaEvent_t y_shared_ready = nullptr);
+                 cudaEvent_t y_shared_ready = nullptr,
+                 const MoeSharedProjection* projection = nullptr);
 
 // Split entrypoints for overlapping shared-expert GEMMs on `aux_stream` with routed MoE:
 //   1. `moe_prefill_routed` computes routing + grouped Up/Down into `ws.down` and `ws.wts`.
