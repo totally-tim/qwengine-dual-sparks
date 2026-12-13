@@ -189,7 +189,16 @@ string string::capitalize() const { return map_case(unicode::Case::Capitalize); 
 string string::titlecase() const { return map_case(unicode::Case::Title); }
 
 string string::strip(bool left, bool right, std::optional<const std::string_view> selected) const {
-    const auto text  = str();
+    const auto text = str();
+    if (!selected && std::all_of(text.begin(), text.end(),
+                                 [](unsigned char ch) { return ch < 0x80; })) {
+        std::size_t begin = 0, end = text.size();
+        if (left)
+            while (begin < end && unicode::whitespace(text[begin])) ++begin;
+        if (right)
+            while (end > begin && unicode::whitespace(text[end - 1])) --end;
+        return cut_bytes(begin, end);
+    }
     const auto chars = unicode::characters(text);
     const auto matching =
         selected ? unicode::characters(*selected) : std::vector<unicode::Character>{};

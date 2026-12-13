@@ -13,11 +13,12 @@ namespace jinja {
 
 
 static value_string exec_statements(const statements& stmts, context& ctx) {
-    auto result = mk_val<value_array>();
-    for (const auto& stmt : stmts) { result->push_back(stmt->execute(ctx)); }
-    // convert to string parts
-    value_string str = mk_val<value_string>();
-    gather_string_parts_recursive(result, str);
+    std::vector<value> rendered;
+    rendered.reserve(stmts.size());
+    for (const auto& stmt : stmts) rendered.push_back(stmt->execute(ctx));
+
+    auto str = mk_val<value_string>();
+    for (const auto& part : rendered) gather_string_parts_recursive(part, str);
     return str;
 }
 
@@ -181,6 +182,7 @@ value binary_expression::execute_impl(context& ctx) {
             auto& left_arr  = left_val->as_array();
             auto& right_arr = right_val->as_array();
             auto result     = mk_val<value_array>();
+            result->val_arr.reserve(left_arr.size() + right_arr.size());
             for (const auto& item : left_arr) { result->push_back(item); }
             for (const auto& item : right_arr) { result->push_back(item); }
             return result;
@@ -197,9 +199,8 @@ value binary_expression::execute_impl(context& ctx) {
 
     // String concatenation with ~ and +
     if (is_val<value_string>(left_val) && is_val<value_string>(right_val) && op.value == "+") {
-        auto output  = left_val->as_string().append(right_val->as_string());
-        auto res     = mk_val<value_string>();
-        res->val_str = std::move(output);
+        auto res = mk_val<value_string>(left_val->val_str);
+        res->val_str.append(right_val->val_str);
         return res;
     }
 
@@ -249,8 +250,8 @@ value binary_expression::execute_impl(context& ctx) {
 static value try_builtin_func(context& ctx, const std::string& name, value& input,
                               bool undef_on_missing = false) {
 
-    auto builtins = input->get_builtins();
-    auto it       = builtins.find(name);
+    const auto& builtins = input->get_builtins();
+    const auto it        = builtins.find(name);
     if (it != builtins.end()) { return mk_val<value_func>(name, it->second, input); }
     if (undef_on_missing) { return mk_val<value_undefined>(name); }
     throw std::runtime_error("Unknown (built-in) filter '" + name + "' for type " + input->type());
@@ -369,18 +370,25 @@ value unary_expression::execute_impl(context& ctx) {
 }
 
 value if_statement::execute_impl(context& ctx) {
-    value test_val = test->execute(ctx);
+    const auto test_val = test->execute(ctx);
+    return exec_statements(test_val->as_bool() ? body : alternate, ctx);
+}
 
-    auto out = mk_val<value_array>();
-    if (test_val->as_bool()) {
-        for (auto& stmt : body) { out->push_back(stmt->execute(ctx)); }
-    } else {
-        for (auto& stmt : alternate) { out->push_back(stmt->execute(ctx)); }
-    }
-    // convert to string parts
-    value_string str = mk_val<value_string>();
-    gather_string_parts_recursive(out, str);
-    return str;
+// Copies of a scope must observe the same loop object, including any field assignments.
+value context::loop_binding::get() {
+    if (object) return object;
+    object = mk_val<value_object>();
+    object->has_builtins = false;
+    object->insert("index", mk_val<value_int>(index + 1));
+    object->insert("index0", mk_val<value_int>(index));
+    object->insert("revindex", mk_val<value_int>(size - index));
+    object->insert("revindex0", mk_val<value_int>(size - index - 1));
+    object->insert("first", mk_val<value_bool>(index == 0));
+    object->insert("last", mk_val<value_bool>(index == size - 1));
+    object->insert("length", mk_val<value_int>(size));
+    object->insert("previtem", previous ? previous : mk_val<value_undefined>("previtem"));
+    object->insert("nextitem", next ? next : mk_val<value_undefined>("nextitem"));
+    return object;
 }
 
 value for_statement::execute_impl(context& ctx) {
@@ -434,8 +442,6 @@ value for_statement::execute_impl(context& ctx) {
 
     std::vector<value> filtered_items;
     for (size_t i = 0; i < items.size(); ++i) {
-        context loop_scope(scope);
-
         value current = items[i];
 
         std::function<void(context&)> scope_update_fn = [](context&) { /* no-op */ };
@@ -482,33 +488,20 @@ value for_statement::execute_impl(context& ctx) {
         }
 
         if (select_expr && test_expr) {
+            context loop_scope(scope);
             scope_update_fn(loop_scope);
             value test_val = test_expr->execute(loop_scope);
             if (!test_val->as_bool()) { continue; }
         }
         filtered_items.push_back(current);
-        scope_update_fns.push_back(scope_update_fn);
+        scope_update_fns.push_back(std::move(scope_update_fn));
     }
 
     auto result = mk_val<value_array>();
 
     bool noIteration = true;
     for (size_t i = 0; i < filtered_items.size(); i++) {
-        value_object loop_obj  = mk_val<value_object>();
-        loop_obj->has_builtins = false; // loop object has no builtins
-        loop_obj->insert("index", mk_val<value_int>(i + 1));
-        loop_obj->insert("index0", mk_val<value_int>(i));
-        loop_obj->insert("revindex", mk_val<value_int>(filtered_items.size() - i));
-        loop_obj->insert("revindex0", mk_val<value_int>(filtered_items.size() - i - 1));
-        loop_obj->insert("first", mk_val<value_bool>(i == 0));
-        loop_obj->insert("last", mk_val<value_bool>(i == filtered_items.size() - 1));
-        loop_obj->insert("length", mk_val<value_int>(filtered_items.size()));
-        loop_obj->insert("previtem",
-                         i > 0 ? filtered_items[i - 1] : mk_val<value_undefined>("previtem"));
-        loop_obj->insert("nextitem", i < filtered_items.size() - 1
-                                         ? filtered_items[i + 1]
-                                         : mk_val<value_undefined>("nextitem"));
-        scope.set_val("loop", loop_obj);
+        scope.set_loop(i, filtered_items);
         scope_update_fns[i](scope);
         try {
             for (auto& stmt : body) {
@@ -712,8 +705,7 @@ value member_expression::execute_impl(context& ctx) {
         if (!is_stmt<identifier>(this->property)) {
             throw std::runtime_error("Static member property must be an identifier");
         }
-        property         = mk_val<value_string>(cast_stmt<identifier>(this->property)->val);
-        std::string prop = property->as_string().str();
+        const auto& prop = cast_stmt<identifier>(this->property)->val;
 
         // behavior of jinja2: obj having prop as a built-in function AND 'prop', as an object key,
         // then obj.prop returns the built-in function, not the property value.
@@ -723,7 +715,7 @@ value member_expression::execute_impl(context& ctx) {
 
         value val = try_builtin_func(ctx, prop, object, true);
         if (!is_val<value_undefined>(val)) { return val; }
-        // else, fallthrough to normal property access below
+        property = mk_val<value_string>(prop);
     }
 
     value val = mk_val<value_undefined>("object_property");

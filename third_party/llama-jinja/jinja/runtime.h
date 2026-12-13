@@ -8,6 +8,8 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace jinja {
@@ -60,65 +62,70 @@ struct context {
 
     visitor_fn visitor;
 
-    // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
-        env               = mk_val<value_object>();
-        env->has_builtins = false; // context object has no builtins
-        env->insert("true", mk_val<value_bool>(true));
-        env->insert("True", mk_val<value_bool>(true));
-        env->insert("false", mk_val<value_bool>(false));
-        env->insert("False", mk_val<value_bool>(false));
-        env->insert("none", mk_val<value_none>());
-        env->insert("None", mk_val<value_none>());
-        current_time = std::time(nullptr);
-    }
+    // Retain both neighbors so a captured macro can read them after iteration ends.
+    struct loop_binding {
+        size_t index, size;
+        value previous, next;
+        value_object object;
+        loop_binding(size_t i, const std::vector<value>& items)
+            : index(i), size(items.size()), previous(i ? items[i - 1] : nullptr),
+              next(i + 1 < size ? items[i + 1] : nullptr) {}
+        value get();
+    };
 
-    ~context() = default;
+    // Variable names are strings. Template objects still use ordered, typed keys.
+    using binding = std::variant<value, std::shared_ptr<loop_binding>>;
+    using environment = std::unordered_map<std::string, binding>;
+    using scope_ptr = std::shared_ptr<environment>;
+
+    // src is optional, used for error reporting
+    context(std::string src = "")
+        : src(std::make_shared<std::string>(std::move(src))), current_time(std::time(nullptr)),
+          env(std::make_shared<environment>()) {
+        set_val("true", mk_val<value_bool>(true));
+        set_val("True", mk_val<value_bool>(true));
+        set_val("false", mk_val<value_bool>(false));
+        set_val("False", mk_val<value_bool>(false));
+        set_val("none", mk_val<value_none>());
+        set_val("None", mk_val<value_none>());
+    }
 
     // Keep macro definition scopes alive for this render. Callables refer back weakly,
     // so an environment containing its own macro does not form an ownership cycle.
-    std::weak_ptr<value_object_t> capture_scope() {
+    std::weak_ptr<environment> capture_scope() {
         captured_scopes->push_back(env);
         return env;
     }
 
-    std::weak_ptr<value_object_t> current_scope() const { return env; }
+    std::weak_ptr<environment> current_scope() const { return env; }
 
-    context(const context& caller, const std::weak_ptr<value_object_t>& lexical_scope) : context() {
+    context(const context& caller, const std::weak_ptr<environment>& lexical_scope)
+        : src(caller.src), current_time(caller.current_time), checkpoint(caller.checkpoint),
+          captured_scopes(caller.captured_scopes) {
         const auto scope = lexical_scope.lock();
         if (!scope) throw std::runtime_error("macro definition scope has expired");
-        for (const auto& pair : scope->as_ordered_object()) set_val(pair.first, pair.second);
-        current_time    = caller.current_time;
-        checkpoint      = caller.checkpoint;
-        src             = caller.src;
-        captured_scopes = caller.captured_scopes;
+        env = std::make_shared<environment>(*scope);
     }
 
-    context(const context& parent) : context() {
-        // inherit variables (for example, when entering a new scope)
-        auto& pvar = parent.env->as_ordered_object();
-        for (const auto& pair : pvar) { set_val(pair.first, pair.second); }
-        current_time    = parent.current_time;
-        checkpoint      = parent.checkpoint;
-        src             = parent.src;
-        captured_scopes = parent.captured_scopes;
+    context(const context& parent) : context(parent, parent.env) {}
+
+    value get_val(const std::string& name) const {
+        const auto it = env->find(name);
+        if (it == env->end()) return mk_val<value_undefined>(name);
+        if (const auto* v = std::get_if<value>(&it->second)) return *v;
+        return std::get<std::shared_ptr<loop_binding>>(it->second)->get();
     }
 
-    value get_val(const std::string& name) {
-        value default_val = mk_val<value_undefined>(name);
-        return env->at(name, default_val);
+    void set_val(const std::string& name, const value& val) { env->insert_or_assign(name, val); }
+
+    void set_loop(size_t index, const std::vector<value>& items) {
+        env->insert_or_assign("loop", std::make_shared<loop_binding>(index, items));
     }
-
-    void set_val(const std::string& name, const value& val) { env->insert(name, val); }
-
-    void set_val(const value& name, const value& val) { env->insert(name, val); }
-
-    void print_vars() const { printf("Context Variables:\n%s\n", value_to_json(env, 2).c_str()); }
 
 private:
-    value_object env;
-    std::shared_ptr<std::vector<value_object>> captured_scopes =
-        std::make_shared<std::vector<value_object>>();
+    scope_ptr env;
+    std::shared_ptr<std::vector<scope_ptr>> captured_scopes =
+        std::make_shared<std::vector<scope_ptr>>();
 };
 
 // utils for visiting AST nodes
@@ -183,6 +190,7 @@ struct output_statement : public statement {
 
     value execute_impl(context& ctx) override {
         const auto result = operand->execute(ctx);
+        if (is_val<value_string>(result)) return result;
         return mk_val<value_string>(result->as_string());
     }
 };
@@ -775,7 +783,7 @@ static void gather_string_parts_recursive(const value& val, value_string& parts)
         std::string str_val = val->as_string().str();
         parts->val_str.append(str_val);
     } else if (is_val<value_array>(val)) {
-        auto items = cast_val<value_array>(val)->as_array();
+        const auto& items = cast_val<value_array>(val)->as_array();
         for (const auto& item : items) { gather_string_parts_recursive(item, parts); }
     }
 }

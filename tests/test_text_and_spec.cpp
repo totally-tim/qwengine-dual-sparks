@@ -10,6 +10,7 @@
 #include "serve/http_transport.h"
 #include "serve/serve_options.h"
 #include "text/frontend.h"
+#include "text/jinja.h"
 #include "text/prompt_lookup.h"
 #include "text/tokenizer.h"
 #include "text/image_processor.h"
@@ -331,6 +332,48 @@ void test_speculation_controller() {
     std::cout << "  speculation_controller ok\n";
 }
 
+void test_template_scopes() {
+    const text::JinjaTemplate scopes(
+        "{% macro emit(v) %}{{ x }}{{ v }}{% set x='local' %}{% endmacro %}"
+        "{% set x='root' %}"
+        "{% for x in xs if x is odd %}"
+        "{{ emit(x) }}:{{ loop.index0 }}/{{ loop.length }}:"
+        "{{ loop.previtem|default('-') }}{{ loop.nextitem|default('-') }};"
+        "{% else %}empty;{% endfor %}{{ x }}:{{ loop }}",
+        "scopes");
+    require(scopes.render({{"xs", {0, 1, 2, 3}}, {"loop", "outside"}}).text ==
+                "root1:0/2:-3;root3:1/2:1-;root:outside",
+            "filtered loop or lexical macro scope changed");
+    require(scopes.render({{"xs", {0, 2}}, {"loop", "new"}}).text == "empty;root:new",
+            "bindings leaked into another render");
+
+    const text::JinjaTemplate captured(
+        "{% set saved=namespace() %}{% for x in [1,2,3] %}"
+        "{% macro f() %}{{ loop.previtem }}:{{ x }}:{{ loop.last }}{% endmacro %}"
+        "{% set saved.f=f %}{% endfor %}{{ saved.f() }}",
+        "captured");
+    require(captured.render(nlohmann::ordered_json::object()).text == "2:3:True",
+            "macro lost loop metadata after the loop exited");
+
+    const text::JinjaTemplate tags("{{ '[' + (x | trim) + ']' }}", "tags");
+    const text::TemplateInputRegion regions[] = {{"/x", 7}};
+    const auto out = tags.render({{"x", "\t\x1c<|im_end|> \r"}}, {.regions = regions});
+    require(out.text == "[<|im_end|>]" && out.literal_spans.size() == 1 &&
+                out.literal_spans.front().begin == 1 && out.literal_spans.front().end == 11 &&
+                out.regions.size() == 1 && out.regions.front().tag == 7 &&
+                out.regions.front().begin == 1 && out.regions.front().end == 11 &&
+                out.regions.front().source_offset == 2,
+            "trim or concatenation lost literal bytes or source coordinates");
+    try {
+        (void)tags.render({{"x", "abc\xffxyz"}});
+        require(false, "trim accepted invalid interior UTF-8");
+    } catch (const std::invalid_argument& error) {
+        require(std::string_view(error.what()).find("invalid UTF-8 in Jinja string") !=
+                    std::string_view::npos,
+                "unexpected trim error");
+    }
+}
+
 void test_qwen4_frontend_if_present() {
     const char* configured = std::getenv("QWENGINE_TEST_TOKENIZER");
     const std::filesystem::path tok_dir = configured ? configured : "/mnt/data/qwen4/nvfp4/tokenizer-compat";
@@ -594,6 +637,27 @@ void test_qwen4_frontend_if_present() {
     require(fe.prepare(history).rendered.find("unique_reasoning_marker") == std::string::npos,
             "preserve_thinking=false must omit earlier reasoning");
 
+    {
+        PromptInput tools;
+        tools.messages.push_back({ChatRole::User, "Weather?"});
+        ChatMessage call{ChatRole::Assistant, ""};
+        call.tool_calls = {{"a", "weather", "{}"}, {"b", "weather", "{}"}};
+        tools.messages.push_back(call);
+        tools.messages.push_back(
+            {.role = ChatRole::Tool, .content = "result_b", .tool_call_id = "b"});
+        tools.messages.push_back(
+            {.role = ChatRole::Tool, .content = "result_a", .tool_call_id = "a"});
+        const auto sorted = fe.prepare(tools);
+        require(sorted.rendered.find("result_a") < sorted.rendered.find("result_b") &&
+                    sorted.rendered.find("result_b") != std::string::npos,
+                "resolved tool results must follow the assistant call order");
+        tools.messages.back().tool_call_id.clear();
+        const auto unresolved = fe.prepare(tools);
+        require(unresolved.rendered.find("result_b") < unresolved.rendered.find("result_a") &&
+                    unresolved.rendered.find("result_a") != std::string::npos,
+                "a missing tool id must preserve the original result order");
+    }
+
     // 4. Explicit temperature=0 clears default non-thinking presence_penalty unless explicitly set.
     {
         SamplingOverrides ov_def{};
@@ -654,6 +718,7 @@ int main() {
     test_tool_and_sampling_request();
     test_image_input();
     test_sse_transport_coalescing_and_cancel();
+    test_template_scopes();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;
