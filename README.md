@@ -12,11 +12,80 @@ This is a fork of [satellitedown/qwengine](https://github.com/satellitedown/qwen
 - `response_format` with `json_object` and `json_schema`. Verification follows the grammar through each draft token, including a token that ends reasoning and starts the answer.
 - `tool_choice` set to `required` or a named function is enforced by logit masking. Also `repetition_penalty`, a `thinking_budget` that closes the reasoning block before the limit, and parallel tool calls.
 - Recurrent-depth looping (`--loop`) at TP=2. With `--loop-xhigh-only`, requests run one pass unless they ask for `reasoning_effort: xhigh` or set `loop_depth`.
-- Qwen4-VL image input with 3D mRoPE. Both Sparks share the vision encoder's attention and feed-forward work.
+- Qwen4-VL image input with 3D mRoPE. Both Sparks share the vision encoder's attention and feed-forward work. The scheduler can serve text between portions of a large image. Once prefill finishes, the engine releases the BF16 patches and keeps resized RGB pixels for replay if it needs to preempt the request.
 - FP8 activation quantization for the A8 GEMMs now uses full-range block-64 E4M3 scales and FP32 MMA accumulation. The previous FP16-accumulated path underflowed on long prefills.
 - SGLang-compatible `/metrics`, `/get_server_info`, `/get_load` and `/tokenize` endpoints, and an idle heartbeat between ranks so rank 0 stops serving when rank 1 dies.
 
 ## Measured on two DGX Sparks
+
+### Multi-session throughput
+
+We compared `b3c1718` and `89a9250` on the same pair with the [TP=2 settings below](#run-on-two-sparks). The [session benchmark](scripts/bench_tp2.py) sent three cold prompts of about 21,000 tokens each, followed by 17 waves with one to six simultaneous streams. It used low reasoning effort, temperatures of 0 and 1, and 672 output tokens per request.
+
+Each build ran first in four of eight pairs. We restarted both ranks for every run. Before timing, we asked Linux to drop the weight-only shards from the page cache and read the embedding shards into it. We matched the prompt hashes and cached token counts for each request. The GPU thermal slowdown counters stayed flat during timing.
+
+| Segment | `b3c1718` tok/s | `89a9250` tok/s | Median paired change | `b3c1718` p95 TTFT (s) | `89a9250` p95 TTFT (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First wave | 84.0 | 98.6 | +18.3% | 20.004 | 17.012 |
+| 17 follow-up waves | 254.7 | 336.7 | +33.0% | 0.483 | 0.259 |
+| Follow-ups with three streams | 233.3 | 337.0 | +45.3% | 0.444 | 0.205 |
+| Full run | 228.8 | 296.9 | +30.3% | 2.796 | 1.964 |
+
+Each build generated 290,304 tokens across 432 requests. Rates include time to first token (TTFT) and count reasoning. `89a9250` won all eight full runs (two-sided exact sign test `p=0.0078125`).
+
+This workload measures speed. Only 121 streams on `b3c1718` and 112 on `89a9250` started a visible answer before the limit. The rest spent all 672 tokens on reasoning. None of the 120 greedy replies matched byte for byte across builds.
+
+See [the reproduction steps](#verify-and-benchmark-a-pair) for the session command and paired comparison.
+
+### Code generation by concurrency
+
+The same client generated 384 tokens per stream with reasoning off and temperature zero. It reused prompts across successive waves. We ran each of the six possible launch orders once, with a fresh pair for each build. The table shows median aggregate tokens/s including the first token. The last column compares `89a9250` with `b3c1718` within each launch order.
+
+| Streams | `b3c1718` | `623163a` | `89a9250` | Median paired change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 211.1 | 251.6 | 254.3 | +20.5% |
+| 2 | 320.3 | 376.5 | 380.5 | +18.8% |
+| 3 | 308.1 | 477.6 | 478.2 | +56.5% |
+| 4 | 426.3 | 571.5 | 573.1 | +34.3% |
+| 8 | 617.0 | 770.6 | 780.5 | +26.1% |
+| 16 | 977.5 | 1,172.1 | 1,186.5 | +21.5% |
+| 24 | 1,224.3 | 1,437.3 | 1,457.2 | +18.0% |
+| 32 | 1,416.3 | 1,626.7 | 1,633.9 | +15.4% |
+
+To reproduce, start a fresh pair and run `python3 scripts/bench_tp2.py "${server[@]}" --prompt code --tokens 384 --concurrency 1 2 3 4 8 16 24 32`.
+
+### Text during image processing
+
+In eight pairs of fresh launches of `623163a` and `89a9250` we streamed
+768 code tokens while the other request identified four colors in a square
+image. When text started first, we sent the image 180 ms after the first
+streamed text. Otherwise the text request started 270 ms after the 2,048 px
+image or 650 ms after the 4,096 px image. Both GPUs cooled to 60 °C or
+below before each 4,096 px case. The slowdown counters stayed flat during
+all timed requests. Numbers are medians, with `623163a` on the left.
+
+| Side (px) | First request | Text TTFT (ms) | Longest text gap (ms) | Image reply (s) | Both done (s) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2,048 | Text | 44 to 43 | 585 to 112 | 2.32 to 2.70 | 4.13 to 4.12 |
+| 2,048 | Image | 485 to 63 | 84 to 108 | 1.74 to 2.50 | 3.89 to 4.24 |
+| 4,096 | Text | 43 to 42 | 5,032 to 117 | 11.42 to 9.12 | 11.67 to 9.35 |
+| 4,096 | Image | 4,675 to 60 | 84 to 70 | 10.78 to 9.51 | 11.50 to 9.51 |
+
+All 32 pairs returned the expected quadrant colors with identical image
+answers and text digests. With text first, the 4,096 px stall fell by
+97.7%. With the 2,048 px image first, text began 422 ms sooner, but
+the image response took 0.76 s longer. Both requests finished 0.35 s
+later in that case.
+
+The [overlap benchmark](scripts/bench_vision.py) reproduces these requests. For each size (`--size 2048` then `--size 4096`), run `--first text` followed by `--first image`. Use the same trial number for all four calls, then restart both ranks and increment the trial. The client checks quadrant colors, timing overlap, token counts, cold cache and server counters.
+
+### Retrieval and cache pressure
+
+In one live run of `check_tp2.py --vision --long --churn` on `89a9250`, the model recovered all three IDs from a 1,023,994-token prompt. The cold response took 122.62 s including generation. The repeat reused 1,023,936 tokens and finished in 0.855 s.
+
+Five unrelated scans processed 5,119,845 tokens against a 4,980,736-token cache. The engine evicted 1,790,336 tokens during the scans. Afterward, all eight previously warmed sessions returned all three IDs each and reused 99.88% of their combined prompt tokens. Other requests reached the server during this check.
+
+### Earlier Spark benchmark
 
 We ran [the Qwen4 Spark benchmark](https://github.com/claidler/qwen4-35b-a3b-dgx-spark/blob/ee317684887a06d1b357a7f11bbb6fb6eb44e5cc/bench_qwen4.py) on the same pair with Qwen4-35B-A3B-NVFP4, DFlash2 and K8V8. We restarted both ranks for each run and alternated which build went first. The table shows each build's median across eight runs. The last column takes the median of the eight percentage changes within pairs.
 
@@ -162,7 +231,11 @@ With these flags the server sized its KV cache to 4,980,736 tokens. `--kv-pages`
 
 To add recurrent-depth looping, pass the same Open-Channel v4 adapter directory to both ranks with `--loop /path/to/adapter`, for example [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B). Add `--loop-xhigh-only` to keep ordinary requests at one pass.
 
+If preparing an image would exceed the process budget, the server returns HTTP 429 (`server_overloaded`). Retry after earlier image requests finish. The budget covers 4 GiB of image work plus 192 MiB for replay. Leave headroom for incoming HTTP bodies and decoder allocations.
+
 While idle, rank 0 pings rank 1 every 3 seconds. If rank 1 does not answer within 9 seconds, rank 0 marks itself unavailable, returns 503 on `/health` for one second and exits so a supervisor can restart the pair.
+
+Before upgrading or reverting, drain requests, send `SIGTERM` to rank 0 and wait for both processes to exit. Rank 1 acknowledges shutdown after its GPU stream finishes. Sending the signal during a request can interrupt the response.
 
 ## Verify and benchmark a pair
 
@@ -174,6 +247,7 @@ python3 scripts/check_tp2.py "${server[@]}" --vision --long --churn
 python3 scripts/bench_tp2.py "${server[@]}" --concurrency 1 3 4 8 16 24 32
 python3 scripts/bench_tp2.py "${server[@]}" --sessions
 python3 scripts/bench_tp2.py "${server[@]}" --concurrency 4 --mixed
+python3 scripts/bench_vision.py "${server[@]}" --trial 1 --size 4096 --first image
 ```
 
 The checks cover tool calls, structured output, images, cold and cached retrieval through one million tokens, and eight sessions under cache pressure. They verify the served model ID. The tool checks never execute a function.
