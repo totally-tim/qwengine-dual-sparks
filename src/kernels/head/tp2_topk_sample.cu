@@ -344,7 +344,7 @@ __global__ __launch_bounds__(32) void head_sample_from_merged_topk_kernel(
     if (sampled_probs != nullptr) sampled_probs[t] = prob[picked_j];
 }
 
-#ifdef QWENGINE_GB10_VERIFY_TOPK
+#ifdef QWENGINE_GB10
 using VerifyKey = unsigned long long;
 constexpr int kVerifyVocab = dims::kVocab / 2;
 static_assert(kLocalTopKWarps == 8 && kVerifyVocab % 32 == 0);
@@ -557,7 +557,7 @@ void head_verify_topk(const float* logits, std::int32_t rows, std::int32_t local
     if (!cfgs || width <= 0 || rows % width != 0)
         throw std::invalid_argument("head_verify_topk: invalid configuration or width");
     auto* partial = static_cast<unsigned long long*>(workspace);
-#ifdef QWENGINE_GB10_VERIFY_TOPK
+#ifdef QWENGINE_GB10
     constexpr int splits = 32;
     const auto needed = std::size_t(rows) * splits * kSamplerCandidateCap * sizeof(VerifyKey);
     if (rows <= 32 && local_vocab == kVerifyVocab && k == kSamplerCandidateCap && partial &&

@@ -473,7 +473,7 @@ void gdn_fold_tree(const GdnStatePool& pool, const GdnRecords& records,
     p.layer_end    = layer_end;
     p.width        = width;
     p.batch_size   = 1;
-#ifdef QWENGINE_GB10_TREE_FOLD
+#ifdef QWENGINE_GB10
     if (pool.tp_size == 2 && ctas > 0) {
         CUDA_CHECK(pdl_launch(gdn::gdn_fold_head_tree_kernel<2>, dim3(ctas), kBlock, 0, stream, p));
         return;

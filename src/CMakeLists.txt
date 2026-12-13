@@ -6,6 +6,11 @@
 #   model    -> qwengine_model
 #   engine   -> qwengine_engine
 #   serve    -> qwengine_serve
+
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "121a")
+  add_compile_definitions(QWENGINE_GB10=1)
+endif()
+
 foreach(component core comm cache kernels io text model engine serve)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${component}/CMakeLists.txt)
     add_subdirectory(${component})

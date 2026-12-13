@@ -177,7 +177,7 @@ __device__ __forceinline__ float dot8(const float (&w)[kFuseValues], const uint4
     return a;
 }
 
-#ifdef QWENGINE_GB10_GR_TILES
+#ifdef QWENGINE_GB10
 // On GB10, repeating normalization in every cluster costs more than a separate
 // pass once the verify window exceeds four rows.
 template <int Tokens>

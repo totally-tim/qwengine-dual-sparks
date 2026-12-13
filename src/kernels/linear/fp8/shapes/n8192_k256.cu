@@ -15,7 +15,7 @@ using C4   = Fp8SimtSchedule<2, 4, 8, 4, 1, Fp8SimtActivationAccess::TokenPacked
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 8>;
 using C8   = Fp8SimtSchedule<2, 4, 8, 8, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4>;
-#ifdef QWENGINE_GB10_GR_TILES
+#ifdef QWENGINE_GB10
 // One warp owns the four rows needed to mix a feature. K fits in a single phase.
 using C16  = Fp8SimtSchedule<1, 4, 8, 16, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4>;

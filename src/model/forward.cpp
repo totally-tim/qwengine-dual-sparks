@@ -150,7 +150,7 @@ ResolvedStepLoop resolve_step_loop(const LoopWeights* lw, int32_t depth_override
 }  // namespace
 
 bool Forward::supports_wide_lookup(int32_t width) const {
-#ifdef QWENGINE_GB10_WIDE_LOOKUP
+#ifdef QWENGINE_GB10
     if (ctx_.tp_size != 2 || ctx_.dense_bf16 || ctx_.fp8_path != k::Fp8LinearPath::Auto ||
         moe_decode_max_m() < width) {
         return false;

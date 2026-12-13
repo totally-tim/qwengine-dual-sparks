@@ -26,7 +26,7 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
 }
 void launch_a16(const Fp8Call& call) {
     constexpr auto small = launch_fp8_a16_chunks<16, select_a16, Geometry>;
-#ifdef QWENGINE_GB10_SHARED_GATE_TILE
+#ifdef QWENGINE_GB10
     // At 17–32 tokens, the standard tile launches just 16 CTAs on 48 SMs.
     if (call.tokens > 16 && call.tokens <= 32) {
         using Tile = Fp8A16GemmSchedule<16, 16, 128, 16, 8, 2, 4>;

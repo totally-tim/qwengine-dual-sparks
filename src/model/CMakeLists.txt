@@ -16,9 +16,6 @@ set(QWENGINE_MODEL_SOURCES
 )
 
 add_library(qwengine_model STATIC ${QWENGINE_MODEL_SOURCES})
-if(CMAKE_CUDA_ARCHITECTURES STREQUAL "121a")
-  set_source_files_properties(forward.cpp PROPERTIES COMPILE_DEFINITIONS QWENGINE_GB10_WIDE_LOOKUP=1)
-endif()
 qwengine_cuda_target(qwengine_model)
 qwengine_internal_includes(qwengine_model)
 target_link_libraries(qwengine_model PUBLIC qwengine_core qwengine_comm qwengine_io qwengine_kernels spdlog::spdlog)
