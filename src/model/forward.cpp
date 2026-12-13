@@ -1228,6 +1228,30 @@ void Forward::split_index(const QsaLayerState& state, const int32_t* positions, 
     k::indexer_merge_partitions(local, peer, rows, ws.selected, stream);
 }
 
+void Forward::batched_index_score(const QsaLayerState& state, const BatchStepIo& bio,
+                                   cudaStream_t s) {
+    if (bio.index_mode == IndexMode::KeysOnly) return;
+    if (bio.index_mode == IndexMode::Split) {
+        return split_index(state, bio.positions, bio.block_tables, bio.max_pages_per_seq, bio.B,
+                           bio.T_per_seq, s);
+    }
+    auto& ws = *ctx_.ws;
+    k::indexer_score_topk_batched(ws.q_idx, state.block_keys, bio.positions, bio.block_tables,
+                                  bio.max_pages_per_seq, bio.B, bio.T_per_seq,
+                                  ctx_.state->max_blocks(), ws.score_ws, ws.score_ws_bytes,
+                                  ws.selected, ws.counts, s);
+}
+
+void Forward::batched_attention(const QsaLayerState& state, const BatchStepIo& bio,
+                                cudaStream_t s) {
+    auto& ws             = *ctx_.ws;
+    const bool keys_only = bio.index_mode == IndexMode::KeysOnly;
+    k::qsa_attention_batched(state.kv, ws.q, ws.qkv, bio.positions,
+                             keys_only ? nullptr : ws.selected, keys_only ? nullptr : ws.counts,
+                             bio.block_tables, bio.max_pages_per_seq, bio.B, bio.T_per_seq,
+                             ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
+}
+
 void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int32_t loop_pass,
                           const GrWeights* next_mlp_gr) {
     Workspace& ws           = *ctx_.ws;
@@ -1237,7 +1261,6 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
     __nv_bfloat16* rings    = ctx_.state->indexer_rings(cache);
     const int32_t M         = bio.B * bio.T_per_seq;
     const int32_t tp        = ctx_.tp_size;
-    const int32_t max_blk   = ctx_.state->max_blocks();
     const Pass pass         = bio.is_verify ? Pass::Verify : Pass::Decode;
     const cudaStream_t aux  = fork_aux(pass, M, s);
     const bool keys_only = bio.index_mode == IndexMode::KeysOnly;
@@ -1254,14 +1277,7 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
                                    bio.max_pages_per_seq, bio.B, bio.T_per_seq, w.idx_q_norm.data,
                                    w.idx_k_norm.data, rings, st.block_keys, queries, stream,
                                    bio.rope_deltas);
-        if (keys_only) return;
-        if (bio.index_mode == IndexMode::Split) {
-            return split_index(st, bio.positions, bio.block_tables, bio.max_pages_per_seq,
-                               bio.B, bio.T_per_seq, stream);
-        }
-        k::indexer_score_topk_batched(ws.q_idx, st.block_keys, bio.positions, bio.block_tables,
-                                      bio.max_pages_per_seq, bio.B, bio.T_per_seq, max_blk,
-                                      ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, stream);
+        batched_index_score(st, bio, stream);
     };
     if (aux) {
         project_index(aux);
@@ -1277,10 +1293,7 @@ void Forward::batched_qsa(int32_t l, const BatchStepIo& bio, cudaStream_t s, int
     } else {
         prepare_index(s);
     }
-    k::qsa_attention_batched(st.kv, ws.q, ws.qkv, bio.positions,
-                             keys_only ? nullptr : ws.selected, keys_only ? nullptr : ws.counts,
-                             bio.block_tables, bio.max_pages_per_seq, bio.B, bio.T_per_seq,
-                             ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
+    batched_attention(st, bio, s);
     if (tp == 1) {
         dense(ws.attn, M, w.o, k::linear_gr_write(ws.X, ws.inj), s);
     } else {

@@ -27,29 +27,27 @@
 namespace qwengine::model {
 namespace k = qwengine::kernels;
 
-namespace {
-
-// Only very long histories repay a 512-pair exchange per verification row.
 // Base the choice on the shared step plan so both ranks replay the same collectives.
-constexpr int kSplitIndexTokens = 262144;
-
-#ifdef QWENGINE_GB10
-constexpr bool kDenseIndex = true;
-#else
-constexpr bool kDenseIndex = false;
-#endif
-
-constexpr IndexMode index_mode(int32_t tp, int32_t rows, int32_t width, int32_t max_position) {
+IndexMode BatchStepRunner::index_mode(int32_t tp, int32_t rows, int32_t width,
+                                      int32_t max_position) noexcept {
     if (tp != 2 || rows > k::kIndexerQueryChunk) return IndexMode::Local;
+    // Only very long histories repay a 512-pair exchange per verification row.
+    constexpr int kSplitIndexTokens = 262144;
     if (max_position >= kSplitIndexTokens) return IndexMode::Split;
+#ifdef QWENGINE_GB10
     // A dense query uses every causal key. Keep updating the raw ring and
     // normalized block keys in case the next step crosses the sparse boundary.
-    if (kDenseIndex && rows <= k::kLinearBf16GemvMaxTokens && max_position >= 0 &&
+    if (rows <= k::kLinearBf16GemvMaxTokens && max_position >= 0 &&
         max_position <= dims::kQsaMaxKeys - width) {
         return IndexMode::KeysOnly;
     }
+#else
+    (void)width;
+#endif
     return IndexMode::Local;
 }
+
+namespace {
 
 constexpr std::size_t kAlign = 256;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }

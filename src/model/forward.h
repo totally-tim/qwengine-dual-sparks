@@ -229,6 +229,8 @@ public:
     // Runs embed + all 40 layers + final_mixer + lm_head -> ws.logits [B*T][V_local].
     void batched_step(const BatchStepIo& bio, cudaStream_t s);
     void batched_ple(const BatchStepIo& bio, cudaStream_t s);
+    void batched_index_score(const QsaLayerState& state, const BatchStepIo& bio, cudaStream_t s);
+    void batched_attention(const QsaLayerState& state, const BatchStepIo& bio, cudaStream_t s);
 
     // Packed multi-request short prefill across K text-only sequences (M_total = sum(T_k)).
     // Final rows are sorted by position and gathered into ws.X_mtp in that order.

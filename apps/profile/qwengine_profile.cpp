@@ -726,28 +726,24 @@ void profile_batch_matrix(ModelRuntime& rt, int32_t ctx_pos, int iters) {
         bio.ple_history_dev   = st.ple_history_dev();
         bio.is_verify         = (T > 1);
         bio.capture_dflash    = rt.has_dflash();
+        bio.index_mode        = BatchStepRunner::index_mode(rt.tp_size(), M, T, ctx_pos);
 
         std::map<std::string, double> us;
         const int n_it = std::max(iters, 8);
         for (int it = 0; it < n_it; ++it) {
             us["01_batched_step_40L_lmhead"] += timer.measure_us(s, [&] { fwd.batched_step(bio, s); });
-            us["01a_qsa_idx_score_x10"] += timer.measure_us(s, [&] {
-                for (int32_t l = 0; l < dims::kLayers; ++l) {
-                    if (!wts.layer(l).qsa) continue;
-                    const QsaLayerState& qst = st.qsa(dims::qsa_index(l));
-                    k::indexer_score_topk_batched(ws.q_idx, qst.block_keys, bio.positions,
-                                                  bio.block_tables, bio.max_pages_per_seq, B, T,
-                                                  st.max_blocks(), ws.score_ws, ws.score_ws_bytes,
-                                                  ws.selected, ws.counts, s);
-                }
-            });
+            if (bio.index_mode != IndexMode::KeysOnly) {
+                us["01a_qsa_idx_score_x10"] += timer.measure_us(s, [&] {
+                    for (int32_t l = 0; l < dims::kLayers; ++l) {
+                        if (!wts.layer(l).qsa) continue;
+                        fwd.batched_index_score(st.qsa(dims::qsa_index(l)), bio, s);
+                    }
+                });
+            }
             us["01b_qsa_attn_batched_x10"] += timer.measure_us(s, [&] {
                 for (int32_t l = 0; l < dims::kLayers; ++l) {
                     if (!wts.layer(l).qsa) continue;
-                    const QsaLayerState& qst = st.qsa(dims::qsa_index(l));
-                    k::qsa_attention_batched(qst.kv, ws.q, ws.qkv, bio.positions, ws.selected,
-                                             ws.counts, bio.block_tables, bio.max_pages_per_seq, B,
-                                             T, ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
+                    fwd.batched_attention(st.qsa(dims::qsa_index(l)), bio, s);
                 }
             });
             us["01c_gdn_conv_rec_x30"] += timer.measure_us(s, [&] {
@@ -848,8 +844,12 @@ void profile_batch_matrix(ModelRuntime& rt, int32_t ctx_pos, int iters) {
             }
         }
         if (rt.tp_rank() == 0) {
+            const char* mode = bio.index_mode == IndexMode::KeysOnly ? "keys-only"
+                               : bio.index_mode == IndexMode::Split ? "split"
+                                                                    : "local";
             std::cout << "\n--- Stage Breakdown B=" << B << " T=" << T << " (M=" << M
-                      << ", slots=" << slots << ", kBlk=" << kBlk << ") ---\n";
+                      << ", slots=" << slots << ", kBlk=" << kBlk << ", index=" << mode
+                      << ") ---\n";
             for (const auto& [name, val] : us) {
                 std::cout << "  " << std::left << std::setw(28) << name << std::right
                           << std::fixed << std::setprecision(1) << std::setw(8)

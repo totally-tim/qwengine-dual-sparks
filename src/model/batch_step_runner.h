@@ -80,6 +80,9 @@ class BatchStepRunner {
 public:
     explicit BatchStepRunner(ModelRuntime& rt, bool use_graphs = true);
     ~BatchStepRunner();
+
+    static IndexMode index_mode(int32_t tp, int32_t rows, int32_t width,
+                                int32_t max_position) noexcept;
     BatchStepRunner(const BatchStepRunner&)              = delete;
     BatchStepRunner& operator=(const BatchStepRunner&)   = delete;
 
