@@ -118,6 +118,7 @@ public:
 private:
     class Impl;
     std::shared_ptr<Impl> impl_;
+    friend class GenerationHandle;
 };
 
 } // namespace qwengine

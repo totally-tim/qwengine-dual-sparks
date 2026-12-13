@@ -221,7 +221,9 @@ void test_ring_slot_and_slab_math() {
     static_assert(kRingFlagSubStripe == (1u << 1));
     static_assert((kRingFlagDualRail & kRingFlagSubStripe) == 0u);
     static_assert(sizeof(SlotTrailer) == 64);
-    static_assert(sizeof(DeviceSeqState) == 64);
+    static_assert(offsetof(DeviceSeqState, ar_seq) == 0);
+    static_assert(offsetof(DeviceSeqState, wait_epoch) == 64);
+    static_assert(offsetof(DeviceSeqState, abort) == 72);
     static_assert(sizeof(TopKPair) == 8);
 
     // Packed trailer tag round-trip & mismatch detection (including B=16 T=3 vs T=4 cliff).

@@ -107,11 +107,11 @@ QWENGINE_COMM_HD bool trailer_tag_dual_rail(std::uint64_t tag) noexcept {
 // ar_seq and wait_epoch. The CPU permanently latches abort on a fatal error.
 struct alignas(64) DeviceSeqState {
     std::uint64_t ar_seq;
-    std::uint64_t wait_epoch;
+    // Keep host polling off the GPU's hot all-reduce counter line.
+    alignas(64) std::uint64_t wait_epoch;
     std::uint64_t abort;
-    std::uint64_t pad[5];
 };
-static_assert(sizeof(DeviceSeqState) == 64, "DeviceSeqState must occupy one cache line");
+static_assert(sizeof(DeviceSeqState) == 128);
 
 // Logit + token ID pair exchanged across TP=2 ranks for distributed sampling/argmax.
 // Binary- and alignment-compatible with kernels::LocalTopKEntry.

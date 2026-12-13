@@ -534,6 +534,11 @@ public:
         return run_state == RunState::Ready && !stopping && !transport_failed();
     }
 
+    bool has_failed() {
+        std::lock_guard lock(mu);
+        return run_state == RunState::Failed || transport_failed();
+    }
+
     std::shared_ptr<RequestState> current;
     RuntimeStats stats;
     LoadSummary load;
@@ -3325,7 +3330,7 @@ void Engine::Impl::process(RequestState& rq) {
 
 class GenerationHandle::Impl {
 public:
-    Impl(std::shared_ptr<const void> engine_impl, std::shared_ptr<RequestState> request_state)
+    Impl(std::shared_ptr<Engine::Impl> engine_impl, std::shared_ptr<RequestState> request_state)
         : engine(std::move(engine_impl)), state(std::move(request_state)) {}
 
     ~Impl() {
@@ -3335,7 +3340,7 @@ public:
     Impl(const Impl&)            = delete;
     Impl& operator=(const Impl&) = delete;
 
-    std::shared_ptr<const void> engine;
+    std::shared_ptr<Engine::Impl> engine;
     std::shared_ptr<RequestState> state;
     bool consumed = false;
 };
@@ -3393,8 +3398,14 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
             if (Clock::now() >= next_poll) {
                 lock.unlock();
                 if (cancellation.requested()) st.cancelled.store(true);
+                // A failed collective can block the engine thread before it
+                // publishes an error. Never hold the request lock across mu.
+                const bool failed = impl_->engine->has_failed();
                 next_poll = Clock::now() + std::chrono::milliseconds(20);
                 lock.lock();
+                if (failed && !st.done) {
+                    throw RequestError(RequestErrorKind::Unavailable, "inference engine failed");
+                }
                 continue;
             }
             st.cv.wait_until(lock, next_poll, [&] { return st.done || !st.events.empty(); });
@@ -3539,10 +3550,7 @@ bool Engine::is_available() const {
     return impl_->available();
 }
 
-bool Engine::has_failed() const {
-    std::lock_guard lock(impl_->mu);
-    return impl_->run_state == Impl::RunState::Failed || impl_->transport_failed();
-}
+bool Engine::has_failed() const { return impl_->has_failed(); }
 
 void Engine::request_stop() { impl_->request_stop(); }
 
