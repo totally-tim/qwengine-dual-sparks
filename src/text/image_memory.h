@@ -49,7 +49,8 @@ public:
 
     void shrink(std::size_t bytes) noexcept {
         assert(bytes <= bytes_);
-        if (bytes_ != bytes) used_.fetch_sub(bytes_ - bytes, std::memory_order_relaxed);
+        if (bytes >= bytes_) return;
+        used_.fetch_sub(bytes_ - bytes, std::memory_order_relaxed);
         bytes_ = bytes;
     }
 

@@ -196,6 +196,10 @@ void test_image_memory() {
     const auto room = Budget::kLimit - Budget::kReplay - Budget::kPreparation;
     queued.acquire(room);
     preparing.acquire(Budget::kPreparation);
+#ifdef NDEBUG
+    // A bad release must never wrap the remaining capacity.
+    preparing.shrink(Budget::kPreparation + 1);
+#endif
     check_overload(1);
     Budget moved = std::move(queued);
     queued.shrink(0);

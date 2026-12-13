@@ -1381,7 +1381,6 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
                 slice.step_id = ++step_id_;
                 return slice;
             }
-            if (vision_owner_ == req_id) vision_owner_ = 0;
         }
 
         if (!ensure_kv_pages_for_request(req, b.needed_pages, nullptr)) continue;
@@ -1703,6 +1702,11 @@ void Scheduler::commit_single_prefill_result(const PrefillChunkResult& result) {
     }
     RunningRequest& req = it->second;
     req.prefill_pos = req.in_flight_end_pos;
+    if (result.retains_vision) {
+        vision_owner_ = result.request_id;
+    } else if (vision_owner_ == result.request_id) {
+        vision_owner_ = 0;
+    }
     req.pos = req.in_flight_end_pos;
     req.has_run_any_step = true;
     req.needs_full_block_table_sync = false;

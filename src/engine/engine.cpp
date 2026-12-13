@@ -1234,7 +1234,7 @@ double Engine::Impl::execute_step_plan(
             static_cast<std::int32_t>(pf.block_table_offset), async_overlap, local_prefill_mask,
             &pf.loop, known_prefill_token(pf));
 
-        if (pf.is_final_chunk && vision_tail_.request == pf.request_id) {
+        if (vision_tail_.request == pf.request_id && (pf.is_final_chunk || vision_tail_.ready.empty())) {
             vision_tail_ = {};
             vision_batch_ = {};
         }
@@ -2467,6 +2467,7 @@ void Engine::Impl::run_batched_rank0() {
                     }
                     ctx.result.timings.prefill_seconds = ctx.prefill_accum_s;
                 }
+                pcr.retains_vision = vision_progress_.owner(vision_tail_) == pcr.request_id;
                 scheduler.finish_prefill_chunk(pcr);
                 drain_completed();
             } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {

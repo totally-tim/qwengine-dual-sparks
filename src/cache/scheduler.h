@@ -174,6 +174,8 @@ struct PrefillChunkResult {
     bool finished = false;
     FinishReason finish_reason = FinishReason::None;
     int next_max_spec_width = 0;
+    // The encoder still holds a partial image or rows needed by a later chunk.
+    bool retains_vision = false;
 };
 
 struct DecodeStepResult {

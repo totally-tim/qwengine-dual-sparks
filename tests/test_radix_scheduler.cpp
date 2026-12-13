@@ -1545,7 +1545,17 @@ void test_vision_turns() {
     require(full.kind == StepPlan::Kind::PrefillChunk && full.prefill.request_id == large &&
                 full.prefill.start_pos == 0 && full.prefill.reset_active_slot && slices == 3,
             "only the first real chunk may reset the active slot");
-    sched.finish_prefill_chunk({large, std::nullopt});
+    sched.finish_prefill_chunk({.request_id = large, .retains_vision = true});
+    for (unsigned offset : {256u, 512u}) {
+        require(sched.next_step().kind == StepPlan::Kind::DecodeBatch,
+                "queued image cannot spend an active stream's turn");
+        (void)sched.finish_decode_step(std::vector<DecodeStepResult>{{stream, {101}}});
+        const auto more = sched.next_step([](const auto&) { return false; });
+        require(more.kind == StepPlan::Kind::PrefillChunk && more.prefill.request_id == large &&
+                    more.prefill.start_pos == offset,
+                "a short image must not replace retained rows after the last encoder slice");
+        sched.finish_prefill_chunk({.request_id = large, .retains_vision = true});
+    }
     require(sched.cancel_request(large) && sched.cancel_request(stream), "cancel after slice");
     require(sched.next_step().prefill.request_id == small_img, "queued small image must progress");
     sched.finish_prefill_chunk({small_img, 104});
@@ -1601,7 +1611,7 @@ void test_vision_turns() {
 
 // A short stream alternates the next vision preview between 1024 and 256
 // tokens. Selecting the largest visible image used to restart both images.
-void test_vision_preview_resize() {
+void test_vision_preview_resize(int image_offset) {
     KvBlockAllocator kv(128);
     ActiveSlotPool active(4);
     GdnCheckpointPool gdn(16);
@@ -1621,21 +1631,25 @@ void test_vision_preview_resize() {
     engine::VisionProgress progress;
     engine::VisionChunkSideband sb;
     auto needs = [&](const auto& pf) {
-        require(pf.request_id == id && pf.start_pos == 0, "unexpected vision preview");
-        sb.images = {{60, 64, nullptr, 20, 960}};
-        if (pf.tokens.size() > 983) sb.images.push_back({64, 64, nullptr, 983, 1024});
+        require(pf.request_id == id, "another image replaced a live encoder cursor");
+        sb.images.clear();
+        const auto end = pf.start_pos + pf.tokens.size();
+        if (end > static_cast<unsigned>(image_offset)) {
+            sb.images.push_back({60, 64, nullptr, image_offset, 960});
+        }
+        if (end > 983 && image_offset == 20) sb.images.push_back({64, 64, nullptr, 983, 1024});
         return progress.needs_slice(pf, sb);
     };
     const auto first = sched.next_step(needs);
     require(first.kind == StepPlan::Kind::VisionSlice && first.prefill.tokens.size() == 1024,
-            "first preview must see both images");
+            "first preview must start the encoder");
     const auto slice = progress.next(first.prefill, sb);
     require(!slice.final(), "first image is large enough to interrupt");
     progress.advance(first.prefill, sb, slice);
 
     RequestSpec text;
     text.prompt_tokens = make_tokens(712, 23);
-    text.max_new_tokens = 4;
+    text.max_new_tokens = 8;
     const auto stream = sched.submit_request(std::move(text));
     require(sched.next_step(needs).prefill.request_id == stream, "admit the short stream");
     sched.finish_prefill_chunk({stream, 42});
@@ -1644,7 +1658,26 @@ void test_vision_preview_resize() {
         const std::vector<DecodeStepResult> results{{stream, {43}}};
         (void)sched.finish_decode_step(results);
     }
-    const auto resumed = sched.next_step(needs);
+    auto resumed = sched.next_step(needs);
+    if (image_offset >= 256) {
+        require(resumed.kind == StepPlan::Kind::PrefillChunk && sb.images.empty() &&
+                    resumed.prefill.tokens.size() == 256 && progress.cursor == slice.end,
+                "a narrower preview can end before the interrupted image");
+        engine::VisionTail tail;
+        sched.finish_prefill_chunk({.request_id = id, .retains_vision = progress.owner(tail) == id});
+        RequestSpec short_image;
+        short_image.prompt_tokens = make_tokens(713, 48);
+        short_image.has_vision = true;
+        const auto competitor = sched.submit_request(std::move(short_image));
+        for (int i = 0; i < cfg.decode_priority_ratio; ++i) {
+            require(sched.next_step(needs).kind == StepPlan::Kind::DecodeBatch,
+                    "an arriving image must leave a turn for the stream");
+            (void)sched.finish_decode_step(std::vector<DecodeStepResult>{{stream, {44}}});
+        }
+        resumed = sched.next_step(needs);
+        require(resumed.prefill.start_pos == 256, "resume from the text-only chunk boundary");
+        require(sched.cancel_request(competitor), "cancel image waiting on encoder");
+    }
     require(resumed.kind == StepPlan::Kind::PrefillChunk && resumed.prefill.request_id == id &&
                 resumed.prefill.tokens.size() == 256 && progress.next(resumed.prefill, sb).begin == slice.end,
             "a narrower preview must finish the interrupted image without restarting it");
@@ -3021,7 +3054,8 @@ int main() {
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
     test_vision_turns();
-    test_vision_preview_resize();
+    test_vision_preview_resize(20);
+    test_vision_preview_resize(320);
     test_bounded_short_prefill();
     test_short_bypass_during_scan();
     test_warm_prefill_fairness();
