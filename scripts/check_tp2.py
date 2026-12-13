@@ -93,29 +93,37 @@ def verify_grid(content, stats, colors, image_tokens, repeat):
     require(parse_object(content) == dict(zip(QUADRANTS, colors)), "wrong quadrant colors")
 
 
-def vision(args, pool):
-    schema = dict(type="object", required=list(QUADRANTS), additionalProperties=False,
-                  properties={k: dict(type="string", enum=list(COLORS)) for k in QUADRANTS})
-    fmt = dict(type="json_schema", json_schema=dict(name="quadrants", strict=True, schema=schema))
+def grid_prompt(size, colors, *, prefix="", previous=0):
     query = ("Identify the color of each quadrant in the last image. Answer in JSON with the keys "
              "top_left, top_right, bottom_left, bottom_right. Each color is red, green, yellow or blue.")
+    prompt = [{"type": "text", "text": prefix + query}]
+    for side, order in ((previous, list(COLORS)), (size, colors)):
+        if side:
+            prompt.append({"type": "image_url", "image_url": {"url": color_grid(side, order)}})
+    return prompt, colors, (size // 32) ** 2 + (previous // 32) ** 2
+
+
+def ask_grid(args, fixture, repeat=False):
+    prompt, colors, image_tokens = fixture
+    schema = {"type": "object", "required": list(QUADRANTS), "additionalProperties": False,
+              "properties": {k: {"type": "string", "enum": list(COLORS)} for k in QUADRANTS}}
+    fmt = {"type": "json_schema", "json_schema": {"name": "quadrants", "strict": True, "schema": schema}}
+    msg, stats = chat(args, prompt, limit=96, response_format=fmt)
+    verify_grid(msg["content"], stats, colors, image_tokens, repeat)
+    return msg["content"], dict(image_tokens=image_tokens, **stats)
+
+
+def vision(args, pool):
     orders = list(COLORS)
     fixtures = []
     for i, size in enumerate((1024, 1024, 1472, 2048)):
         colors = orders[i:] + orders[:i]
-        prompt = [dict(type="text", text=query)]
         # With 2048-token chunks the first image continues into the second image's chunk.
-        previous = 1472 if i == 3 else 0
-        if previous:
-            prompt.append(dict(type="image_url", image_url=dict(url=color_grid(previous, orders))))
-        prompt.append(dict(type="image_url", image_url=dict(url=color_grid(size, colors))))
-        fixtures.append((prompt, colors, (size // 32) ** 2 + (previous // 32) ** 2))
+        fixtures.append(grid_prompt(size, colors, previous=1472 if i == 3 else 0))
 
     def ask(index, repeat):
-        prompt, colors, image_tokens = fixtures[index]
-        msg, stats = chat(args, prompt, limit=96, response_format=fmt)
-        verify_grid(msg["content"], stats, colors, image_tokens, repeat)
-        return dict(case="vision", index=index, repeat=repeat, image_tokens=image_tokens, **stats)
+        _, stats = ask_grid(args, fixtures[index], repeat)
+        return dict(case="vision", index=index, repeat=repeat, **stats)
 
     for repeat in (False, True):
         futures = [pool.submit(ask, i, repeat) for i in range(len(fixtures))]

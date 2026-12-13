@@ -16,7 +16,8 @@ import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from check_spec import prompts, verify
 from bench_tp2 import counters, read_stream, session_prompts, session_waves, stream
-from check_tp2 import color_grid, parse_object, verify_bounds, verify_grid
+from bench_vision import validate_overlap
+from check_tp2 import color_grid, grid_prompt, parse_object, verify_bounds, verify_grid
 
 
 def event(**fields):
@@ -145,6 +146,29 @@ class ServingChecks(unittest.TestCase):
         for cached in (0, 128, 4095, 4097, 4224):
             with self.assertRaises(ValueError):
                 verify_grid(json.dumps(answer), dict(stats, cached=cached), colors, 4096, True)
+
+    def test_vision_overlap(self):
+        prompt, _, tokens = grid_prompt(2048, ["blue", "red", "green", "yellow"],
+                                        prefix="Panel 1. ", previous=1472)
+        self.assertEqual(tokens, 4096 + 46 ** 2)
+        self.assertTrue(prompt[0]["text"].startswith("Panel 1. Identify"))
+        self.assertEqual([x["type"] for x in prompt], ["text", "image_url", "image_url"])
+        text = {"ttft": .05, "first_answer": .05, "cached": 0, "thinking": 0,
+                "elapsed": 2.06, "gaps": [.01] * 200}
+        image = {"cached": 0, "elapsed": 3.0}
+        validate_overlap("text", 2048, 0, text, .231, image)
+        validate_overlap("image", 2048, .271, text, 0, image)
+        validate_overlap("image", 4096, .651, text, 0, image)
+        for bad in ({"gaps": []}, {"gaps": [1.0] * 200}, {"first_answer": None},
+                    {"cached": 64}, {"thinking": 2}, {"elapsed": float("nan")}):
+            with self.assertRaises(ValueError):
+                validate_overlap("image", 2048, .271, dict(text, **bad), 0, image)
+        for bad in ({"cached": 64}, {"elapsed": .25}):
+            with self.assertRaises(ValueError):
+                validate_overlap("image", 2048, .271, text, 0, dict(image, **bad))
+        for offset in (-.05, .01, .65, 2.5):
+            with self.assertRaises(ValueError):
+                validate_overlap("text", 2048, 0, text, offset, image)
 
     def test_lookup_copy(self):
         from bench_lookup import cases, verify_case
