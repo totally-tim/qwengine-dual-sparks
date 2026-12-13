@@ -146,6 +146,42 @@ class ServingChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_grid(json.dumps(answer), dict(stats, cached=cached), colors, 4096, True)
 
+    def test_lookup_copy(self):
+        from bench_lookup import cases, verify_case
+        rows = list(cases(1))
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(set(prompt for _, _, prompt, _ in rows)), 8)
+        self.assertNotEqual(rows, list(cases(2)))
+        self.assertEqual([x[0] for x in rows], ["sql", "one", "many", "csv"] * 2)
+        for kind, _, prompt, target in rows:
+            text = prompt.split("<source>\n")[1].removesuffix("\n</source>")
+            self.assertEqual(text == target, kind in ("sql", "csv"))
+            self.assertEqual(target.count("primary_"), {"one": 1, "many": 4}.get(kind, 0))
+
+        work = dict(requests=1, total_prompt_tokens=720, reused_prompt_tokens=0,
+                    computed_prefill_tokens=720, committed_decode_tokens=480, decode_steps=65,
+                    mtp_rounds=5, lookup_rounds=60, mtp_drafted_tokens=30, lookup_drafted_tokens=482,
+                    mtp_accepted_tokens=25, lookup_accepted_tokens=390,
+                    preemptions=0, scheduler_cancellations=0)
+        usage = dict(prompt_tokens=720, completion_tokens=481, total_tokens=1201,
+                     prompt_tokens_details=dict(cached_tokens=0),
+                     completion_tokens_details=dict(reasoning_tokens=0))
+        timings = dict(cache_n=0, predicted_n=481, prompt_n=720, draft_n=512, draft_n_accepted=415)
+        item = dict(content=rows[0][-1])
+        answer = dict(model="test", choices=[dict(message=item, finish_reason="stop")],
+                      usage=usage, timings=timings)
+        self.assertEqual(verify_case(answer, "test", item["content"], work), 481)
+        for key in work:
+            for bad in (dict(work, **{key: work[key] + 1}),
+                        {k: v for k, v in work.items() if k != key}):
+                with self.assertRaises((ValueError, KeyError)):
+                    verify_case(answer, "test", item["content"], bad)
+        for k, v in (("model", "other"), ("choices", []),
+                     ("choices", [dict(message=item, finish_reason="length")]),
+                     ("choices", [dict(message=dict(content=item["content"] + "\n"), finish_reason="stop")])):
+            with self.assertRaises(ValueError):
+                verify_case(dict(answer, **{k: v}), "test", item["content"], work)
+
     def test_session_cache(self):
         waves = list(session_prompts(1))
         turns = [prompt for _, _, prompts in waves for prompt in prompts]

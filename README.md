@@ -178,6 +178,18 @@ python3 scripts/compare_sessions.py baseline.jsonl candidate.jsonl --tokens 672 
 
 The comparison checks the client and prompt hashes, token counts, cache hits and timing records. It reports the median throughput change across pairs and the number of wins. It separates the first cold wave from the 17 warm waves. Time to first token includes reasoning. Answer latency covers only streams that started an answer before the token limit. Greedy output hashes measure repeatability. They cannot establish answer quality.
 
+### Check prompt lookup
+
+Run the following command on a fresh, idle pair for each build. Use the same trial number for both builds and increment it at the next restart. Leave the sampling seed unset.
+
+```bash
+python3 scripts/bench_lookup.py "${server[@]}" --trial 1
+```
+
+Each trial copies SQL and CSV files and makes one or four edits in Python files. It runs each task at temperatures 0 and 1. The client checks every byte, requires a normal stop with no cached prompt tokens and reconciles each response with server counters. It reports client throughput, decode steps and prompt and answer hashes. Compare completion tokens per second within each pair.
+
+On two GB10 nodes with K8V8, the ordered lookup path in `34f8126` increased median throughput from 429 to 544 tokens/s compared with `630edb8`. It won all eight alternating restart pairs. The median paired gain was 26.95%. All 64 replies per build matched their targets, with 38,193 completion tokens per build. The test measures copying and editing. Use the session workload to measure mixed traffic.
+
 ### Check greedy decoding
 
 The same prompt should produce the same text whether the engine verifies a tree of draft tokens or takes one token per step. Start both ranks with `QWENGINE_SPEC_TREE=off QWENGINE_SPEC_SCHEDULE=32:1` and save a reference.
