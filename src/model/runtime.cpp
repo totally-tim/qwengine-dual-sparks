@@ -669,7 +669,7 @@ std::span<const std::byte> ModelRuntime::prefill_paged_chunk(
     const std::function<void(int32_t)>& on_first_token,
     bool sync_after_dflash, int32_t block_table_offset,
     bool async_overlap, const uint32_t* local_logit_mask,
-    const ResolvedLoopParameters* loop) {
+    const ResolvedLoopParameters* loop, int32_t known_token) {
     if (tokens.empty()) return {};
     const int32_t T = static_cast<int32_t>(tokens.size());
     if (T > options_.prefill_chunk) {
@@ -805,7 +805,8 @@ std::span<const std::byte> ModelRuntime::prefill_paged_chunk(
     forward_->embed(io, stream_);
     const auto activation = forward_->all_layers(io, stream_);
 
-    if (compute_last_logits && first_token_out != nullptr) {
+    const bool emit_first = compute_last_logits && first_token_out != nullptr;
+    if (emit_first && known_token < 0) {
         const float* x_last = w.X + std::size_t(T - 1) * dims::kStreamHidden;
         forward_->final_mixer(weights_.mixer(), x_last, 1, w.mix, stream_);
         forward_->lm_head(w.mix, 1, w.logits, stream_);
@@ -847,6 +848,9 @@ std::span<const std::byte> ModelRuntime::prefill_paged_chunk(
         }
         CUDA_CHECK(cudaMemcpyAsync(first_token_out, &d_sc->token_out, sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));
+    }
+    if (emit_first) {
+        if (known_token >= 0) *first_token_out = known_token;
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         prefill_near_done_pending_ = false;
         async_tail_pending_        = false;
@@ -1009,10 +1013,15 @@ std::span<const std::byte> ModelRuntime::prefill_packed_batch(
     const auto activation = forward_->packed_prefill(pio, gather_tbl, stream_);
 
     step_scatter_ple_history(state_->ple_history_dev(), ple_hist_tbl, stream_);
-    if (gather_tbl.num_rows > 0) {
-        sample_packed_rows(reqs, std::span(final_rows).first(gather_tbl.num_rows), first_tokens_out);
+    // Keep the original row set in mixed batches. Changing K can change the GEMM reduction.
+    const auto finals = std::span(final_rows).first(gather_tbl.num_rows);
+    if (std::any_of(finals.begin(), finals.end(), [&](int32_t i) { return reqs[i].known_token < 0; })) {
+        sample_packed_rows(reqs, finals, first_tokens_out);
     } else {
         CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    for (const int32_t i : finals) {
+        if (reqs[i].known_token >= 0) first_tokens_out[i] = reqs[i].known_token;
     }
     prefill_near_done_pending_ = false;
     async_tail_pending_        = false;

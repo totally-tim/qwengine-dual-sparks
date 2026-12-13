@@ -237,6 +237,9 @@ public:
     std::vector<StepPlan::CheckpointOp> finish_decode_step(
         std::span<const DecodeStepResult> results);
 
+    // Retire a complete verified terminal batch without advancing KV/GDN or saving a checkpoint.
+    void finish_host_terminal(std::span<const DecodeStepResult> results);
+
     // Drains recently completed/cancelled request summaries.
     [[nodiscard]] std::vector<CompletedRequestInfo> take_completed();
 

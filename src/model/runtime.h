@@ -117,6 +117,7 @@ struct PackedPrefillRequest {
     uint64_t seed = 0;
     bool enable_dflash = false;
     bool is_final_chunk = false;
+    int32_t known_token = -1;
     bool cold_start = false;
     const uint32_t* local_logit_mask = nullptr;
     ResolvedLoopParameters loop{0, 0.0F, true};  // depth == 0 => runtime default
@@ -218,7 +219,7 @@ public:
         bool sync_after_dflash = true, int32_t block_table_offset = 0,
         bool async_overlap = false,
         const uint32_t* local_logit_mask = nullptr,
-        const ResolvedLoopParameters* loop = nullptr);
+        const ResolvedLoopParameters* loop = nullptr, int32_t known_token = -1);
 
     // Wait for pinned staging slot `slot` (0 or 1) to finish H2D/PLE reads on GPU.
     void sync_stage_slot(int32_t slot);

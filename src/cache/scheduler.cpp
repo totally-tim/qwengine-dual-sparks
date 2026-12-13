@@ -1858,6 +1858,37 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
     return gen_end_saves;
 }
 
+void Scheduler::finish_host_terminal(std::span<const DecodeStepResult> results) {
+    if (!step_in_flight_ || in_flight_kind_ != StepPlan::Kind::DecodeBatch ||
+        results.size() != in_flight_decode_reqs_.size() || results.empty()) {
+        throw std::logic_error("finish_host_terminal: expected a full decode batch");
+    }
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        const auto& row = results[i];
+        const auto& req = running_.at(in_flight_decode_reqs_[i]);
+        const auto count = row.accepted_tokens.size();
+        if (row.request_id != req.request_id || !row.finished ||
+            row.finish_reason != FinishReason::StopToken || row.allow_gen_end_checkpoint ||
+            count == 0 || count > dims::kMaxStepTokens ||
+            req.pos % kPageSize + count >= kPageSize ||
+            req.generated_tokens.size() + count > req.max_new_tokens ||
+            (config_.max_context && req.pos + count > config_.max_context)) {
+            throw std::logic_error("finish_host_terminal: invalid terminal row");
+        }
+    }
+
+    step_in_flight_ = false;
+    in_flight_kind_ = StepPlan::Kind::Idle;
+    in_flight_decode_reqs_.clear();
+    for (const auto& row : results) {
+        auto& req = running_.at(row.request_id);
+        req.generated_tokens.insert(req.generated_tokens.end(), row.accepted_tokens.begin(),
+                                    row.accepted_tokens.end());
+        release_running_request(row.request_id, req.cancelled ? FinishReason::Cancelled
+                                                              : FinishReason::StopToken);
+    }
+}
+
 std::vector<CompletedRequestInfo> Scheduler::take_completed() {
     std::vector<CompletedRequestInfo> out;
     out.swap(completed_);

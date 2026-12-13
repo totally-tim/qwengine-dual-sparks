@@ -144,6 +144,16 @@ void apply_draft_shape(kernels::SamplingConfig& sampling) {
     }
 }
 
+TokenId known_prefill_token(const cache::StepPlan::PrefillChunkPlan& pf) noexcept {
+    if (!pf.is_final_chunk) return -1;
+    if (pf.forced_token >= 0) return pf.forced_token;
+    if (!pf.has_logit_mask && !pf.token_filter.exclude && pf.token_filter.ids.size() == 1) {
+        const auto token = pf.token_filter.ids.front();
+        if (token >= 0 && token < dims::kVocab) return token;
+    }
+    return -1;
+}
+
 kernels::SamplingTokenFilter upload_token_filter(const TokenFilter& filter, DeviceBuffer& storage) {
     kernels::SamplingTokenFilter f;
     f.size = static_cast<int>(filter.ids.size());
@@ -1166,13 +1176,6 @@ double Engine::Impl::execute_step_plan(
         sc.target_filter = upload_token_filter(pf.token_filter, token_filter_storage_.at(pf.active_slot));
         sc.token_counts = batch_runner_->restore_penalties(pf.active_slot, pf.repetition_prompt, pf.penalty_history, s);
         std::int32_t sampled_first       = 0;
-        std::function<void(std::int32_t)> on_chunk_first;
-        if (pf.is_final_chunk && on_first_token) {
-            on_chunk_first = [&](std::int32_t tok) {
-                if (pf.forced_token >= 0) tok = pf.forced_token;
-                on_first_token(tok);
-            };
-        }
         const bool async_overlap = !pf.is_final_chunk && (vci_ptr == nullptr);
         const std::uint32_t* local_prefill_mask =
             (step_masks != nullptr && !step_masks->prefill_masks.empty() &&
@@ -1183,15 +1186,14 @@ double Engine::Impl::execute_step_plan(
             pf.active_slot, pf.tokens, static_cast<std::int32_t>(pf.start_pos),
             pf.block_table_delta, hist, &batch_runner_->slot_history(pf.active_slot),
             pf.is_final_chunk, &sc, sc.seed, pf.is_final_chunk ? &sampled_first : nullptr, vci_ptr,
-            cold_start, on_chunk_first, /*sync_after_dflash=*/!pf.is_final_chunk,
+            cold_start, on_first_token, /*sync_after_dflash=*/!pf.is_final_chunk,
             static_cast<std::int32_t>(pf.block_table_offset), async_overlap, local_prefill_mask,
-            &pf.loop);
+            &pf.loop, known_prefill_token(pf));
 
         batch_runner_->note_slot_tokens(pf.active_slot, pf.tokens);
         append_slot_lookup_tokens(pf.active_slot, pf.tokens);
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
         if (pf.is_final_chunk) {
-            if (pf.forced_token >= 0) sampled_first = pf.forced_token;
             const std::int32_t first_arr[1] = {sampled_first};
             batch_runner_->note_slot_tokens(pf.active_slot, first_arr);
             append_slot_lookup_tokens(pf.active_slot, first_arr);
@@ -1291,6 +1293,7 @@ double Engine::Impl::execute_step_plan(
             pr.seed          = pr.sampling.seed;
             pr.enable_dflash = pf.enable_dflash;
             pr.is_final_chunk = pf.is_final_chunk;
+            pr.known_token = known_prefill_token(pf);
             pr.cold_start    = cold_start;
             if (step_masks != nullptr && i < step_masks->prefill_masks.size() &&
                 !step_masks->prefill_masks[i].empty()) {
@@ -1301,32 +1304,8 @@ double Engine::Impl::execute_step_plan(
         }
 
         std::vector<std::int32_t> sampled_first(plan.prefill_batch.size(), 0);
-        std::function<void(std::span<const std::int32_t>)> on_packed_first;
-        if (on_batch_first_tokens) {
-            on_packed_first = [&](std::span<const std::int32_t> toks) {
-                bool any_forced = false;
-                for (const auto& pf : plan.prefill_batch) {
-                    if (pf.is_final_chunk && pf.forced_token >= 0) {
-                        any_forced = true;
-                        break;
-                    }
-                }
-                if (!any_forced) {
-                    on_batch_first_tokens(toks);
-                    return;
-                }
-                std::vector<std::int32_t> adjusted(toks.begin(), toks.end());
-                for (std::size_t i = 0; i < plan.prefill_batch.size() && i < adjusted.size(); ++i) {
-                    if (plan.prefill_batch[i].is_final_chunk &&
-                        plan.prefill_batch[i].forced_token >= 0) {
-                        adjusted[i] = plan.prefill_batch[i].forced_token;
-                    }
-                }
-                on_batch_first_tokens(adjusted);
-            };
-        }
         const auto activation = rt_->prefill_packed_batch(
-            preqs, sampled_first, on_packed_first, /*sync_after_dflash=*/false);
+            preqs, sampled_first, on_batch_first_tokens, /*sync_after_dflash=*/false);
         for (const auto& pf : plan.prefill_batch) {
             batch_runner_->note_slot_tokens(pf.active_slot, pf.tokens);
             append_slot_lookup_tokens(pf.active_slot, pf.tokens);
@@ -1339,7 +1318,6 @@ double Engine::Impl::execute_step_plan(
         for (std::size_t i = 0; i < plan.prefill_batch.size(); ++i) {
             const auto& pf = plan.prefill_batch[i];
             if (!pf.is_final_chunk) continue;
-            if (pf.forced_token >= 0) sampled_first[i] = pf.forced_token;
             const std::int32_t first_arr[1] = {sampled_first[i]};
             batch_runner_->note_slot_tokens(pf.active_slot, first_arr);
             append_slot_lookup_tokens(pf.active_slot, first_arr);
@@ -1612,6 +1590,7 @@ void Engine::Impl::run_batched_rank0() {
     comm::RdmaTransport* const comm = (rt_->tp_size() > 1) ? rt_->comm() : nullptr;
     const std::size_t local_vocab   = static_cast<std::size_t>(batch_runner_->local_vocab_size());
     const std::size_t local_words   = batch_runner_->local_mask_words();
+    const TokenId terminal_eos      = frontend.vocab_index()->eos_token_ids().front();
     std::vector<std::uint32_t> full_mask_buf(
         (static_cast<std::size_t>(dims::kVocab) + 31u) / 32u, 0u);
 
@@ -2081,6 +2060,7 @@ void Engine::Impl::run_batched_rank0() {
                     entry.token_filter = ctx.session.next_token_filter();
             };
             StepMasks step_masks;
+            std::size_t terminal_rows = 0;
             std::vector<std::uint8_t> peer_mask_buf;
             auto slice_mask = [&](std::vector<std::uint32_t>& local_out,
                                   std::vector<std::uint8_t>* peer_out) {
@@ -2236,8 +2216,9 @@ void Engine::Impl::run_batched_rank0() {
                         static_cast<std::size_t>(std::max(1, max_drafts_allowed)));
                 }
                 if (!forced.empty()) {
-                    if (ctx.matcher.is_root_done() || !rt_->has_dflash() || max_drafts_allowed == 0 ||
-                        ctx_rem < 8) {
+                    const bool root_done = ctx.matcher.is_root_done();
+                    if (root_done || !rt_->has_dflash() || max_drafts_allowed == 0 || ctx_rem < 8) {
+                        if (root_done) ++terminal_rows;
                         entry.forced_token = forced[0];
                         entry.spec_width   = 1;
                         continue;
@@ -2252,7 +2233,12 @@ void Engine::Impl::run_batched_rank0() {
 
                 std::uint8_t col_bits = 0;
                 std::vector<std::uint8_t> entry_peer_masks;
-                auto mask_column = [&](std::size_t col, const auto&) {
+                auto mask_column = [&](std::size_t col, const auto& state) {
+                    // prepare_verification forces the primary EOS only after a verified prefix.
+                    if (col && col == static_cast<std::size_t>(entry.forced_count) &&
+                        state.is_root_done()) {
+                        ++terminal_rows;
+                    }
                     col_bits |= static_cast<std::uint8_t>(1u << col);
                     slice_mask(column_mask(col), comm ? &entry_peer_masks : nullptr);
                 };
@@ -2291,8 +2277,49 @@ void Engine::Impl::run_batched_rank0() {
                 }
             }
 
+            // Only a fully forced chain with the canonical EOS bonus can retire here.
+            // Keep mixed batches and any checkpoint work on the original device path.
+            const auto terminal_row = [&](const cache::StepPlan::DecodeEntry& entry) {
+                const auto& ctx = active_requests.at(entry.request_id);
+                const auto& rq = *ctx.rq;
+                const auto& stop = rq.options.stop;
+                if (rq.cancelled.load() || rq.prompt.starts_in_reasoning || rq.prompt.has_vision() ||
+                    rq.prompt.tool_call_output || rq.options.output.raw ||
+                    !stop.include_model_defaults || stop.publish_stop_token ||
+                    !stop.token_ids.empty() || !stop.strings.empty() ||
+                    !ctx.control_tokens_full.empty() || !ctx.matcher.is_active()) {
+                    return false;
+                }
+                const auto n = entry.override_drafts.size();
+                if (!entry.enable_dflash || entry.sampling.temperature != 0.0F ||
+                    entry.loop.depth > 1 ||
+                    entry.token_filter.exclude || !entry.token_filter.ids.empty() ||
+                    !entry.lookup_drafts.empty() || n >= model::kStepMaxTokens ||
+                    entry.forced_count != static_cast<std::int32_t>(n) ||
+                    entry.spec_width <= entry.forced_count ||
+                    entry.pos + model::kStepMaxTokens > sched_cfg.max_context ||
+                    entry.pos % cache::kPageSize + n + 1 >= cache::kPageSize ||
+                    ctx.generated.size() + n + 1 > ctx.effective_max_tokens) {
+                    return false;
+                }
+                if (!n) return entry.forced_token == terminal_eos && ctx.matcher.is_root_done();
+                return entry.has_override_drafts && entry.forced_token < 0 && entry.has_logit_mask &&
+                       entry.max_valid_drafts == entry.forced_count;
+            };
+            const bool host_terminal =
+                terminal_rows != 0 && terminal_rows == plan.decode_entries.size() &&
+                comm != nullptr && rt_->has_dflash() && plan.pre_ops.empty() &&
+                plan.post_ops.empty() &&
+                std::all_of(plan.decode_entries.begin(), plan.decode_entries.end(), terminal_row);
+
             const bool has_step_masks = any_logit_mask(plan);
-            if (comm != nullptr) {
+            if (host_terminal) {
+                // Both peers drain the previous tail. No decode masks or group exchange follow.
+                cache::StepPlan idle;
+                idle.kind = cache::StepPlan::Kind::Idle;
+                idle.step_id = plan.step_id;
+                send_control_frame(comm, idle.serialize());
+            } else if (comm != nullptr) {
                 send_control_frame(comm, plan.serialize());
                 if (has_step_masks) {
                     send_control_frame(comm, peer_mask_buf);
@@ -2439,8 +2466,30 @@ void Engine::Impl::run_batched_rank0() {
                 drain_completed();
             } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
                 std::vector<model::BatchDecodeOutput> outputs;
-                const double wall_secs = execute_step_plan(
-                    plan, nullptr, has_step_masks ? &step_masks : nullptr, nullptr, &outputs);
+                double wall_secs;
+                if (host_terminal) {
+                    const auto begin = Clock::now();
+                    rt_->drain_async_prefill();
+                    batch_runner_->finish_pending_tail();
+                    outputs.resize(plan.decode_entries.size());
+                    for (std::size_t i = 0; i < outputs.size(); ++i) {
+                        const auto& entry = plan.decode_entries[i];
+                        auto& out = outputs[i];
+                        out.active_slot = entry.active_slot;
+                        // The matcher verified the very same forced drafts as the device path.
+                        out.drafts_verified = entry.forced_count;
+                        out.drafts_accepted = entry.forced_count;
+                        out.accepted_count = entry.forced_count + 1;
+                        std::copy(entry.override_drafts.begin(), entry.override_drafts.end(),
+                                  out.accepted_tokens);
+                        out.accepted_tokens[entry.forced_count] = terminal_eos;
+                    }
+                    wall_secs = seconds_between(begin, Clock::now());
+                    for (auto& out : outputs) out.seconds = wall_secs;
+                } else {
+                    wall_secs = execute_step_plan(
+                        plan, nullptr, has_step_masks ? &step_masks : nullptr, nullptr, &outputs);
+                }
                 ++local_.decode_steps;
                 local_.decode_seconds += wall_secs;
 
@@ -2530,7 +2579,8 @@ void Engine::Impl::run_batched_rank0() {
                             out.accepted_tokens,
                             out.accepted_tokens + static_cast<std::ptrdiff_t>(dec.accepted_tokens));
                         dsr.allow_gen_end_checkpoint =
-                            (static_cast<std::int32_t>(dec.accepted_tokens) == out.accepted_count);
+                            !host_terminal &&
+                            static_cast<std::int32_t>(dec.accepted_tokens) == out.accepted_count;
 
                         if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
                             const auto ctrl = ctx.session.pending_control_tokens();
@@ -2567,8 +2617,10 @@ void Engine::Impl::run_batched_rank0() {
                     results.push_back(std::move(dsr));
                 }
 
-                auto extra_ops = scheduler.finish_decode_step(results);
-                if (!extra_ops.empty()) {
+                if (host_terminal) {
+                    scheduler.finish_host_terminal(results);
+                } else {
+                    auto extra_ops = scheduler.finish_decode_step(results);
                     pending_extra_ops.insert(pending_extra_ops.end(), extra_ops.begin(),
                                              extra_ops.end());
                 }
@@ -2659,6 +2711,8 @@ void Engine::Impl::run_batched_rank1() {
                 if (!plan.pre_ops.empty()) {
                     execute_checkpoint_ops(plan.pre_ops, nullptr, rt_->stream());
                     CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+                } else {
+                    batch_runner_->finish_pending_tail();
                 }
                 continue;
             }

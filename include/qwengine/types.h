@@ -613,7 +613,7 @@ struct RuntimeStats {
     std::uint64_t computed_prefill_tokens = 0;
     std::uint64_t reused_prompt_tokens    = 0;  // snapshot/KV-reused prompt tokens
     std::uint64_t committed_decode_tokens = 0;
-    std::uint64_t decode_steps            = 0;  // verify/decode graph launches
+    std::uint64_t decode_steps            = 0;  // logical decode/verify steps, including host-forced endings
     double prefill_seconds                = 0.0;
     double decode_seconds                 = 0.0;
     // Speculation: drafted/accepted tokens and rounds per source; accepted per round =

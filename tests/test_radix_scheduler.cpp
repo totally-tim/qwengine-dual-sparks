@@ -2749,11 +2749,76 @@ void test_9_loop_isolation_and_serialization() {
                  "CheckpointOp::loop_passes & StepPlan round-trip\n";
 }
 
+void test_host_terminal_batch() {
+    KvBlockAllocator kv(64);
+    ActiveSlotPool active(2);
+    GdnCheckpointPool gdn(16);
+    DFlashTipCache tips(2);
+    RadixTree tree(kv, gdn, &tips, 1024);
+    SchedulerConfig cfg;
+    cfg.max_running = 2;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    for (const std::size_t length : {64, 62}) {
+        for (int i = 0; i < 2; ++i) {
+            RequestSpec spec;
+            spec.prompt_tokens = make_tokens(90 + i, length);
+            sched.submit_request(std::move(spec));
+        }
+        auto p = sched.next_step();
+        require(p.kind == StepPlan::Kind::PrefillBatch && p.prefill_batch.size() == 2,
+                "pack two independent short prompts");
+        std::vector<PrefillChunkResult> first;
+        for (const auto& pf : p.prefill_batch) first.push_back({pf.request_id, 31});
+        sched.finish_prefill_batch(first);
+        p = sched.next_step();
+        require(p.kind == StepPlan::Kind::DecodeBatch && p.decode_entries.size() == 2,
+                "both rows need decode");
+        std::vector<DecodeStepResult> rows;
+        for (const auto& e : p.decode_entries) {
+            rows.push_back({e.request_id, {32, dims::kEosToken}, true,
+                            FinishReason::StopToken, false});
+        }
+        auto bad = rows;
+        bad.back().allow_gen_end_checkpoint = true;
+        require_throws([&] { sched.finish_host_terminal(bad); }, "uncomputed checkpoint");
+        require_throws([&] { sched.finish_host_terminal({rows.data(), 1}); }, "partial batch");
+        bad = rows;
+        bad.back().request_id = rows.front().request_id;
+        require_throws([&] { sched.finish_host_terminal(bad); }, "duplicate request");
+        require(sched.step_in_flight() && sched.take_completed().empty(), "batch remains atomic");
+
+        if (length == 62) {
+            require_throws([&] { sched.finish_host_terminal(rows); }, "aligned page end");
+            for (auto& row : rows) row.allow_gen_end_checkpoint = true;
+            const auto saves = sched.finish_decode_step(rows);
+            require(saves.size() == 2, "aligned pages need actual forward checkpoints");
+        } else {
+            require(sched.cancel_request(rows.back().request_id), "cancel in-flight row");
+            const auto cached = tree.cached_node_count();
+            sched.finish_host_terminal(rows);
+            require(tree.cached_node_count() == cached, "no terminal-only states in radix");
+        }
+        const auto completed = sched.take_completed();
+        require(completed.size() == 2 && sched.empty() && active.used_slots() == 0, "slot release");
+        for (std::size_t i = 0; i < completed.size(); ++i) {
+            const auto reason = length == 64 && i == 1 ? FinishReason::Cancelled
+                                                        : FinishReason::StopToken;
+            require(completed[i].finish_reason == reason &&
+                        completed[i].generated_tokens == std::vector<TokenId>{31, 32, dims::kEosToken},
+                    "terminal token accounting and cancellation");
+        }
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "no held uncomputed pages");
+    }
+}
+
 }  // namespace
 
 int main() {
     std::cout << "Running qwengine::cache Radix + Continuous Batching Scheduler tests...\n";
     test_allocators_and_vision_keys();
+    test_host_terminal_batch();
     test_1_eight_alternating_agent_sessions();
     test_2_branching_probe();
     test_3_mid_prompt_divergence();
