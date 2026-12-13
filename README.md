@@ -191,6 +191,10 @@ python3 scripts/bench_dispatch.py compare baseline-1.jsonl candidate-1.jsonl
 
 Compare correct answers per minute and check which edits finished before the cold prompt finished processing. The elapsed time includes all 12 request waves, from release of each wave through its last reply. Calibration, counter reads and server startup are excluded. The comparison rejects mismatched prompts, cache hits or server capacity. It reports shared mistakes as well as differences.
 
+On two GB10 nodes with the settings above, `fc5f34e` delivered a median of 103.2 correct answers per minute, up from 77.6 on `b3c1718`. It won all eight restart pairs with a median paired gain of 32.9%. We alternated which build ran first and used trials 1 through 8.
+
+Both builds answered all 304 requests correctly with normal stops. The visible text matched byte for byte on 296 replies. During cold scans, 40 of 48 warm edits finished before the scan completed, up from 8. Both builds reused 5,406,720 of 6,566,904 prompt tokens across the eight trials.
+
 ### Check prompt lookup
 
 Run the following command on a fresh, idle pair for each build. Use the same trial number for both builds and increment it at the next restart. Leave the sampling seed unset.
