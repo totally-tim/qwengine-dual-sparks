@@ -276,6 +276,7 @@ private:
         std::uint32_t initial_matched_tokens = 0;
     };
 
+    enum class PrefillClass { Regular, Short, Warm };
     struct RunningRequest {
         std::uint64_t request_id = 0;
         std::int32_t active_slot = -1;
@@ -314,7 +315,7 @@ private:
 
         std::int32_t pending_restore_ckpt = -1;
         bool needs_full_block_table_sync = true;
-        bool short_at_admission = false;
+        PrefillClass prefill_class = PrefillClass::Regular;
         bool has_run_any_step = false;
         bool resumed_from_preemption = false;
         bool cancelled = false;

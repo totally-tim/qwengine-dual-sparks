@@ -1529,6 +1529,94 @@ void test_bounded_short_prefill() {
             "no resources held after burst cancellation");
 }
 
+void test_warm_prefill_fairness() {
+    for (bool enabled : {false, true}) {
+        KvBlockAllocator kv(4096);
+        ActiveSlotPool active(8);
+        GdnCheckpointPool gdn(128);
+        DFlashTipCache tips(8);
+        RadixTree tree(kv, gdn, &tips, 2048);
+        SchedulerConfig cfg;
+        cfg.max_running = 8;
+        cfg.prefill_chunk_size = cfg.checkpoint_interval = 2048;
+        cfg.mixed_prefill_chunk_size = 256;
+        cfg.short_prefill_threshold = enabled ? 512 : 0;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+        auto request = [](int seed, int n) {
+            RequestSpec r;
+            r.prompt_tokens = make_tokens(seed, n);
+            r.max_new_tokens = 1;
+            return r;
+        };
+        auto tail = [&](int n) {
+            auto r = request(4801, 4096);
+            const auto extra = make_tokens(4802 + n, n);
+            r.prompt_tokens.insert(r.prompt_tokens.end(), extra.begin(), extra.end());
+            return r;
+        };
+        (void)run_single_request_to_completion(sched, tail(5));
+        auto stream = request(4803, 69);
+        stream.max_new_tokens = 200;
+        const auto streaming = sched.submit_request(std::move(stream));
+        const auto first = sched.next_step();
+        require(first.kind == StepPlan::Kind::PrefillChunk &&
+                    first.prefill.request_id == streaming && first.prefill.is_final_chunk,
+                "start stream before warm continuation");
+        sched.finish_prefill_chunk({streaming, 121});
+
+        const auto scan = sched.submit_request(request(4804, 65536));
+        const auto warm = sched.submit_request(tail(513));
+        int decodes = 0, cold_chunks = 0, warm_chunks = 0, new_tokens = 0;
+        int last_prefill = -1;
+        for (int i = 0; i < 16; ++i) {
+            const auto step = sched.next_step();
+            if (step.kind == StepPlan::Kind::DecodeBatch) {
+                require(step.decode_entries.size() == 1 &&
+                            step.decode_entries.front().request_id == streaming,
+                        "unexpected stream in mixed schedule");
+                const std::vector<DecodeStepResult> tokens{{streaming, {122}, false}};
+                (void)sched.finish_decode_step(tokens);
+                ++decodes;
+                continue;
+            }
+            require(step.kind == StepPlan::Kind::PrefillChunk && step.prefill.tokens.size() <= 256,
+                    "warm bypass must respect the mixed chunk cap");
+            require(decodes > last_prefill,
+                    "an active decoder must run between a scan and a promoted continuation");
+            last_prefill = decodes;
+            const auto& pf = step.prefill;
+            if (pf.request_id == scan) {
+                require(!enabled || cold_chunks < warm_chunks,
+                        "an unrelated warm continuation must not wait for a long scan");
+                ++cold_chunks;
+                sched.finish_prefill_chunk({scan, std::nullopt});
+                if (!enabled) break;
+            } else {
+                require(enabled && pf.request_id == warm && warm_chunks == cold_chunks &&
+                            decodes >= warm_chunks &&
+                            pf.start_pos == static_cast<std::uint32_t>(4096 + new_tokens),
+                        "warm promotion must yield to the scan and the active stream");
+                ++warm_chunks;
+                new_tokens += static_cast<int>(pf.tokens.size());
+                sched.finish_prefill_chunk({warm, pf.is_final_chunk ? std::optional<TokenId>(123)
+                                                                    : std::nullopt});
+                if (pf.is_final_chunk) break;
+            }
+        }
+        require(cold_chunks > 0 && decodes > 0 && new_tokens == (enabled ? 513 : 0),
+                "warm continuation did not complete within its turn bound");
+        require(sched.cancel_request(scan) && sched.cancel_request(streaming),
+                "finish the scan and stream");
+        if (!enabled) require(sched.cancel_request(warm), "disabled priority preserves queue order");
+        require(sched.next_step().kind == StepPlan::Kind::Idle && sched.empty(),
+                "drain mixed prefill queue");
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+                "no resources held after mixed prefill cancellation");
+    }
+}
+
 void test_admission_without_reclaimable_pages() {
     KvBlockAllocator kv(2);
     ActiveSlotPool active(1);
@@ -2611,6 +2699,7 @@ int main() {
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
     test_bounded_short_prefill();
+    test_warm_prefill_fairness();
     test_split_under_pressure();
     test_pack_medium_tails();
     test_serial_branch_boundary();

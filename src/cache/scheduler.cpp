@@ -815,7 +815,15 @@ void Scheduler::admit_waiting() {
         req.generated_tokens = std::move(pending.generated_tokens);
         req.resumed_from_preemption = pending.resumed_from_preemption;
         req.initial_matched_tokens = pending.initial_matched_tokens;
-        req.short_at_admission = is_short;
+        // Classify once. Following a live request to a shared checkpoint
+        // must never give its unstarted siblings priority over the producer.
+        if (is_short) {
+            req.prefill_class = PrefillClass::Short;
+        } else if (config_.short_prefill_threshold > 0 && match.matched_tokens > 0 &&
+                   remaining <= static_cast<std::uint32_t>(config_.prefill_chunk_size) &&
+                   !req.resumed_from_preemption && !req.has_vision && req.rope_delta == 0) {
+            req.prefill_class = PrefillClass::Warm;
+        }
         req.common_tokens = match.common_tokens;
         req.block_table = std::move(match.matched_kv_pages);
         req.start_at(match.locked_node_id, match.matched_tokens, match.gdn_ckpt_slot);
@@ -1268,7 +1276,10 @@ StepPlan Scheduler::build_prefill_step() {
         const auto front_it = running_.find(prefilling_.front());
         if (front_it != running_.end()) {
             const ChunkBounds front_b = compute_bounds(front_it->second, full_chunk_cap);
-            if (is_packable(front_it->second, front_b)) {
+            // Only short requests may spend a whole packed chunk out of turn.
+            const bool warm_turn = deferred_prefill_ != 0 &&
+                                   front_it->second.prefill_class == PrefillClass::Warm;
+            if (!warm_turn && is_packable(front_it->second, front_b)) {
                 struct BatchCandidate {
                     std::uint64_t req_id = 0;
                     ChunkBounds bounds{};
@@ -1588,8 +1599,24 @@ StepPlan Scheduler::next_step() {
         // A shared checkpoint must not promote a queued sibling ahead of
         // the request still filling the rest of the same prefix.
         next = std::find_if(prefilling_.begin(), prefilling_.end(), [&](std::uint64_t id) {
-            return running_.at(id).short_at_admission;
+            return running_.at(id).prefill_class == PrefillClass::Short;
         });
+        // A warm continuation just over the short threshold can otherwise
+        // wait behind every slice of an unrelated scan. Lend it one capped
+        // turn, then honor the active decoder and the older prefill.
+        const bool can_promote_warm = decoding_.empty() || consecutive_decode_steps_ > 0;
+        if (next == prefilling_.end() && prefilling_.size() > 1 && can_promote_warm) {
+            const auto& head = running_.at(prefilling_.front());
+            const auto left = head.prompt_tokens.size() - head.prefill_pos;
+            if (left > static_cast<std::size_t>(config_.prefill_chunk_size)) {
+                next = std::find_if(prefilling_.begin() + 1, prefilling_.end(), [&](auto id) {
+                    const auto& r = running_.at(id);
+                    return r.prefill_class == PrefillClass::Warm &&
+                           r.locked_node_id != head.locked_node_id &&
+                           r.prompt_tokens.size() - r.prefill_pos < left / 2;
+                });
+            }
+        }
         fast = next != prefilling_.end();
     }
 
@@ -1598,7 +1625,10 @@ StepPlan Scheduler::next_step() {
         decode_due_ = false;
         return build_decode_step();
     }
-    consecutive_decode_steps_ = 0;
+    // Count the decoder turn before a promoted warm chunk toward the
+    // older scan's quota. Leave at least one turn for the stream after it.
+    const bool warm = fast && running_.at(*next).prefill_class == PrefillClass::Warm;
+    consecutive_decode_steps_ = warm && !decoding_.empty() && config_.decode_priority_ratio > 1 ? 1 : 0;
     decode_due_ = fast && !decoding_.empty();
     deferred_prefill_ = fast && next != prefilling_.begin() ? prefilling_.front() : 0;
     if (next != prefilling_.end() && next != prefilling_.begin()) {
