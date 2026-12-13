@@ -19,6 +19,8 @@ struct ProcessedImage {
     int32_t grid_w = 0;  // patches along width  (even, multiple of spatial_merge_size=2)
     // Raw IEEE-754 BF16 bits, shape [grid_t * grid_h * grid_w, 1536].
     std::vector<uint16_t> patches_bf16;
+    // Retained only when a paged request can be preempted and replayed.
+    std::vector<uint8_t> resized_rgb;
     // 64-bit content hash of the encoded image bytes (used for prefix-cache safety).
     uint64_t content_hash = 0;
 
@@ -44,6 +46,9 @@ struct ResizedDims {
 [[nodiscard]] ResizedDims smart_resize(int32_t height, int32_t width, int32_t factor = 32,
                                        int32_t min_pixels = vision_dims::kVisionMinPixels,
                                        int32_t max_pixels = vision_dims::kVisionMaxPixels);
+
+// Recreate the first upload after a preempted prompt lost its cached prefix.
+[[nodiscard]] std::vector<uint16_t> replay_image_patches(const ProcessedImage& image);
 
 // Decodes an image data URI ("data:image/...;base64,...") into Qwen4-VL patches.
 // Throws std::invalid_argument on malformed URIs, unsupported formats, or invalid dimensions.

@@ -385,6 +385,46 @@ void test_template_scopes() {
     }
 }
 
+void test_image_admission(const text::Frontend& fe) {
+    using Budget = text::ImageMemory;
+    PromptInput in;
+    ChatMessage user;
+    user.parts.push_back({MessagePart::Kind::Text, "Describe this."});
+    user.parts.push_back({MessagePart::Kind::ImageUrl, {},
+                          "data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQr/AAA="});
+    in.messages.push_back(std::move(user));
+    auto prepared = fe.prepare(in);
+    const auto& image = prepared.images.at(0).image;
+    const auto bytes = image.patches_bf16.capacity() * sizeof(std::uint16_t) + image.resized_rgb.capacity();
+    const auto tokens = prepared.token_ids.size();
+
+    // Leave one byte less than the next preparation requires, without allocating a large fixture.
+    Budget queued;
+    queued.acquire(Budget::kLimit - Budget::kPreparation - bytes + 1);
+    auto invalid = in;
+    invalid.messages.front().parts.back().image_url = "invalid";
+    for (bool count : {false, true}) {
+        try {
+            if (count) (void)fe.count_tokens(invalid);
+            else (void)fe.prepare(invalid);
+            require(false, "image overload was ignored");
+        } catch (const RequestError& err) {
+            const auto api = serve::request_error_to_api_error(err);
+            require(api.status == 429 && api.code == "server_overloaded",
+                    "image overload must be reported before decoding");
+        }
+    }
+    PromptInput text_only;
+    text_only.messages.push_back({ChatRole::User, "Hello!"});
+    require(fe.count_tokens(text_only) > 0, "image admission blocked text");
+    prepared.release_patches();
+    require(fe.count_tokens(in) == tokens, "prefill did not release image memory");
+    prepared.release_images();
+    queued.shrink(0);
+    Budget recovered;
+    recovered.acquire(Budget::kLimit);
+}
+
 void test_qwen4_frontend_if_present() {
     const char* configured = std::getenv("QWENGINE_TEST_TOKENIZER");
     const std::filesystem::path tok_dir = configured ? configured : "/mnt/data/qwen4/nvfp4/tokenizer-compat";
@@ -394,6 +434,7 @@ void test_qwen4_frontend_if_present() {
         return;
     }
     auto fe = text::Frontend::load(tok_dir, text::FrontendOptions{{}, 8192});
+    test_image_admission(fe);
 
     // 1. Default (high) reasoning starts in reasoning.
     PromptInput in_high;

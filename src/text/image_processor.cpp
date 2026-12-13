@@ -3,20 +3,39 @@
 #include "core/model_dims.h"
 
 #include <cstdlib>
+#include <cstddef>
 
 // Limit individual decoder buffers, including compressed-image expansion scratch.
 namespace {
 constexpr std::size_t kMaxDecoderAllocation = 256ULL << 20;
-void* image_malloc(std::size_t bytes) {
-    return bytes <= kMaxDecoderAllocation ? std::malloc(bytes) : nullptr;
-}
+// stb is synchronous. Track simultaneous scratch allocations, including realloc
+// growth, on the decoding thread. No decoded stb allocation escapes this file.
+constexpr std::size_t kMaxDecoderBytes = 512ULL << 20;
+thread_local std::size_t decoder_bytes = 0;
+struct alignas(std::max_align_t) ImageAllocation {
+    std::size_t bytes;
+};
 void* image_realloc(void* ptr, std::size_t bytes) {
-    return bytes <= kMaxDecoderAllocation ? std::realloc(ptr, bytes) : nullptr;
+    if (bytes > kMaxDecoderAllocation || bytes > kMaxDecoderBytes - decoder_bytes) return nullptr;
+    auto* old = ptr ? static_cast<ImageAllocation*>(ptr) - 1 : nullptr;
+    const auto previous = old ? old->bytes : 0;
+    auto* next = static_cast<ImageAllocation*>(std::realloc(old, sizeof(ImageAllocation) + bytes));
+    if (!next) return nullptr;
+    next->bytes = bytes;
+    decoder_bytes = decoder_bytes - previous + bytes;
+    return next + 1;
+}
+void* image_malloc(std::size_t bytes) { return image_realloc(nullptr, bytes); }
+void image_free(void* ptr) {
+    if (!ptr) return;
+    auto* allocation = static_cast<ImageAllocation*>(ptr) - 1;
+    decoder_bytes -= allocation->bytes;
+    std::free(allocation);
 }
 }
 #define STBI_MALLOC(n) image_malloc(n)
 #define STBI_REALLOC(p, n) image_realloc(p, n)
-#define STBI_FREE(p) std::free(p)
+#define STBI_FREE(p) image_free(p)
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #include "stb/stb_image.h"
@@ -159,6 +178,7 @@ bool try_decode_webp(const uint8_t* data, std::size_t size, DecodedRgb& out) {
     if (!ptr || w <= 0 || h <= 0) {
         return false;
     }
+    check_source_dimensions(w, h);
     out.width  = w;
     out.height = h;
     out.rgb.assign(ptr, ptr + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
@@ -189,6 +209,7 @@ DecodedRgb decode_image_rgb(const uint8_t* data, std::size_t size) {
         throw std::invalid_argument(std::string("failed to decode image: ") +
                                     (reason ? reason : "unknown error"));
     }
+    check_source_dimensions(w, h);
     out.width  = w;
     out.height = h;
     out.rgb.assign(pixels.get(), pixels.get() + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
@@ -303,7 +324,70 @@ std::vector<uint8_t> resize_rgb_bicubic(const uint8_t* src, int32_t in_w, int32_
     return dst;
 }
 
+std::vector<uint16_t> pack_patches(const std::vector<uint8_t>& resized, ResizedDims dims,
+                                   const ImageProcessOptions& options) {
+    const int32_t p        = options.patch_size;
+    const int32_t m        = options.merge_size;
+    const int32_t tp       = options.temporal_patch_size;
+    const int32_t grid_h   = dims.height / p;
+    const int32_t grid_w   = dims.width / p;
+    const int32_t merged_h = grid_h / m;
+    const int32_t merged_w = grid_w / m;
+    const int32_t patch_dim = 3 * tp * p * p;
+
+    std::vector<uint16_t> patches(static_cast<std::size_t>(grid_h) * grid_w * patch_dim);
+    // Precompute uint8 -> normalized [-1, 1] BF16 lookup table: (v / 255 - 0.5) / 0.5 = v * 2/255 - 1.
+    std::array<uint16_t, 256> lut{};
+    for (int i = 0; i < 256; ++i) {
+        const float norm = (static_cast<float>(i) * (1.0f / 255.0f) - 0.5f) / 0.5f;
+        lut[static_cast<std::size_t>(i)] = float_to_bf16_rn(norm);
+    }
+
+    // Exact Qwen2VLImageProcessor.patchify order:
+    //   [grid_h/m, grid_w/m, m, m, C=3, T=2, patch_h=16, patch_w=16]
+    uint16_t* dst = patches.data();
+    const std::size_t stride_x = 3U;
+    const std::size_t stride_y = static_cast<std::size_t>(dims.width) * 3U;
+    for (int32_t mh = 0; mh < merged_h; ++mh) {
+        for (int32_t mw = 0; mw < merged_w; ++mw) {
+            for (int32_t sh = 0; sh < m; ++sh) {
+                for (int32_t sw = 0; sw < m; ++sw) {
+                    const int32_t py0 = (mh * m + sh) * p;
+                    const int32_t px0 = (mw * m + sw) * p;
+                    for (int32_t c = 0; c < 3; ++c) {
+                        for (int32_t t = 0; t < tp; ++t) {
+                            for (int32_t dy = 0; dy < p; ++dy) {
+                                const uint8_t* row =
+                                    resized.data() +
+                                    static_cast<std::size_t>(py0 + dy) * stride_y +
+                                    static_cast<std::size_t>(px0) * stride_x +
+                                    static_cast<std::size_t>(c);
+                                for (int32_t dx = 0; dx < p; ++dx) {
+                                    *dst++ = lut[row[static_cast<std::size_t>(dx) * 3U]];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return patches;
+}
+
 }  // namespace
+
+std::vector<uint16_t> replay_image_patches(const ProcessedImage& image) {
+    const auto n = std::int64_t(image.grid_h) * image.grid_w;
+    if (image.grid_h <= 0 || image.grid_w <= 0 ||
+        image.grid_h % vision_dims::kVisionSpatialMerge || image.grid_w % vision_dims::kVisionSpatialMerge ||
+        n > vision_dims::kVisionMaxPatches ||
+        image.resized_rgb.size() != std::size_t(n) * vision_dims::kVisionPatchDim / vision_dims::kVisionTemporalPatch) {
+        throw std::invalid_argument("invalid vision replay data");
+    }
+    return pack_patches(image.resized_rgb,
+                        {image.grid_h * vision_dims::kVisionPatchSize, image.grid_w * vision_dims::kVisionPatchSize}, {});
+}
 
 ResizedDims smart_resize(int32_t height, int32_t width, int32_t factor, int32_t min_pixels,
                          int32_t max_pixels) {
@@ -356,62 +440,19 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
     const int32_t factor     = options.patch_size * options.merge_size;
     const ResizedDims dims   = smart_resize(decoded.height, decoded.width, factor,
                                             options.min_pixels, options.max_pixels);
-    const std::vector<uint8_t> resized =
+    if (std::int64_t(decoded.height) * dims.width > (32LL << 20) ||
+        std::int64_t(dims.height) * dims.width > vision_dims::kVisionMaxPixels) {
+        throw std::invalid_argument("image resize exceeds pixel budget");
+    }
+    auto resized =
         resize_rgb_bicubic(decoded.rgb.data(), decoded.width, decoded.height, dims.width, dims.height);
 
-    const int32_t p        = options.patch_size;
-    const int32_t m        = options.merge_size;
-    const int32_t tp       = options.temporal_patch_size;
-    const int32_t grid_h   = dims.height / p;
-    const int32_t grid_w   = dims.width / p;
-    const int32_t merged_h = grid_h / m;
-    const int32_t merged_w = grid_w / m;
-    const int32_t patch_dim = 3 * tp * p * p;
-
     ProcessedImage out;
-    out.grid_t       = 1;
-    out.grid_h       = grid_h;
-    out.grid_w       = grid_w;
+    out.grid_h       = dims.height / options.patch_size;
+    out.grid_w       = dims.width / options.patch_size;
     out.content_hash = hash_bytes_fnv1a(data, size);
-    out.patches_bf16.resize(static_cast<std::size_t>(grid_h) * static_cast<std::size_t>(grid_w) *
-                            static_cast<std::size_t>(patch_dim));
-
-    // Precompute uint8 -> normalized [-1, 1] BF16 lookup table: (v / 255 - 0.5) / 0.5 = v * 2/255 - 1.
-    std::array<uint16_t, 256> lut{};
-    for (int i = 0; i < 256; ++i) {
-        const float norm = (static_cast<float>(i) * (1.0f / 255.0f) - 0.5f) / 0.5f;
-        lut[static_cast<std::size_t>(i)] = float_to_bf16_rn(norm);
-    }
-
-    // Exact Qwen2VLImageProcessor.patchify order:
-    //   [grid_h/m, grid_w/m, m, m, C=3, T=2, patch_h=16, patch_w=16]
-    uint16_t* dst = out.patches_bf16.data();
-    const std::size_t stride_x = 3U;
-    const std::size_t stride_y = static_cast<std::size_t>(dims.width) * 3U;
-    for (int32_t mh = 0; mh < merged_h; ++mh) {
-        for (int32_t mw = 0; mw < merged_w; ++mw) {
-            for (int32_t sh = 0; sh < m; ++sh) {
-                for (int32_t sw = 0; sw < m; ++sw) {
-                    const int32_t py0 = (mh * m + sh) * p;
-                    const int32_t px0 = (mw * m + sw) * p;
-                    for (int32_t c = 0; c < 3; ++c) {
-                        for (int32_t t = 0; t < tp; ++t) {
-                            for (int32_t dy = 0; dy < p; ++dy) {
-                                const uint8_t* row =
-                                    resized.data() +
-                                    static_cast<std::size_t>(py0 + dy) * stride_y +
-                                    static_cast<std::size_t>(px0) * stride_x +
-                                    static_cast<std::size_t>(c);
-                                for (int32_t dx = 0; dx < p; ++dx) {
-                                    *dst++ = lut[row[static_cast<std::size_t>(dx) * 3U]];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    out.patches_bf16 = pack_patches(resized, dims, options);
+    out.resized_rgb  = std::move(resized);
     return out;
 }
 

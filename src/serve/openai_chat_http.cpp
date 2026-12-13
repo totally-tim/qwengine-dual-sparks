@@ -86,6 +86,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     const OpenAIChatResponseIdentity identity = make_openai_chat_response_identity(request.model);
     auto lifecycle = std::make_shared<RequestLifecycle>(
         *this, req_id, request_summary(request, prepared.prompt_tokens));
+    // The engine owns its prompt now. Drop parsed image data URIs before waiting for generation.
+    request.generation.messages.clear();
 
     if (!request.stream) {
         GenerationOutcome outcome;

@@ -196,7 +196,7 @@ std::vector<std::uint64_t> compute_page_vision_hashes(const text::PreparedText& 
         const std::int32_t page_lo = static_cast<std::int32_t>(p * cache::kPageSize);
         const std::int32_t page_hi = page_lo + cache::kPageSize;
         bool intersects            = false;
-        for (const auto& img : prompt.images) {
+        for (const auto& img : prompt.image_sources()) {
             if (img.token_offset < page_hi && img.token_offset + img.token_count > page_lo) {
                 intersects = true;
                 break;
@@ -208,7 +208,7 @@ std::vector<std::uint64_t> compute_page_vision_hashes(const text::PreparedText& 
             const std::int32_t pos = page_lo + i;
             if (static_cast<std::size_t>(pos) >= prompt.token_ids.size()) break;
             std::uint64_t img_hash = 0ULL;
-            for (const auto& img : prompt.images) {
+            for (const auto& img : prompt.image_sources()) {
                 if (pos >= img.token_offset && pos < img.token_offset + img.token_count) {
                     img_hash = img.image.content_hash;
                     break;
@@ -234,7 +234,7 @@ struct Tp2SessionHello {
     std::uint8_t debug_hash   = 0;
     std::uint8_t has_dflash   = 0;
     std::uint8_t lookup_cap   = 0;
-    std::uint8_t pad          = 0;
+    std::uint8_t has_vision   = 0;
     std::int32_t max_running  = 0;
     std::int32_t max_context  = 0;
 };
@@ -450,6 +450,7 @@ struct RequestState {
     }
 
     void finish(GenerationResult value) {
+        prompt.release_images();
         {
             std::lock_guard lock(mu);
             result = std::move(value);
@@ -459,6 +460,7 @@ struct RequestState {
     }
 
     void fail(std::exception_ptr exception) {
+        prompt.release_images();
         {
             std::lock_guard lock(mu);
             error = std::move(exception);
@@ -570,6 +572,7 @@ private:
     [[nodiscard]] ResolvedLoopParameters resolve_request_loop(const RequestOptions& opt) const;
     void execute_checkpoint_ops(std::span<const cache::StepPlan::CheckpointOp> ops,
                                 const io::NgramHistory* restore_history, cudaStream_t s);
+    void discard_vision();
     double execute_step_plan(
         const cache::StepPlan& plan, const VisionChunkSideband* vision_sb,
         const StepMasks* step_masks,
@@ -586,7 +589,9 @@ private:
     // Engine-thread state.
     std::int32_t eos_token_ = dims::kEosToken;
     std::unique_ptr<model::ModelRuntime> rt_;
+    text::ImageMemory replay_memory_;
     engine::VisionTail vision_tail_;
+    engine::VisionProgress vision_progress_;
     model::EncodedVisionBatch vision_batch_;
     std::unique_ptr<model::StepRunner> runner_;
     std::unique_ptr<model::BatchStepRunner> batch_runner_;
@@ -923,6 +928,12 @@ void Engine::Impl::start_runtime() {
         sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots);
     }
 
+    // Reserve room for one replay upload before accepting requests. Even a
+    // full queue cannot prevent a preempted prompt from making progress.
+    if (multi_mode && options.tp_rank == 0 && rt_->has_vision()) {
+        replay_memory_.acquire(text::ImageMemory::kReplay);
+    }
+
     if (multi_mode && rt_->comm() != nullptr && rt_->comm()->is_distributed()) {
         comm::RdmaTransport* const comm = rt_->comm();
         if (options.tp_rank == 0) {
@@ -932,6 +943,7 @@ void Engine::Impl::start_runtime() {
             hello.debug_hash  = tp2_debug_hash_ ? 1u : 0u;
             hello.has_dflash  = rt_->has_dflash() ? 1u : 0u;
             hello.lookup_cap  = batch_lookup_cap_;
+            hello.has_vision  = rt_->has_vision() ? 1u : 0u;
             hello.max_running = rt_->state().max_running();
             hello.max_context = rt_->options().max_context;
             comm->send_control(&hello, sizeof(hello));
@@ -939,7 +951,7 @@ void Engine::Impl::start_runtime() {
             comm->recv_control(&ack, sizeof(ack));
             if (ack != 1u) {
                 throw std::runtime_error(
-                    "TP=2 rank 1 rejected session configuration (check matching build, lookup policy, --max-running, --ctx, and --dflash-dir)");
+                    "TP=2 rank 1 rejected session configuration (check matching build, lookup policy, --max-running, --ctx, --dflash-dir, and vision availability)");
             }
             if (tp2_debug_hash_) {
                 spdlog::info("TP=2 rank-0 negotiated debug hash verification: on");
@@ -952,7 +964,8 @@ void Engine::Impl::start_runtime() {
                 (hello.lookup_cap == batch_lookup_cap_) &&
                 (hello.max_running == rt_->state().max_running()) &&
                 (hello.max_context == rt_->options().max_context) &&
-                ((hello.has_dflash != 0u) == rt_->has_dflash());
+                ((hello.has_dflash != 0u) == rt_->has_dflash()) &&
+                ((hello.has_vision != 0u) == rt_->has_vision());
             const std::uint8_t ack = ok ? 1u : 0u;
             comm->send_control(&ack, sizeof(ack));
             if (!ok) {
@@ -960,11 +973,13 @@ void Engine::Impl::start_runtime() {
                     "TP=2 rank-0/rank-1 session configuration mismatch (r0 max_running=" +
                     std::to_string(hello.max_running) + " ctx=" + std::to_string(hello.max_context) +
                     " dflash=" + std::to_string(hello.has_dflash) +
-                    " lookup_cap=" + std::to_string(hello.lookup_cap) + " vs r1 max_running=" +
+                    " lookup_cap=" + std::to_string(hello.lookup_cap) +
+                    " vision=" + std::to_string(hello.has_vision) + " vs r1 max_running=" +
                     std::to_string(rt_->state().max_running()) + " ctx=" +
                     std::to_string(rt_->options().max_context) + " dflash=" +
                     std::to_string(rt_->has_dflash() ? 1 : 0) +
-                    " lookup_cap=" + std::to_string(batch_lookup_cap_) + ")");
+                    " lookup_cap=" + std::to_string(batch_lookup_cap_) + " vision=" +
+                    std::to_string(rt_->has_vision() ? 1 : 0) + ")");
             }
             tp2_debug_hash_ = (hello.debug_hash != 0u);
             batch_runner_->set_tp2_debug_hash(tp2_debug_hash_);
@@ -1077,6 +1092,16 @@ void Engine::Impl::execute_checkpoint_ops(std::span<const cache::StepPlan::Check
     }
 }
 
+void Engine::Impl::discard_vision() {
+    if (!vision_progress_.owner(vision_tail_)) throw std::runtime_error("no image in progress");
+    batch_runner_->finish_pending_tail();
+    rt_->drain_async_prefill();
+    vision_progress_ = {};
+    vision_tail_ = {};
+    vision_batch_ = {};
+    rt_->discard_vision();
+}
+
 double Engine::Impl::execute_step_plan(
     const cache::StepPlan& plan, const VisionChunkSideband* vision_sb,
     const StepMasks* step_masks,
@@ -1086,6 +1111,39 @@ double Engine::Impl::execute_step_plan(
     const std::function<void(std::span<const std::int32_t>)>& on_batch_first_tokens) {
     cudaStream_t s = rt_->stream();
     const auto t0  = Clock::now();
+
+    const auto encode_next_image = [&] {
+        const auto& pf = plan.prefill;
+        auto image = vision_sb->fresh().front();
+        const auto slice = vision_progress_.next(pf, *vision_sb);
+        std::vector<std::uint16_t> replay;
+        if (!slice.begin && vision_sb->replay) {
+            replay = text::replay_image_patches(*vision_sb->replay);
+            image.patches = replay.data();
+        }
+        if (!vision_sb->reused) {
+            vision_batch_ = {};
+            vision_tail_ = {};
+        }
+        if (!slice.final()) {
+            rt_->encode_vision_slice(image, slice);
+        } else {
+            rt_->encode_vision({&image, 1}, static_cast<std::int32_t>(pf.start_pos), vision_batch_, slice);
+            vision_tail_.append(pf, image);
+        }
+        vision_progress_.advance(pf, *vision_sb, slice);
+    };
+
+    if (plan.kind == cache::StepPlan::Kind::VisionSlice) {
+        if (!vision_sb || !vision_progress_.needs_slice(plan.prefill, *vision_sb) ||
+            !plan.pre_ops.empty() || !plan.post_ops.empty()) {
+            throw std::runtime_error("invalid vision slice");
+        }
+        batch_runner_->finish_pending_tail();
+        rt_->drain_async_prefill();
+        encode_next_image();
+        return seconds_between(t0, Clock::now());
+    }
 
     if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
         batch_runner_->finish_pending_tail();
@@ -1122,11 +1180,12 @@ double Engine::Impl::execute_step_plan(
             vci.full_prompt_mrope = false;
             vci.rope_delta        = vision_sb->rope_delta;
 
+            if (vision_progress_.needs_slice(pf, *vision_sb)) {
+                throw std::runtime_error("vision prefill before image is ready");
+            }
+            if (!vision_sb->fresh().empty()) encode_next_image();
+            vision_tail_.consume(pf);
             if (!vision_sb->images.empty()) {
-                if (!vision_sb->reuse_first) vision_batch_ = {};
-                const auto images = std::span(vision_sb->images).subspan(vision_sb->reuse_first ? 1 : 0);
-                rt_->encode_vision(images, p0, vision_batch_);
-                vision_tail_ = vision_sb->tail(pf);
                 const auto& encoded_vision = vision_batch_;
                 if (debug_hash && encoded_vision.embeds != nullptr &&
                     !encoded_vision.token_positions.empty()) {
@@ -1175,6 +1234,10 @@ double Engine::Impl::execute_step_plan(
             static_cast<std::int32_t>(pf.block_table_offset), async_overlap, local_prefill_mask,
             &pf.loop, known_prefill_token(pf));
 
+        if (pf.is_final_chunk && vision_tail_.request == pf.request_id) {
+            vision_tail_ = {};
+            vision_batch_ = {};
+        }
         batch_runner_->note_slot_tokens(pf.active_slot, pf.tokens);
         execute_checkpoint_ops(plan.post_ops, nullptr, s);
         if (pf.is_final_chunk) {
@@ -1694,6 +1757,15 @@ void Engine::Impl::run_batched_rank0() {
             if (it == active_requests.end()) continue;
             BatchedRequestContext& ctx = it->second;
 
+            if (vision_progress_.owner(vision_tail_) == info.request_id) {
+                if (comm) {
+                    cache::StepPlan discard;
+                    discard.kind = cache::StepPlan::Kind::DiscardVision;
+                    send_control_frame(comm, discard.serialize());
+                }
+                discard_vision();
+            }
+
             if (ctx.timed_out) {
                 ctx.rq->fail(std::make_exception_ptr(
                     RequestError(RequestErrorKind::QueueTimeout,
@@ -1897,6 +1969,13 @@ void Engine::Impl::run_batched_rank0() {
         CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
     };
 
+    std::optional<VisionChunkSideband> prepared_vision;
+    const cache::Scheduler::NeedsVisionSlice needs_slice = [&](const auto& pf) {
+        const auto& prompt = active_requests.at(pf.request_id).rq->prompt;
+        prepared_vision = VisionChunkSideband::build(prompt, pf, vision_tail_);
+        return vision_progress_.needs_slice(pf, *prepared_vision);
+    };
+
     std::exception_ptr step_failure;
     std::uint64_t step_counter = 0;
     for (;;) {
@@ -1996,14 +2075,15 @@ void Engine::Impl::run_batched_rank0() {
                 stopping = true;
                 break;
             }
-            cache::StepPlan plan = scheduler.next_step();
+            prepared_vision.reset();
+            cache::StepPlan plan = scheduler.next_step(needs_slice);
             drain_completed();
             if (plan.kind == cache::StepPlan::Kind::Idle) {
                 rt_->drain_async_prefill();
                 continue;
             }
 
-            if (!pending_extra_ops.empty()) {
+            if (!pending_extra_ops.empty() && plan.kind != cache::StepPlan::Kind::VisionSlice) {
                 plan.pre_ops.insert(plan.pre_ops.begin(), pending_extra_ops.begin(),
                                     pending_extra_ops.end());
                 pending_extra_ops.clear();
@@ -2317,7 +2397,8 @@ void Engine::Impl::run_batched_rank0() {
                 }
             }
 
-            if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+            if (plan.kind == cache::StepPlan::Kind::PrefillChunk ||
+                plan.kind == cache::StepPlan::Kind::VisionSlice) {
                 auto& ctx = active_requests.at(plan.prefill.request_id);
                 if (!ctx.started_prefill) {
                     ctx.started_prefill              = true;
@@ -2339,10 +2420,8 @@ void Engine::Impl::run_batched_rank0() {
                     }
                 }
 
-                std::optional<VisionChunkSideband> vision_sb;
-                if (ctx.rq->prompt.has_vision()) {
-                    vision_sb = VisionChunkSideband::build(ctx.rq->prompt, plan.prefill, vision_tail_);
-                }
+                if (!ctx.rq->prompt.has_vision()) prepared_vision.reset();
+                const auto& vision_sb = prepared_vision;
                 if (comm != nullptr) {
                     const std::uint8_t has_vis = vision_sb.has_value() ? 1u : 0u;
                     comm->send_control(&has_vis, sizeof(has_vis));
@@ -2372,6 +2451,9 @@ void Engine::Impl::run_batched_rank0() {
                                                 : std::function<void(std::int32_t)>{});
                 ctx.prefill_accum_s += secs;
                 local_.prefill_seconds += secs;
+                prepared_vision.reset();
+                if (plan.kind == cache::StepPlan::Kind::VisionSlice) continue;
+                if (plan.prefill.is_final_chunk) ctx.rq->prompt.release_patches();
                 local_.computed_prefill_tokens +=
                     static_cast<std::uint64_t>(plan.prefill.tokens.size());
 
@@ -2722,7 +2804,12 @@ void Engine::Impl::run_batched_rank1() {
                 spdlog::info("rank 1 received shutdown plan");
                 return;
             }
+            if (plan.kind == cache::StepPlan::Kind::DiscardVision) {
+                discard_vision();
+                continue;
+            }
             if (plan.kind == cache::StepPlan::Kind::Idle) {
+                // A text-only host terminal or checkpoint flush can fall between image slices.
                 rt_->drain_async_prefill();
                 if (!plan.pre_ops.empty()) {
                     execute_checkpoint_ops(plan.pre_ops, nullptr, rt_->stream());
@@ -2741,7 +2828,8 @@ void Engine::Impl::run_batched_rank1() {
             }
             const StepMasks* step_masks_ptr = step_masks ? &(*step_masks) : nullptr;
 
-            if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+            if (plan.kind == cache::StepPlan::Kind::PrefillChunk ||
+                plan.kind == cache::StepPlan::Kind::VisionSlice) {
                 std::uint8_t has_vis = 0u;
                 comm->recv_control(&has_vis, sizeof(has_vis));
                 std::optional<VisionChunkSideband> vision_sb;
@@ -3038,6 +3126,7 @@ void Engine::Impl::process(RequestState& rq) {
             }
             rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
                          &hooks, std::nullopt, vpi_ptr, &resolved_loop);
+            rq.prompt.release_images();
         } catch (const PrefillCancelled& cancelled) {
             seq_.resize(std::size_t(cancelled.position) + 1);
             sessions_->drop_above(cancelled.position);

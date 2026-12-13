@@ -12,6 +12,7 @@
 #include "cache/kv_allocator.h"
 #include "cache/radix_tree.h"
 #include "cache/scheduler.h"
+#include "engine/vision_sideband.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1169,12 +1170,17 @@ void test_7_step_plan_serialization_round_trip() {
         require(bytes == rebytes, "StepPlan re-serialized bytes not bit-identical: " + label);
     };
 
-    // 1. Idle & Shutdown plans.
+    // 1. Control plans.
     {
         StepPlan idle;
         idle.kind = StepPlan::Kind::Idle;
         idle.step_id = 42;
         verify_round_trip(idle, "Idle");
+
+        StepPlan discard;
+        discard.kind = StepPlan::Kind::DiscardVision;
+        verify_round_trip(discard, "DiscardVision");
+        require(discard.serialize() != StepPlan{}.serialize(), "discard must differ from idle");
 
         StepPlan shutdown;
         shutdown.kind = StepPlan::Kind::Shutdown;
@@ -1473,6 +1479,179 @@ void test_8_packed_short_prefill_batch() {
             "zero leaks after PrefillBatch test");
     std::cout << "  [PASS] Test 8: Packed short prefill batch (24 prompts -> 1 PrefillBatch, "
                  "bit-exact round-trip, vision/long fallback, 0 leaks)\n";
+}
+
+void test_vision_turns() {
+    KvBlockAllocator kv(2048);
+    ActiveSlotPool active(32);
+    GdnCheckpointPool gdn(256);
+    DFlashTipCache tips(64);
+    RadixTree tree(kv, gdn, &tips, 2048);
+    SchedulerConfig cfg;
+    cfg.decode_priority_ratio = 1;
+    cfg.prefill_chunk_size = 512;
+    cfg.mixed_prefill_chunk_size = 256;
+    cfg.short_prefill_threshold = 512;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    auto submit = [&](int seed, int prompt, int limit, bool image) {
+        RequestSpec r;
+        r.prompt_tokens = make_tokens(seed, prompt);
+        r.max_new_tokens = limit;
+        r.has_vision = image;
+        return sched.submit_request(std::move(r));
+    };
+
+    const auto stream = submit(100, 32, 99, false);
+    require(sched.next_step().prefill.request_id == stream, "start text stream");
+    sched.finish_prefill_chunk({stream, 100});
+    const auto large = submit(200, 4096, 1, true);
+    int slices = 0;
+    auto next = [&] {
+        auto plan = sched.next_step([&](const StepPlan::PrefillChunkPlan& pf) {
+            require(pf.request_id == large && pf.start_pos == 0 && pf.tokens.size() == 256,
+                    "vision preview must cover the next mixed prefill without moving it");
+            return ++slices <= 2;
+        });
+        require(StepPlan::deserialize(plan.serialize()) == plan, "interleaved vision plan round trip");
+        return plan;
+    };
+    auto decode = [&] {
+        const auto d = next();
+        require(d.kind == StepPlan::Kind::DecodeBatch && d.decode_entries.size() == 1 &&
+                    d.decode_entries[0].request_id == stream, "decoder blocked by image");
+        std::vector<DecodeStepResult> results{{stream, {101}, false}};
+        (void)sched.finish_decode_step(results);
+    };
+    auto slice = [&] {
+        const auto pages = kv.used_pages();
+        const auto p = next();
+        require(p.kind == StepPlan::Kind::VisionSlice && p.prefill.request_id == large &&
+                    p.pre_ops.empty() && p.post_ops.empty() && kv.used_pages() == pages,
+                "partial vision turn allocated prompt pages or checkpointed unfinished state");
+        sched.validate_invariants();
+    };
+    decode();
+    slice();
+    const auto small_img = submit(300, 128, 1, true);
+    const auto small_txt = submit(400, 48, 1, false);
+    const auto p = next();
+    require(p.kind == StepPlan::Kind::PrefillChunk && p.prefill.request_id == small_txt,
+            "short text can interrupt but images must not overwrite live residuals");
+    sched.finish_prefill_chunk({small_txt, 102});
+    decode();
+    slice();
+    decode();
+    const auto full = next();
+    require(full.kind == StepPlan::Kind::PrefillChunk && full.prefill.request_id == large &&
+                full.prefill.start_pos == 0 && full.prefill.reset_active_slot && slices == 3,
+            "only the first real chunk may reset the active slot");
+    sched.finish_prefill_chunk({large, std::nullopt});
+    require(sched.cancel_request(large) && sched.cancel_request(stream), "cancel after slice");
+    require(sched.next_step().prefill.request_id == small_img, "queued small image must progress");
+    sched.finish_prefill_chunk({small_img, 104});
+    const auto cancelled = submit(500, 8192, 1, true);
+    const auto c = sched.next_step([](const auto&) { return true; });
+    require(c.kind == StepPlan::Kind::VisionSlice && c.prefill.request_id == cancelled,
+            "begin cancel probe");
+    require(sched.cancel_request(cancelled), "cancel between vision slices");
+    require(sched.next_step().kind == StepPlan::Kind::Idle && sched.empty(),
+            "cancelled image must not re-enter the encoder");
+
+    const auto older = submit(610, 4096, 8, true);
+    const auto promoted = submit(620, 256, 8, true);
+    for (int i = 0; i < 3; ++i) {
+        const auto v = sched.next_step([](const auto&) { return true; });
+        require(v.kind == StepPlan::Kind::VisionSlice && v.prefill.request_id == promoted,
+                "a deferred image cannot overwrite an interrupted short image");
+    }
+    require(sched.cancel_request(promoted), "cancel promoted image");
+    const auto v = sched.next_step([](const auto&) { return true; });
+    require(v.prefill.request_id == older, "release the encoder after cancellation");
+    require(sched.cancel_request(older) && sched.next_step().kind == StepPlan::Kind::Idle,
+            "release older image");
+
+    // A cached image tail counts as short even if the full encoder is needed.
+    RequestSpec replay;
+    replay.prompt_tokens = make_tokens(630, 16461);
+    replay.page_vision_hashes.assign(258, 81);
+    replay.has_vision = true;
+    replay.max_new_tokens = 1;
+    (void)run_single_request_to_completion(sched, replay);
+    ++replay.prompt_tokens[16416];
+    const auto warm = sched.submit_request(std::move(replay));
+    auto still_encoding = [](const auto&) { return true; };
+    const auto begin = sched.next_step(still_encoding);
+    require(begin.kind == StepPlan::Kind::VisionSlice && begin.prefill.request_id == warm &&
+                begin.prefill.start_pos == 16384 && begin.prefill.tokens.size() == 77,
+            "warm image tail must exercise short-request priority");
+    const auto quick = submit(640, 24, 1, false);
+    const auto interrupt = sched.next_step(still_encoding);
+    require(interrupt.kind == StepPlan::Kind::PrefillChunk && interrupt.prefill.request_id == quick,
+            "an interrupted warm image must not block new short text");
+    sched.finish_prefill_chunk({quick, 105});
+    require(sched.next_step(still_encoding).prefill.request_id == warm,
+            "short text must leave the next turn to the warm image");
+    require(sched.cancel_request(warm) && sched.next_step().kind == StepPlan::Kind::Idle,
+            "cancel warm image");
+    sched.validate_invariants();
+    tree.evict_all_unlocked();
+    require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+            "released vision request resources");
+}
+
+// A short stream alternates the next vision preview between 1024 and 256
+// tokens. Selecting the largest visible image used to restart both images.
+void test_vision_preview_resize() {
+    KvBlockAllocator kv(128);
+    ActiveSlotPool active(4);
+    GdnCheckpointPool gdn(16);
+    DFlashTipCache tips(4);
+    RadixTree tree(kv, gdn, &tips, 1024);
+    SchedulerConfig cfg;
+    cfg.prefill_chunk_size = 4096;
+    cfg.mixed_prefill_chunk_size = 256;
+    cfg.default_spec_width = 1;
+    Scheduler sched(cfg, kv, active, gdn, tips, tree);
+    RequestSpec image;
+    image.prompt_tokens = make_tokens(711, 2054);
+    image.has_vision = true;
+    image.max_new_tokens = 1;
+    const auto id = sched.submit_request(std::move(image));
+
+    engine::VisionProgress progress;
+    engine::VisionChunkSideband sb;
+    auto needs = [&](const auto& pf) {
+        require(pf.request_id == id && pf.start_pos == 0, "unexpected vision preview");
+        sb.images = {{60, 64, nullptr, 20, 960}};
+        if (pf.tokens.size() > 983) sb.images.push_back({64, 64, nullptr, 983, 1024});
+        return progress.needs_slice(pf, sb);
+    };
+    const auto first = sched.next_step(needs);
+    require(first.kind == StepPlan::Kind::VisionSlice && first.prefill.tokens.size() == 1024,
+            "first preview must see both images");
+    const auto slice = progress.next(first.prefill, sb);
+    require(!slice.final(), "first image is large enough to interrupt");
+    progress.advance(first.prefill, sb, slice);
+
+    RequestSpec text;
+    text.prompt_tokens = make_tokens(712, 23);
+    text.max_new_tokens = 4;
+    const auto stream = sched.submit_request(std::move(text));
+    require(sched.next_step(needs).prefill.request_id == stream, "admit the short stream");
+    sched.finish_prefill_chunk({stream, 42});
+    for (int i = 0; i < cfg.decode_priority_ratio; ++i) {
+        require(sched.next_step(needs).kind == StepPlan::Kind::DecodeBatch, "interleave text decode");
+        const std::vector<DecodeStepResult> results{{stream, {43}}};
+        (void)sched.finish_decode_step(results);
+    }
+    const auto resumed = sched.next_step(needs);
+    require(resumed.kind == StepPlan::Kind::PrefillChunk && resumed.prefill.request_id == id &&
+                resumed.prefill.tokens.size() == 256 && progress.next(resumed.prefill, sb).begin == slice.end,
+            "a narrower preview must finish the interrupted image without restarting it");
+    sched.finish_prefill_chunk({id, std::nullopt});
+    require(sched.cancel_request(id) && sched.cancel_request(stream), "cancel resize probe");
+    require(sched.next_step(needs).kind == StepPlan::Kind::Idle && sched.empty(), "drain resize probe");
+    sched.validate_invariants();
 }
 
 void test_bounded_short_prefill() {
@@ -2841,6 +3020,8 @@ int main() {
     test_6_cancellation_and_preemption_leak_check();
     test_7_step_plan_serialization_round_trip();
     test_8_packed_short_prefill_batch();
+    test_vision_turns();
+    test_vision_preview_resize();
     test_bounded_short_prefill();
     test_short_bypass_during_scan();
     test_warm_prefill_fairness();

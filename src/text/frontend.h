@@ -3,6 +3,7 @@
 #pragma once
 
 #include "text/image_processor.h"
+#include "text/image_memory.h"
 #include "text/output_session.h"
 #include "text/structured_output.h"
 
@@ -44,6 +45,8 @@ struct PreparedImage {
 
 // Fully prepared prompt text (engine-independent).
 struct PreparedText {
+    // Declared first so its charge outlives all image storage during unwinding.
+    ImageMemory image_memory;
     std::string rendered; // empty for prepare_tokens()
     std::vector<TokenId> token_ids;
     std::vector<PreparedImage> images;
@@ -59,7 +62,17 @@ struct PreparedText {
     bool allow_prefix_reuse = true;
     PromptPreparationStats stats;
 
-    [[nodiscard]] bool has_vision() const noexcept { return !images.empty(); }
+    [[nodiscard]] std::span<const PreparedImage> image_sources() const noexcept {
+        return images.empty() ? replay_ : images;
+    }
+    [[nodiscard]] bool has_vision() const noexcept { return !image_sources().empty(); }
+    void release_patches() noexcept;
+    void release_images() noexcept;
+
+private:
+    // A paged request can lose its entire prefix under KV pressure. Keep only
+    // lossless RGB and image spans until decode completes, even without reuse.
+    std::vector<PreparedImage> replay_;
 };
 
 class Frontend {

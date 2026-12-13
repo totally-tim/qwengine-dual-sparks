@@ -156,7 +156,6 @@ public:
     [[nodiscard]] std::size_t vision_vram_bytes() const noexcept {
         return vision_encoder_ ? vision_encoder_->vram_bytes() : 0;
     }
-    [[nodiscard]] VisionEncoder* vision_encoder() noexcept { return vision_encoder_.get(); }
     [[nodiscard]] comm::RdmaTransport* comm() noexcept { return comm_.get(); }
     [[nodiscard]] const comm::RdmaTransport* comm() const noexcept { return comm_.get(); }
     [[nodiscard]] int tp_size() const noexcept { return options_.tp_size; }
@@ -190,9 +189,13 @@ public:
     void set_rope_delta(int32_t delta) noexcept { rope_delta_ = delta; }
     [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
 
+    // Drop both an unfinished ViT pass and any already merged rows on cancellation.
+    void discard_vision();
+    void encode_vision_slice(const VisionImageInput& image, VisionSlice slice);
+
     // Appends images from this chunk to a retained batch, or starts one with an empty batch.
     void encode_vision(std::span<const VisionImageInput> images, int32_t min_token_pos,
-                       EncodedVisionBatch& batch);
+                       EncodedVisionBatch& batch, VisionSlice slice = {});
 
     // Eager single-sequence prefill of `tokens` at the current position (chunks of prefill_chunk).
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,

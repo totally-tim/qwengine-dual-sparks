@@ -282,6 +282,23 @@ Frontend::Frontend(Frontend&&) noexcept            = default;
 Frontend& Frontend::operator=(Frontend&&) noexcept = default;
 Frontend::~Frontend()                              = default;
 
+void PreparedText::release_patches() noexcept {
+    if (images.empty()) return;
+    std::size_t retained = 0;
+    for (auto& pi : images) {
+        std::vector<uint16_t>().swap(pi.image.patches_bf16);
+        retained += pi.image.resized_rgb.capacity();
+    }
+    replay_.swap(images);
+    image_memory.shrink(retained);
+}
+
+void PreparedText::release_images() noexcept {
+    std::vector<PreparedImage>().swap(images);
+    std::vector<PreparedImage>().swap(replay_);
+    image_memory.shrink(0);
+}
+
 PreparedText Frontend::prepare(PromptInput input, const PreparationControl& control) const {
     check_preparation_control(control, "prompt preparation");
     const auto start = Clock::now();
@@ -299,6 +316,7 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
         for (const auto& part : msg.parts) {
             if (part.kind == MessagePart::Kind::ImageUrl) {
                 check_preparation_control(control, "image preprocessing");
+                if (processed_images.empty()) result.image_memory.acquire(ImageMemory::kPreparation);
                 auto image = process_image_url(part.image_url, image_options);
                 image_tokens += static_cast<std::size_t>(image.num_tokens());
                 if (image_tokens > image_budget) throw std::invalid_argument("request exceeds image pixel budget");
@@ -408,6 +426,13 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
         result.mrope_delta                 = final_max_plus1 - total_len;
     }
 
+    if (result.has_vision()) {
+        std::size_t retained = 0;
+        for (const auto& pi : result.images) {
+            retained += pi.image.patches_bf16.capacity() * sizeof(uint16_t) + pi.image.resized_rgb.capacity();
+        }
+        result.image_memory.shrink(retained);
+    }
     result.rendered = std::move(rendered.text);
     const auto end  = Clock::now();
     result.stats.render_seconds   = std::chrono::duration<double>(rendered_at - start).count();

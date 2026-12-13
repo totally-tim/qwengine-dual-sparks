@@ -377,8 +377,24 @@ void ModelRuntime::reset_sequence() {
     reset_dflash_supplement();
 }
 
+void ModelRuntime::discard_vision() {
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    vision_encoder_->discard_image();
+    vision_embed_buf_ = DeviceBuffer{};
+}
+
+void ModelRuntime::encode_vision_slice(const VisionImageInput& image, VisionSlice slice) {
+    if (!vision_encoder_ || slice.final()) {
+        throw std::runtime_error("invalid vision slice");
+    }
+    const auto handle = comm_ ? comm_->device_handle() : comm::DeviceCommHandle{};
+    vision_encoder_->encode_image(image.patches, image.grid_h, image.grid_w, nullptr,
+                                  stream_, handle, slice);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
 void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32_t min_token_pos,
-                                 EncodedVisionBatch& batch) {
+                                 EncodedVisionBatch& batch, VisionSlice slice) {
     if (images.empty()) return;
     if (!vision_encoder_) {
         throw std::runtime_error("encode_vision: vision encoder is not loaded");
@@ -410,7 +426,7 @@ void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32
         if (img.token_offset + img.token_count <= min_token_pos) continue;
         vision_encoder_->encode_image(img.patches, img.grid_h, img.grid_w,
                                       dst + batch.token_positions.size() * dims::kHidden,
-                                      stream_, handle);
+                                      stream_, handle, slice);
         for (int32_t i = 0; i < img.token_count; ++i) {
             batch.token_positions.push_back(img.token_offset + i);
         }

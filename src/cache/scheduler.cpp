@@ -13,7 +13,7 @@ namespace qwengine::cache {
 namespace {
 
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
-constexpr std::uint32_t kStepPlanVersion = 4u;
+constexpr std::uint32_t kStepPlanVersion = 5u;
 constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
 constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
 
@@ -423,7 +423,7 @@ std::vector<std::uint8_t> StepPlan::serialize() const {
     w.write_ckpt_ops(pre_ops);
     w.write_ckpt_ops(post_ops);
 
-    if (kind == Kind::PrefillChunk) {
+    if (kind == Kind::PrefillChunk || kind == Kind::VisionSlice) {
         w.write_prefill_chunk(prefill);
     } else if (kind == Kind::PrefillBatch) {
         w.write_u32(static_cast<std::uint32_t>(prefill_batch.size()));
@@ -475,7 +475,7 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
 
     StepPlan plan;
     const std::uint8_t kind_raw = r.read_u8();
-    if (kind_raw > static_cast<std::uint8_t>(Kind::PrefillBatch)) {
+    if (kind_raw > static_cast<std::uint8_t>(Kind::DiscardVision)) {
         throw std::runtime_error("StepPlan::deserialize: invalid StepPlan::Kind");
     }
     plan.kind = static_cast<Kind>(kind_raw);
@@ -483,7 +483,7 @@ StepPlan StepPlan::deserialize(std::span<const std::uint8_t> bytes) {
     plan.pre_ops = r.read_ckpt_ops();
     plan.post_ops = r.read_ckpt_ops();
 
-    if (plan.kind == Kind::PrefillChunk) {
+    if (plan.kind == Kind::PrefillChunk || plan.kind == Kind::VisionSlice) {
         plan.prefill = r.read_prefill_chunk();
     } else if (plan.kind == Kind::PrefillBatch) {
         const std::uint32_t n = r.read_u32();
@@ -668,6 +668,7 @@ bool Scheduler::cancel_request(std::uint64_t request_id) {
 }
 
 void Scheduler::erase_from_phase_list(std::uint64_t request_id) {
+    if (vision_owner_ == request_id) vision_owner_ = 0;
     prefilling_.erase(std::remove(prefilling_.begin(), prefilling_.end(), request_id),
                       prefilling_.end());
     decoding_.erase(std::remove(decoding_.begin(), decoding_.end(), request_id), decoding_.end());
@@ -1083,7 +1084,7 @@ std::uint32_t Scheduler::shared_prefill_end(const RunningRequest& owner, std::ui
                ? shared : end;
 }
 
-StepPlan Scheduler::build_prefill_step() {
+StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
     while (!prefilling_.empty() && running_.find(prefilling_.front()) == running_.end()) {
         prefilling_.pop_front();
     }
@@ -1368,6 +1369,20 @@ StepPlan Scheduler::build_prefill_step() {
             config_.short_prefill_threshold > 0 &&
             total_uncached <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
         const ChunkBounds b = compute_bounds(req, is_short ? full_chunk_cap : long_chunk_cap, !is_short);
+        if (req.has_vision && vision) {
+            StepPlan slice;
+            slice.prefill.request_id = req_id;
+            slice.prefill.start_pos  = b.start_pos;
+            slice.prefill.tokens.assign(req.prompt_tokens.begin() + b.start_pos,
+                                        req.prompt_tokens.begin() + b.end_pos);
+            if (vision(slice.prefill)) {
+                vision_owner_ = req_id;
+                slice.kind = StepPlan::Kind::VisionSlice;
+                slice.step_id = ++step_id_;
+                return slice;
+            }
+            if (vision_owner_ == req_id) vision_owner_ = 0;
+        }
 
         if (!ensure_kv_pages_for_request(req, b.needed_pages, nullptr)) continue;
 
@@ -1566,7 +1581,7 @@ StepPlan Scheduler::build_decode_step() {
     return plan;
 }
 
-StepPlan Scheduler::next_step() {
+StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
     if (step_in_flight_) {
         throw std::logic_error(
             "Scheduler::next_step: previous step still in flight; call finish_* first");
@@ -1599,8 +1614,15 @@ StepPlan Scheduler::next_step() {
         // A shared checkpoint must not promote a queued sibling ahead of
         // the request still filling the rest of the same prefix.
         next = std::find_if(prefilling_.begin(), prefilling_.end(), [&](std::uint64_t id) {
-            return running_.at(id).prefill_class == PrefillClass::Short;
+            const auto& req = running_.at(id);
+            // A warm image can still need the entire encoder. Give newly
+            // arrived short text a turn before resuming that image.
+            return req.prefill_class == PrefillClass::Short && (!req.has_vision || vision_owner_ == 0);
         });
+        if (next == prefilling_.end() && vision_owner_ != 0 &&
+            running_.at(vision_owner_).prefill_class == PrefillClass::Short) {
+            next = std::find(prefilling_.begin(), prefilling_.end(), vision_owner_);
+        }
         // When an active scan can spare two decoder turns, spend one
         // either side of the bypass. Keep the first short batch immediate
         // when there is no unfinished scan.
@@ -1631,6 +1653,14 @@ StepPlan Scheduler::next_step() {
         decode_due_ = false;
         return build_decode_step();
     }
+    if (vision_owner_ != 0) {
+        // The deferred head can itself be another image after a short
+        // image was promoted. Do not let it replace an unfinished residual.
+        const auto selected = next != prefilling_.end() ? *next : prefilling_.front();
+        if (selected != vision_owner_ && running_.at(selected).has_vision) {
+            next = std::find(prefilling_.begin(), prefilling_.end(), vision_owner_);
+        }
+    }
     // A turn before an overtaking prefill counts toward the scan's quota.
     // Always leave a turn for the active stream after the bypass.
     const bool credit = fast && next != prefilling_.begin() && consecutive_decode_steps_ > 0;
@@ -1640,7 +1670,7 @@ StepPlan Scheduler::next_step() {
     if (next != prefilling_.end() && next != prefilling_.begin()) {
         std::rotate(prefilling_.begin(), next, next + 1);
     }
-    return build_prefill_step();
+    return build_prefill_step(vision);
 }
 
 bool Scheduler::is_stop_token(const RunningRequest& req, TokenId tok) const noexcept {

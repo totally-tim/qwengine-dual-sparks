@@ -10,6 +10,7 @@
 #include "core/safetensors.h"
 #include "kernels/vision/vision.h"
 #include "kernels/vision/vision_dims.h"
+#include "model/vision_input.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -50,7 +51,9 @@ public:
     // embeddings [(grid_h/2) * (grid_w/2), 2048] at `out_dev`.
     void encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,
                       __nv_bfloat16* out_dev, cudaStream_t stream,
-                      const comm::DeviceCommHandle& handle);
+                      const comm::DeviceCommHandle& handle, VisionSlice slice = {});
+
+    void discard_image() { scratch_buf_ = DeviceBuffer{}; }
 
     [[nodiscard]] std::size_t vram_bytes() const noexcept { return weights_buf_.bytes; }
     [[nodiscard]] std::size_t scratch_bytes() const noexcept { return scratch_buf_.bytes; }

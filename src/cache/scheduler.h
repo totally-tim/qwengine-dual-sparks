@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -48,6 +49,8 @@ struct StepPlan {
         DecodeBatch = 2,
         Shutdown = 3,
         PrefillBatch = 4,
+        VisionSlice = 5,
+        DiscardVision = 6,
     };
 
     struct CheckpointOp {
@@ -222,7 +225,10 @@ public:
 
     // Produces the next Rank-0/Rank-1 executable StepPlan (Idle, PrefillChunk, PrefillBatch,
     // or DecodeBatch).
-    [[nodiscard]] StepPlan next_step();
+    // A vision slice uses no KV pages or active model state. There is no finish
+    // call. The same chunk is eligible again after the next decode turn.
+    using NeedsVisionSlice = std::function<bool(const StepPlan::PrefillChunkPlan&)>;
+    [[nodiscard]] StepPlan next_step(const NeedsVisionSlice& vision = {});
 
     // Commits completed prefill chunk progress, aligned 64-tok Radix prefix segments + checkpoints,
     // and transitions final chunks into the decoding set.
@@ -358,7 +364,7 @@ private:
 
     void reap_cancelled();
     void admit_waiting();
-    StepPlan build_prefill_step();
+    StepPlan build_prefill_step(const NeedsVisionSlice& vision);
     StepPlan build_decode_step();
     // On failure the requester has been requeued or completed. Its reference is invalid.
     bool ensure_kv_pages_for_request(RunningRequest& requester, std::size_t needed,
@@ -401,6 +407,7 @@ private:
     std::deque<PendingRequest> waiting_;
     std::unordered_map<std::uint64_t, RunningRequest> running_;
     std::deque<std::uint64_t> prefilling_;
+    std::uint64_t vision_owner_ = 0;
     std::vector<std::uint64_t> decoding_;
     std::vector<CompletedRequestInfo> completed_;
 

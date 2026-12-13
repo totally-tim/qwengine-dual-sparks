@@ -5,6 +5,7 @@
 #include "model/vision_input.h"
 #include "text/frontend.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -14,18 +15,50 @@
 
 namespace qwengine::engine {
 
-// Only the final image in one chunk can also be the first image in the next.
-// A different request or a discontinuity requires a fresh encode on both ranks.
-struct VisionTail {
-    std::uint64_t request = 0;
-    std::uint32_t next    = 0;
-    std::int32_t offset   = 0;
-    std::int32_t grid_h   = 0;
-    std::int32_t grid_w   = 0;
+// Host patch pointers are borrowed for one turn only.
+struct VisionImageKey {
+    std::int32_t offset = 0;
+    std::int32_t grid_h = 0;
+    std::int32_t grid_w = 0;
 
-    bool matches(const cache::StepPlan::PrefillChunkPlan& pf, const model::VisionImageInput& img) const {
-        return request != 0 && request == pf.request_id && next == pf.start_pos &&
-               img.token_offset == offset && img.grid_h == grid_h && img.grid_w == grid_w;
+    static VisionImageKey of(const model::VisionImageInput& im) {
+        return {im.token_offset, im.grid_h, im.grid_w};
+    }
+    bool operator==(const VisionImageKey&) const = default;
+};
+
+// A narrower preview can expose only a prefix of the already encoded images.
+// Keep the rest until the prompt advances past them.
+struct VisionTail {
+    using Chunk = cache::StepPlan::PrefillChunkPlan;
+
+    std::uint64_t request = 0;
+    std::uint32_t next = 0;
+    std::vector<VisionImageKey> ready;
+
+    [[nodiscard]] std::size_t reused(const Chunk& pf,
+                                     std::span<const model::VisionImageInput> images) const {
+        if (request != pf.request_id || next != pf.start_pos) return 0;
+        const auto count = std::min(ready.size(), images.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ready[i] != VisionImageKey::of(images[i])) return 0;
+        }
+        return count;
+    }
+
+    void append(const Chunk& pf, const model::VisionImageInput& image) {
+        request = pf.request_id;
+        next = pf.start_pos;
+        ready.push_back(VisionImageKey::of(image));
+    }
+
+    void consume(const Chunk& pf) {
+        if (request != pf.request_id || next != pf.start_pos) return;
+        next += static_cast<std::uint32_t>(pf.tokens.size());
+        std::erase_if(ready, [&](const auto& im) {
+            return im.offset + im.grid_h * im.grid_w / vision_dims::kVisionMergeUnit <=
+                   static_cast<std::int64_t>(next);
+        });
     }
 };
 
@@ -37,21 +70,19 @@ struct VisionChunkSideband {
     std::int32_t rope_delta = 0;
     std::vector<std::int32_t> mrope_t, mrope_h, mrope_w;  // T positions plus the block start
     std::vector<model::VisionImageInput> images;
-    bool reuse_first = false;
+    std::size_t reused = 0;
+    // Rank 0 only, borrowed until the first slice has uploaded this image.
+    const text::ProcessedImage* replay = nullptr;
+
+    [[nodiscard]] std::span<const model::VisionImageInput> fresh() const {
+        return std::span(images).subspan(reused);
+    }
 
     static VisionChunkSideband build(const text::PreparedText& prompt, const Chunk& pf,
                                      const VisionTail& previous);
     [[nodiscard]] std::vector<std::uint8_t> serialize() const;
     static VisionChunkSideband read(std::span<const std::uint8_t> bytes, const Chunk& pf,
                                     const VisionTail& previous);
-
-    [[nodiscard]] VisionTail tail(const Chunk& pf) const {
-        if (images.empty()) return {};
-        const auto& last = images.back();
-        const auto next = pf.start_pos + static_cast<std::uint32_t>(pf.tokens.size());
-        if (std::uint32_t(last.token_offset + last.token_count) <= next) return {};
-        return {pf.request_id, next, last.token_offset, last.grid_h, last.grid_w};
-    }
 
 private:
     void validate(const Chunk& pf) const {
@@ -72,6 +103,55 @@ private:
             total += patches;
             last_end = hi;
         }
+    }
+};
+
+// Encode the first unfinished image in prompt order. Decoder arrivals can
+// change either edge of a preview without changing the image computation.
+struct VisionProgress {
+    std::uint64_t request = 0;
+    VisionImageKey current;
+    int cursor = 0;
+
+    using Chunk = VisionChunkSideband::Chunk;
+
+    // The cursor resets at each merger. The batch still owns the preceding
+    // rows between images, including while text-only turns interleave.
+    [[nodiscard]] std::uint64_t owner(const VisionTail& tail) const {
+        if (cursor && tail.request && tail.request != request) {
+            throw std::logic_error("inconsistent vision owners");
+        }
+        return cursor ? request : tail.request;
+    }
+
+    [[nodiscard]] model::VisionSlice next(const Chunk& pf, const VisionChunkSideband& sb) const {
+        using namespace vision_dims;
+        if (sb.fresh().empty()) return {};
+        const auto& image = sb.fresh().front();
+        const auto patches = std::int64_t(image.token_count) * kVisionMergeUnit;
+        // Two attention products, four projections, and two MLP products.
+        // Count work in units of 2 * hidden multiply-adds. Split queries
+        // inside a layer only if one layer exceeds a whole turn.
+        const auto work = patches * (patches + 2 * kVisionHidden + kVisionInter);
+        constexpr auto budget = std::int64_t{1} << 30;
+        const int parts = static_cast<int>((work + budget - 1) / budget);
+        const int count = std::max(1, static_cast<int>(budget / work));
+        const int start = request == pf.request_id && current == VisionImageKey::of(image) ? cursor : 0;
+        return {start, std::min(kVisionDepth * parts, start + count), parts};
+    }
+
+    [[nodiscard]] bool needs_slice(const Chunk& pf, const VisionChunkSideband& sb) const {
+        return sb.fresh().size() > 1 || !next(pf, sb).final();
+    }
+
+    void advance(const Chunk& pf, const VisionChunkSideband& sb, model::VisionSlice slice) {
+        if (slice.final()) {
+            *this = {};
+            return;
+        }
+        request = pf.request_id;
+        current = VisionImageKey::of(sb.fresh().front());
+        cursor = slice.end;
     }
 };
 
@@ -100,18 +180,28 @@ inline VisionChunkSideband VisionChunkSideband::build(const text::PreparedText& 
     sb.mrope_h[T]                 = mrope_at(prompt.mrope_h, blk_start);
     sb.mrope_w[T]                 = mrope_at(prompt.mrope_w, blk_start);
 
-    for (const auto& pi : prompt.images) {
+    const auto sources = prompt.image_sources();
+    for (const auto& pi : sources) {
         if (std::int64_t(pi.token_offset) + pi.token_count <= start_pos ||
             pi.token_offset >= std::int64_t(start_pos) + T) continue;
         const auto& im = pi.image;
-        if (pi.token_count <= 0 || im.patches_bf16.size() !=
-                std::size_t(pi.token_count) * vision_dims::kVisionMergeUnit * vision_dims::kVisionPatchDim) {
+        const auto elements = std::size_t(pi.token_count) * vision_dims::kVisionMergeUnit *
+                              vision_dims::kVisionPatchDim;
+        const bool replay = im.patches_bf16.empty();
+        if (pi.token_count <= 0 ||
+            (replay ? im.resized_rgb.size() != elements / vision_dims::kVisionTemporalPatch
+                    : im.patches_bf16.size() != elements)) {
             throw std::runtime_error("wrong number of image patches");
         }
-        sb.images.push_back({im.grid_h, im.grid_w, im.patches_bf16.data(), pi.token_offset, pi.token_count});
+        sb.images.push_back({im.grid_h, im.grid_w, replay ? nullptr : im.patches_bf16.data(),
+                             pi.token_offset, pi.token_count});
     }
     sb.validate(pf);
-    sb.reuse_first = !sb.images.empty() && previous.matches(pf, sb.images.front());
+    sb.reused = previous.reused(pf, sb.images);
+    if (!sb.fresh().empty() && !sb.fresh().front().patches) {
+        const auto offset = sb.fresh().front().token_offset;
+        sb.replay = &std::ranges::find(sources, offset, &text::PreparedImage::token_offset)->image;
+    }
     return sb;
 }
 
@@ -130,7 +220,7 @@ inline std::vector<std::uint8_t> VisionChunkSideband::serialize() const {
         append(axis->data(), sizeof(std::int32_t) * axis->size());
     }
     word(static_cast<std::int32_t>(images.size()));
-    word(reuse_first);
+    word(static_cast<std::int32_t>(reused));
     for (const auto& img : images) {
         word(img.grid_h);
         word(img.grid_w);
@@ -173,8 +263,8 @@ inline VisionChunkSideband VisionChunkSideband::read(std::span<const std::uint8_
         sb.images.push_back({word(), word(), nullptr, word(), word()});
     }
     sb.validate(pf);
-    sb.reuse_first = !sb.images.empty() && previous.matches(pf, sb.images.front());
-    if (reuse != int(sb.reuse_first)) throw std::runtime_error("inconsistent image continuation");
+    sb.reused = previous.reused(pf, sb.images);
+    if (reuse != int(sb.reused)) throw std::runtime_error("inconsistent image continuation");
     return sb;
 }
 

@@ -115,7 +115,7 @@ std::unique_ptr<VisionEncoder> VisionEncoder::try_load(const SafetensorsModel& s
 
 void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,
                                  __nv_bfloat16* out_dev, cudaStream_t stream,
-                                 const comm::DeviceCommHandle& handle) {
+                                 const comm::DeviceCommHandle& handle, VisionSlice slice) {
     using namespace vision_dims;
     if (grid_h <= 0 || grid_w <= 0 || grid_h % kVisionSpatialMerge || grid_w % kVisionSpatialMerge ||
         int64_t(grid_h) * grid_w > kVisionMaxPatches) {
@@ -129,6 +129,11 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
                                             kVisionMergerDim / kVisionMergeUnit}));
     const auto cap = static_cast<std::size_t>(std::max(n, 4096));
     const auto size = cap * (4 * kVisionHidden + kVisionInter) * sizeof(__nv_bfloat16);
+    if (slice.parts < 1 || slice.parts > n || slice.begin < 0 || slice.begin >= slice.end ||
+        slice.end > kVisionDepth * slice.parts || (slice.begin && size > scratch_buf_.bytes) ||
+        (slice.final() && !out_dev)) {
+        throw std::invalid_argument("vision: invalid layer interval or output");
+    }
     if (size > scratch_buf_.bytes) scratch_buf_ = DeviceBuffer(size);
     auto* residual = static_cast<__nv_bfloat16*>(scratch_buf_.p);
     auto* q = residual + cap * kVisionHidden;
@@ -155,20 +160,22 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
         }
     };
 
-    // Project on the producer. This reduces the first transfer from 1536 to 1152 BF16s per patch.
-    if (handle.rank == 0) {
-        if (!patches_bf16_host) throw std::invalid_argument("vision: missing image patches");
-        const auto bytes = std::size_t(n) * kVisionPatchDim * sizeof(__nv_bfloat16);
-        CUDA_CHECK(cudaMemcpyAsync(wide, patches_bf16_host, bytes, cudaMemcpyHostToDevice, stream));
-        cublas_.gemm_bf16(wide, patch_proj_w_, residual, n, kVisionHidden, kVisionPatchDim,
-                          cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_pos_embed_add(residual, patch_proj_b_, pos_embed_w_, grid_h, grid_w, stream);
-    } else {
-        CUDA_CHECK(cudaMemsetAsync(wide, 0, std::size_t(n) * kVisionHidden * sizeof(*wide), stream));
-    }
-    if (handle.world_size == 2) {
-        if (handle.rank == 0) exchange(residual, nullptr, n);
-        else exchange(wide, residual, n);
+    if (slice.begin == 0) {
+        // Project on the producer. This reduces the first transfer from 1536 to 1152 BF16s per patch.
+        if (handle.rank == 0) {
+            if (!patches_bf16_host) throw std::invalid_argument("vision: missing image patches");
+            const auto bytes = std::size_t(n) * kVisionPatchDim * sizeof(__nv_bfloat16);
+            CUDA_CHECK(cudaMemcpyAsync(wide, patches_bf16_host, bytes, cudaMemcpyHostToDevice, stream));
+            cublas_.gemm_bf16(wide, patch_proj_w_, residual, n, kVisionHidden, kVisionPatchDim,
+                              cublas_ws_.p, cublas_ws_.bytes, stream);
+            kernels::vision_pos_embed_add(residual, patch_proj_b_, pos_embed_w_, grid_h, grid_w, stream);
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(wide, 0, std::size_t(n) * kVisionHidden * sizeof(*wide), stream));
+        }
+        if (handle.world_size == 2) {
+            if (handle.rank == 0) exchange(residual, nullptr, n);
+            else exchange(wide, residual, n);
+        }
     }
 
     // Small images take less time to replicate than to synchronize at every layer.
@@ -178,16 +185,23 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
     auto* x = residual + first * kVisionHidden;
     auto* attention = wide + first * kVisionHidden;
 
-    for (int32_t l = 0; l < kVisionDepth; ++l) {
+    for (int32_t l = slice.begin / slice.parts; l * slice.parts < slice.end; ++l) {
         const auto& b = blocks_[static_cast<std::size_t>(l)];
 
-        // Self-attention branch: x += proj(flash_attn(rope(qkv(norm1(x)))))
-        kernels::vision_layernorm(residual, b.norm1_w, b.norm1_b, norm, n, stream);
-        cublas_.gemm_bf16(norm, b.qkv_w, wide, n, kVisionQkvRows, kVisionHidden,
-                          cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_qkv_rope_split(wide, b.qkv_b, q, k, v, grid_h, grid_w,
-                                       stream);
-        kernels::vision_flash_attention_bf16(q, k, v, wide, n, first, rows, stream);
+        // Keep QKV and the completed query rows in the vision workspace across turns.
+        const int lo = std::max(0, slice.begin - l * slice.parts);
+        const int hi = std::min(slice.parts, slice.end - l * slice.parts);
+        if (lo == 0) {
+            kernels::vision_layernorm(residual, b.norm1_w, b.norm1_b, norm, n, stream);
+            cublas_.gemm_bf16(norm, b.qkv_w, wide, n, kVisionQkvRows, kVisionHidden,
+                              cublas_ws_.p, cublas_ws_.bytes, stream);
+            kernels::vision_qkv_rope_split(wide, b.qkv_b, q, k, v, grid_h, grid_w, stream);
+        }
+        const int begin = static_cast<int>(int64_t(lo) * rows / slice.parts);
+        const int end = static_cast<int>(int64_t(hi) * rows / slice.parts);
+        kernels::vision_flash_attention_bf16(q, k, v, wide, n, first + begin, end - begin, stream);
+        if (hi < slice.parts) return;
+
         cublas_.gemm_bf16(attention, b.proj_w, projected, rows, kVisionHidden, kVisionHidden,
                           cublas_ws_.p, cublas_ws_.bytes, stream);
         kernels::vision_bias_residual_add(x, projected, b.proj_b, rows, kVisionHidden, stream);
@@ -205,6 +219,8 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
         if (split) exchange(x, residual + (rows - first) * kVisionHidden, rows);
     }
 
+    if (!slice.final()) return;
+
     // Patch merger: norm(x [N, 1152]) -> reshape [N/4, 4608] -> fc1 -> exact GELU -> fc2 -> [N/4, 2048].
     const int32_t n_tokens = n / kVisionMergeUnit;
     kernels::vision_layernorm(residual, merger_norm_w_, merger_norm_b_, norm, n, stream);
@@ -218,9 +234,9 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
                              stream);
 
     // Keep a small reusable workspace. Release large-image scratch after its last read.
-    if (n > 8192) {
+    if (scratch_buf_.bytes > 8192 * (4 * kVisionHidden + kVisionInter) * sizeof(__nv_bfloat16)) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        scratch_buf_ = DeviceBuffer{};
+        discard_image();
     }
 }
 
