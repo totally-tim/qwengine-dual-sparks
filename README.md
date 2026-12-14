@@ -18,6 +18,33 @@ This is a fork of [satellitedown/qwengine](https://github.com/satellitedown/qwen
 
 ## Measured on two DGX Sparks
 
+### SGLang vs. qwengine
+
+Across the six stream counts below, qwengine [`89a9250`](https://github.com/totally-tim/qwengine-dual-sparks/commit/89a9250f4c144ee76ea2fc93b93dac407abeeeb0) recorded **1.47× to 1.88×** the original SGLang throughput for code generation. Near one million tokens, its cold prefill rate was **3.04×** the SGLang rate.
+
+We measured SGLang on December 5, 2026 and qwengine on December 13 using the same two Sparks, Qwen4-35B-A3B-NVFP4 and DFlash2 at TP=2. **The benchmark clients and settings differed**, so the ratios are approximate. For a comparison using the same client, see the [earlier runs with qwengine `e3e6e74`](#earlier-comparison-with-sglang).
+
+| Concurrent code streams | SGLang tok/s | qwengine tok/s | qwengine / SGLang |
+| ---: | ---: | ---: | ---: |
+| 1 | 137.3 | 254.3 | 1.85× |
+| 4 | 324.5 | 573.1 | 1.77× |
+| 8 | 530.8 | 780.5 | 1.47× |
+| 16 | 713.6 | 1,186.5 | 1.66× |
+| 24 | 798.2 | 1,457.2 | 1.83× |
+| 32 | 871.3 | 1,633.9 | 1.88× |
+
+Rates are aggregate output tokens per second. The SGLang sweep tested more streams than its production limit of 24. The [qwengine sweep](#code-generation-by-concurrency) used 384 tokens per stream and reports the median of six runs.
+
+| Long context and capacity | SGLang | qwengine |
+| --- | ---: | ---: |
+| Cold prompt length | 975,187 tokens | 1,023,994 tokens |
+| Cold prefill | 2,766 tok/s | 8,409 tok/s |
+| Exact identifiers recovered | 3/3 | 3/3 |
+| KV cache capacity | 2,623,104 tokens (BF16) | 4,980,736 tokens (K8V8) |
+| Production limit on running requests | 24 | 32 |
+
+The SGLang cache capacity reflects its December 7 upgrade. We have no matching SGLang run for the [21K session benchmark](#multi-session-throughput) or the current quality suite.
+
 ### Multi-session throughput
 
 We compared `b3c1718` and `89a9250` on the same pair with the [TP=2 settings below](#run-on-two-sparks). The [session benchmark](scripts/bench_tp2.py) sent three cold prompts of about 21,000 tokens each, followed by 17 waves with one to six simultaneous streams. It used low reasoning effort, temperatures of 0 and 1, and 672 output tokens per request.
@@ -123,7 +150,7 @@ The baseline is SGLang at TP=2 on the same machines and checkpoints, with a BF16
 
 ### Concurrent requests
 
-Each level sends one wave of identical code prompts with reasoning off and 256 output tokens; aggregate throughput includes time to first token. An earlier SGLang sweep with a different client and settings recorded 713.6 tok/s at 16 and 798.2 tok/s at 24 concurrent code requests. qwengine has not been run through that sweep, so those numbers are not comparable with this table.
+Each level sends one wave of identical code prompts with reasoning off and 256 output tokens. Aggregate throughput includes time to first token. Both engines used the same client here. The [December 5 SGLang sweep](#sglang-vs-qwengine) used a different client and settings.
 
 | Concurrency | SGLang aggregate tok/s | qwengine aggregate tok/s | Ratio | SGLang per-stream median | qwengine per-stream median | SGLang p95 TTFT | qwengine p95 TTFT |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
