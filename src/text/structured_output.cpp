@@ -2989,13 +2989,19 @@ std::optional<TokenId> StructuredOutputMatcher::next_forced_token() const {
     auto try_expect_value = [&](std::uint32_t schema_id) -> bool {
         const auto& node = schema_->node(schema_id);
         switch (node.kind) {
-        case CompiledSchema::NodeKind::Object:
-            // An open object has no fixed key. The first token can also include
-            // the quote, a newline, or the closing brace of an empty object.
-            if (node.allow_additional && node.properties.empty()) return false;
+        case CompiledSchema::NodeKind::Object: {
+            const auto ch = object_choices(node, 0, 0);
+            const bool fixed_empty = ch.can_close && !ch.can_emit_any_prop;
+            const bool fixed_key =
+                !ch.can_close && !ch.can_take_additional && ch.max_pick == ch.min_pick + 1u;
+            if (!fixed_empty && !fixed_key) return false;
             return advance_forced_byte('{');
-        case CompiledSchema::NodeKind::Array:
+        }
+        case CompiledSchema::NodeKind::Array: {
+            const bool fixed_empty = node.max_items && *node.max_items == 0 && node.min_items == 0;
+            if (!fixed_empty && node.min_items == 0) return false;
             return advance_forced_byte('[');
+        }
         case CompiledSchema::NodeKind::String:
             return advance_forced_byte('"');
         case CompiledSchema::NodeKind::LiteralSet: {
@@ -3043,7 +3049,8 @@ std::optional<TokenId> StructuredOutputMatcher::next_forced_token() const {
             const auto ch   = object_choices(obj, f.prop_idx, f.count);
             if (ch.can_close && !ch.can_emit_any_prop) {
                 progressed = advance_forced_byte('}');
-            } else if (!ch.can_close && ch.can_emit_any_prop) {
+            } else if (!ch.can_close && ch.can_emit_any_prop && !ch.can_take_additional &&
+                       ch.max_pick == ch.min_pick + 1u) {
                 progressed = advance_forced_byte(',');
             }
             break;
@@ -3146,9 +3153,73 @@ std::optional<TokenId> StructuredOutputMatcher::next_forced_token() const {
     }
     if (complete == 0) return std::nullopt;
 
+    const std::string_view prefix(forced_bytes.data(), complete);
+    const bool reached_root_done =
+        complete == forced_bytes.size() && cur.stack.size() == 1 &&
+        cur.stack[0].kind == Frame::Kind::RootDone;
+
+    // Do not force a token when a longer legal token can continue past the forced bytes:
+    // splitting a merged structural token (e.g. `":["` into `":[`) puts the model on an
+    // unnatural boundary that can skew the next sampled token.
+    if (!reached_root_done) {
+        Thread tail_thread;
+        const Thread* tail = &cur;
+        if (complete < forced_bytes.size()) {
+            next_threads = threads_;
+            if (!step_bytes(next_threads, prefix, *schema_) || next_threads.size() != 1) {
+                return std::nullopt;
+            }
+            tail_thread = std::move(next_threads[0]);
+            tail = &tail_thread;
+        }
+
+        const auto sorted = vocab_->sorted_tokens();
+        const auto eos = vocab_->eos_token_ids();
+        auto it = std::lower_bound(
+            sorted.begin(), sorted.end(), prefix,
+            [](const VocabIndex::SortedToken& entry, std::string_view key) {
+                return entry.bytes < key;
+            });
+
+        std::vector<Thread> byte_threads;
+        std::vector<Thread> scratch;
+        std::string next_key;
+        while (it != sorted.end() && it->bytes.starts_with(prefix)) {
+            if (it->bytes.size() == prefix.size()) {
+                ++it;
+                continue;
+            }
+            const auto next_byte = static_cast<unsigned char>(it->bytes[prefix.size()]);
+            byte_threads.clear();
+            step_byte_thread(*tail, next_byte, *schema_, byte_threads);
+            if (byte_threads.empty()) {
+                if (next_byte == 0xFFu) break;
+                next_key.assign(prefix);
+                next_key.push_back(static_cast<char>(next_byte + 1u));
+                it = std::lower_bound(
+                    it, sorted.end(), std::string_view(next_key),
+                    [](const VocabIndex::SortedToken& entry, std::string_view key) {
+                        return entry.bytes < key;
+                    });
+                continue;
+            }
+            while (it != sorted.end() && it->bytes.starts_with(prefix) &&
+                   it->bytes.size() > prefix.size() &&
+                   static_cast<unsigned char>(it->bytes[prefix.size()]) == next_byte) {
+                if (std::find(eos.begin(), eos.end(), it->id) == eos.end()) {
+                    if (it->bytes.size() == prefix.size() + 1) return std::nullopt;
+                    scratch = byte_threads;
+                    if (step_bytes(scratch, it->bytes.substr(prefix.size() + 1), *schema_)) {
+                        return std::nullopt;
+                    }
+                }
+                ++it;
+            }
+        }
+    }
+
     const auto encoded = vocab_->tokenizer().encode(
-        std::string_view(forced_bytes).substr(0, complete),
-        EncodeOptions{.parse_added_tokens = false, .max_tokens = 1});
+        prefix, EncodeOptions{.parse_added_tokens = false, .max_tokens = 1});
     if (encoded.empty()) return std::nullopt;
     return static_cast<TokenId>(encoded.front());
 }
