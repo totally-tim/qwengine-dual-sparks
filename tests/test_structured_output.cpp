@@ -58,7 +58,7 @@ std::string utf8_from_cp(std::uint32_t cp) {
 
 // Builds a self-contained GPT-2 byte-level Tokenizer with all 256 raw byte tokens, common JSON
 // merged BPE tokens, and Qwen4 special tokens (<|im_end|>, <|endoftext|>, <think>, </think>).
-enum class FixtureMode { Default, MergeClose, DirectWords };
+enum class FixtureMode { Default, MergeClose, DirectWords, MergedJson };
 
 std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(FixtureMode mode = FixtureMode::Default) {
     std::array<std::string, 256> b2u;
@@ -100,6 +100,48 @@ std::shared_ptr<const text::Tokenizer> make_synthetic_tokenizer(FixtureMode mode
     if (mode == FixtureMode::MergeClose) {
         add_merge(">", "/");
         add_merge(">", "{");
+    }
+    if (mode == FixtureMode::MergedJson) {
+        add_merge("{", "}");
+        add_merge("\":", "[");
+        add_merge("\":[", "\"");
+        add_merge("\":[", "{\"");
+        add_merge("\":", "{\"");
+        add_merge("\":\"", "\"");
+        add_merge("\":", "-");
+        add_merge("[", "\"");
+        add_merge("[", "]");
+        add_merge("[]", "}");
+        add_merge(",", "-");
+        add_merge(",", "{");
+        add_merge(",", "{\"");
+        add_merge("},", "\"");
+        add_merge("},", "{\"");
+        add_merge("]", ",");
+        add_merge("],", "[");
+        add_merge("t", "a");
+        add_merge("ta", "g");
+        add_merge("tag", "s");
+        add_merge("m", "e");
+        add_merge("me", "t");
+        add_merge("met", "a");
+        add_merge("i", "t");
+        add_merge("it", "e");
+        add_merge("ite", "m");
+        add_merge("item", "s");
+        add_merge("g", "r");
+        add_merge("gr", "i");
+        add_merge("gri", "d");
+        add_merge("n", "o");
+        add_merge("no", "t");
+        add_merge("not", "e");
+        add_merge("c", "o");
+        add_merge("co", "d");
+        add_merge("cod", "e");
+        add_merge("a", "p");
+        add_merge("ap", "p");
+        add_merge("app", "l");
+        add_merge("appl", "e");
     }
     add_merge("}", ",");
     add_merge("]", "}");
@@ -1198,6 +1240,177 @@ void test_thinking_and_fast_forward(const std::shared_ptr<const text::VocabIndex
     std::cout << "  thinking-safe + deterministic fast-forward + CompactBitmask ok\n";
 }
 
+void test_forced_token_boundaries() {
+    const auto tok = make_synthetic_tokenizer(FixtureMode::MergedJson);
+    const auto vocab = text::VocabIndex::build(tok, tok->default_stop_token_ids());
+    const auto encode = [&](std::string_view s) {
+        return tok->encode(s, text::EncodeOptions{.parse_added_tokens = false});
+    };
+    const auto single_tok = [&](std::string_view s) {
+        const auto ids = encode(s);
+        require(ids.size() == 1, std::string("expected single merged token for ") + std::string(s));
+        return ids[0];
+    };
+
+    auto check_forced = [&](const std::string& label, const std::string& schema_json,
+                            std::string_view prefix_text, std::string_view expected_forced,
+                            const std::vector<std::string_view>& must_allow_after = {}) {
+        const auto schema = text::CompiledSchema::from_json_schema(schema_json);
+        text::StructuredOutputMatcher m(vocab, schema, false);
+        if (!prefix_text.empty()) {
+            for (TokenId id : encode(prefix_text)) {
+                require(m.advance_token(id), label + ": advance prefix");
+            }
+        }
+        const auto wide = m.compute_forced_tokens(16);
+        std::vector<TokenId> step_by_step;
+        auto plain = m;
+        while (step_by_step.size() < 16 && !plain.is_root_done()) {
+            const auto one = plain.compute_forced_tokens(1);
+            if (one.empty()) break;
+            step_by_step.push_back(one[0]);
+            require(plain.advance_token(one[0]), label + ": advance step-by-step");
+        }
+        require(wide == step_by_step, label + ": speculative and plain forced tokens must agree");
+        const std::string decoded = tok->decode(wide);
+        require(decoded == expected_forced,
+                label + ": expected forced '" + std::string(expected_forced) + "', got '" +
+                    decoded + "'");
+
+        if (!must_allow_after.empty()) {
+            std::vector<std::uint32_t> mask(vocab->mask_words());
+            plain.fill_token_mask(mask.data(), mask.size());
+            assert_mask_matches_bruteforce(plain, *vocab, label + "_after_forced");
+
+            // Speculative verification mask at the boundary column must match plain decode's
+            // full grammar mask (not a single forced token) and admit every natural continuation.
+            bool saw_boundary = false;
+            std::vector<std::uint32_t> ver_mask(vocab->mask_words());
+            const auto count = m.prepare_verification(
+                wide, wide.size(), {}, ver_mask, [&](std::size_t col, const auto&) {
+                    if (col == wide.size()) {
+                        saw_boundary = true;
+                        require(ver_mask == mask,
+                                label + ": prepare_verification mask must agree with plain mask");
+                    }
+                });
+            require(count == wide.size() && saw_boundary,
+                    label + ": prepare_verification must emit boundary mask");
+
+            for (std::string_view cand : must_allow_after) {
+                const TokenId cid = single_tok(cand);
+                require((mask[cid >> 5] & (1u << (cid & 31))) != 0u,
+                        label + ": boundary mask must allow '" + std::string(cand) + "'");
+            }
+        }
+    };
+
+    // 1. Array of strings: minItems == 0 must not force `":[` past `tags`, while minItems == 1
+    //    unambiguously forces `{"tags":["`.
+    check_forced("tags_no_min",
+                 R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}},"required":["tags"],"additionalProperties":false})",
+                 "", "{\"tags", {"\":[\"", "\":", "\":["});
+    check_forced("tags_min1",
+                 R"({"type":"object","properties":{"tags":{"type":"array","minItems":1,"items":{"type":"string"}}},"required":["tags"],"additionalProperties":false})",
+                 "", "{\"tags\":[\"");
+    check_forced("tags_empty_only",
+                 R"({"type":"object","properties":{"tags":{"type":"array","maxItems":0,"items":{"type":"string"}}},"required":["tags"],"additionalProperties":false})",
+                 "", "{\"tags\":[]}");
+
+    // 2. Before a value: nullable, signed vs non-negative integer, free string vs enum, boolean.
+    check_forced("before_nullable",
+                 R"({"type":"object","properties":{"note":{"type":["string","null"]}},"required":["note"],"additionalProperties":false})",
+                 "", "{\"note", {"\":\"", "\":"});
+    check_forced("before_signed_int",
+                 R"({"type":"object","properties":{"age":{"type":"integer"}},"required":["age"],"additionalProperties":false})",
+                 "", "{\"age", {"\":-", "\":"});
+    check_forced("before_positive_int",
+                 R"({"type":"object","properties":{"age":{"type":"integer","minimum":1}},"required":["age"],"additionalProperties":false})",
+                 "", "{\"age\":");
+    check_forced("before_free_string",
+                 R"({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false})",
+                 "", "{\"name", {"\":\"\"", "\":\""});
+    check_forced("before_enum_string",
+                 R"({"type":"object","properties":{"note":{"enum":["yes","no"]}},"required":["note"],"additionalProperties":false})",
+                 "", "{\"note\":\"");
+    check_forced("before_boolean",
+                 R"({"type":"object","properties":{"note":{"type":"boolean"}},"required":["note"],"additionalProperties":false})",
+                 "", "{\"note\":");
+
+    // 3. After `{` with optional properties.
+    check_forced("object_opt_then_req",
+                 R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},"required":["b"],"additionalProperties":false})",
+                 "", "", {"{\""});
+    check_forced("object_all_opt",
+                 R"({"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false})",
+                 "", "", {"{\"", "{}"});
+
+    // 4. After `,` in objects and arrays.
+    check_forced("object_comma_before_opt",
+                 R"({"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"string"},"c":{"type":"string"}},"required":["a","c"],"additionalProperties":false})",
+                 R"({"a":true)", "", {",\""});
+    check_forced("array_comma_signed_int",
+                 R"({"type":"array","minItems":2,"items":{"type":"integer"}})",
+                 "[1 ", "", {",-", ","});
+    check_forced("array_comma_positive_int",
+                 R"({"type":"array","minItems":2,"items":{"type":"integer","minimum":1}})",
+                 "[1 ", ",");
+    check_forced("array_comma_opt_object",
+                 R"({"type":"array","minItems":2,"items":{"type":"object","properties":{"x":{"type":"integer"}},"additionalProperties":false}})",
+                 R"([{"x":1})", "", {",{", ",{\""});
+
+    // 5. Nested arrays and objects, plus closing braces before optional siblings.
+    check_forced("nested_opt_object",
+                 R"({"type":"object","properties":{"meta":{"type":"object","properties":{"x":{"type":"string"}},"additionalProperties":false}},"required":["meta"],"additionalProperties":false})",
+                 "", "{\"meta", {"\":{\"", "\":"});
+    check_forced("nested_req_object",
+                 R"({"type":"object","properties":{"meta":{"type":"object","properties":{"x":{"type":"integer","minimum":1}},"required":["x"],"additionalProperties":false}},"required":["meta"],"additionalProperties":false})",
+                 "", "{\"meta\":{\"x\":");
+    check_forced("nested_array_of_objects",
+                 R"({"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false})",
+                 "", "{\"items", {"\":[{\"", "\":"});
+    check_forced("nested_array_of_arrays_min0",
+                 R"({"type":"object","properties":{"grid":{"type":"array","items":{"type":"array","items":{"type":"string"}}}},"required":["grid"],"additionalProperties":false})",
+                 "", "{\"grid", {"\":[", "\":"});
+    check_forced("nested_array_of_arrays_min1_0",
+                 R"({"type":"object","properties":{"grid":{"type":"array","minItems":1,"items":{"type":"array","items":{"type":"string"}}}},"required":["grid"],"additionalProperties":false})",
+                 "", "{\"grid\":[", {"[\"", "[]"});
+    check_forced("nested_close_before_opt_prop",
+                 R"({"type":"object","properties":{"meta":{"type":"object","properties":{"x":{"type":"boolean"}},"required":["x"],"additionalProperties":false},"note":{"type":"string"}},"required":["meta"],"additionalProperties":false})",
+                 R"({"meta":{"x":true)", "", {"}}", "},\""});
+    check_forced("nested_close_to_root",
+                 R"({"type":"object","properties":{"meta":{"type":"object","properties":{"x":{"type":"boolean"}},"required":["x"],"additionalProperties":false}},"required":["meta"],"additionalProperties":false})",
+                 R"({"meta":{"x":true)", "}}");
+
+    // 6. Shared enum prefix and maxLength closing quote before optional sibling.
+    check_forced("enum_shared_prefix",
+                 R"({"enum":["apple","apricot"]})",
+                 "", "\"", {"apple"});
+    check_forced("max_length_before_opt_prop",
+                 R"({"type":"object","properties":{"code":{"type":"string","maxLength":2},"note":{"type":"string"}},"required":["code"],"additionalProperties":false})",
+                 R"({"code":"AB)", "", {"\"}", "\",\""});
+
+    // 7. End-to-end check on natural tokenization of the production reproducer: forced tokens
+    //    never contradict the natural BPE stream.
+    {
+        const auto schema = text::CompiledSchema::from_json_schema(
+            R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}},"required":["tags"],"additionalProperties":false})");
+        for (std::string_view sample : {R"({"tags":["green","blue"]})", R"({"tags":[]})"}) {
+            const auto natural = encode(sample);
+            text::StructuredOutputMatcher m(vocab, schema, false);
+            for (TokenId id : natural) {
+                const auto f = m.compute_forced_tokens(1);
+                require(f.empty() || f[0] == id,
+                        "forced token diverged from natural tokenization of " + std::string(sample));
+                require(m.advance_token(id), "advance natural token");
+            }
+            require(m.is_root_done(), "reached RootDone for " + std::string(sample));
+        }
+    }
+
+    std::cout << "  forced-token boundary preservation ok\n";
+}
+
 void test_http_request_validation() {
     const serve::RequestLimits limits{};
     auto parse = [&](const std::string& body_str) {
@@ -1978,6 +2191,29 @@ void test_real_qwen4_vocab_oracle_and_perf() {
     require(fe.thinking_close_compact_tokens().size() <= 4,
             "Qwen4 compact thinking close <= 4 tokens");
     test_verified_fast_forward(vocab);
+    {
+        const auto tags_no_min = text::CompiledSchema::from_json_schema(
+            R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}},"required":["tags"],"additionalProperties":false})");
+        const auto tags_min1 = text::CompiledSchema::from_json_schema(
+            R"({"type":"object","properties":{"tags":{"type":"array","minItems":1,"items":{"type":"string"}}},"required":["tags"],"additionalProperties":false})");
+        const auto natural = vocab->tokenizer().encode(
+            R"({"tags":["green","blue"]})", text::EncodeOptions{.parse_added_tokens = false});
+        text::StructuredOutputMatcher m0(vocab, tags_no_min, false);
+        const auto f0 = m0.compute_forced_tokens(7);
+        require(vocab->tokenizer().decode(f0) == "{\"tags",
+                "Qwen4 tags without minItems must stop before \":[\"");
+        require(f0.size() == 2 && f0[0] == natural[0] && f0[1] == natural[1],
+                "Qwen4 tags without minItems forced prefix must match natural encoding");
+        for (TokenId id : natural) require(m0.advance_token(id), "Qwen4 tags natural advance");
+        require(m0.is_root_done(), "Qwen4 tags finished");
+
+        text::StructuredOutputMatcher m1(vocab, tags_min1, false);
+        const auto f1 = m1.compute_forced_tokens(7);
+        require(vocab->tokenizer().decode(f1) == "{\"tags\":[\"",
+                "Qwen4 tags with minItems=1 must keep forcing \":[\"");
+        require(f1.size() == 3 && f1[0] == natural[0] && f1[1] == natural[1] && f1[2] == natural[2],
+                "Qwen4 tags with minItems=1 forced prefix must match natural encoding");
+    }
     test_interrupted_reasoning_close(fe);
     test_compact_thinking_soft_landing_on_frontend(fe);
 #if !defined(__SANITIZE_ADDRESS__)
@@ -2155,6 +2391,7 @@ int main() {
     test_masked_verification(vocab);
     test_verified_fast_forward(vocab);
     test_thinking_and_fast_forward(vocab);
+    test_forced_token_boundaries();
     test_http_request_validation();
     test_tool_call_parser_hardening();
     test_random_walk_fuzz(vocab);
